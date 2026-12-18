@@ -1063,6 +1063,98 @@
       XCTAssertEqual(deniedFallbackCount.value, 0)
       XCTAssertNil(deniedEngine)
       XCTAssertNotNil(deniedFailure)
+
+      // Counterexample: initially unmounted secondary OS (`disk0s3`) is mounted by
+      // unprivileged Python fallback, which suppresses PermissionError on root-only
+      // `SystemVersion.plist`. Post-fallback re-probe observes `.unreadablePermissionDenied`
+      // and MUST fail closed instead of accepting the drifting Python transcript!
+      let initiallyUnmountedContainer = StorageAPFSContainer(
+        containerReference: "disk9",
+        containerUUID: "99999999-9999-9999-9999-999999999999",
+        physicalStoreIdentifier: "disk0s3",
+        physicalStoreUUID: "33333333-3333-3333-3333-333333333333",
+        capacityCeilingBytes: 120_000_000_000,
+        capacityFreeBytes: 90_000_000_000,
+        volumes: [],
+        osInstallations: [
+          StorageAPFSOSInstallation(
+            volumeGroupUUID: "77777777-7777-7777-7777-777777777777",
+            label: "Locked macOS",
+            isStub: false,
+            version: nil,
+            systemVolumeIdentifier: "disk9s1",
+            dataVolumeIdentifier: "disk9s5",
+            inspectionState: .unmountedUnverified
+          )
+        ]
+      )
+      let initiallyUnmountedTopology = Self.makeTopologyWithMiddlePartitions(
+        middle: [
+          StoragePartition(
+            identifier: "disk0s3",
+            uuid: "33333333-3333-3333-3333-333333333333",
+            contentType: "Apple_APFS",
+            offsetBytes: 700_000_000_000,
+            sizeBytes: 120_000_000_000
+          )
+        ],
+        extraContainers: [initiallyUnmountedContainer]
+      )
+      let probeCalls = Counter()
+      let postFallbackDeniedGate = HostInspectionGate.native(
+        observeHelperWork: { .idle },
+        detectActiveResize: { .none },
+        probeTopology: {
+          let call = probeCalls.value
+          probeCalls.increment()
+          return call == 0 ? initiallyUnmountedTopology : deniedTopology
+        },
+        inspectHost: { probed in
+          AppleSiliconHostInspection(
+            identity: AppleMacIdentity(
+              model: "MacBookPro18,3",
+              chip: "Apple M1 Pro",
+              deviceIdentifier: "apple,j314s"
+            ),
+            eligibility: .requiresSignedCatalog,
+            macOSVersion: "Version 15.6",
+            powerSource: .ac,
+            fileVaultEnabled: probed.fileVaultEnabled,
+            storage: probed.apfsStorageInspection
+          )
+        },
+        readFirmware: { firmware },
+        fallbackInspectEngine: { _ in
+          HostInspectionGate.EngineInspectionOutput(
+            validated: cleanFallbackOutput.validated,
+            transcript: cleanFallbackOutput.transcript
+          )
+        }
+      )
+      let postDeniedOutcome = try await postFallbackDeniedGate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+      guard case .inspected(_, let postDeniedEngine, _, let postDeniedFailure) = postDeniedOutcome
+      else {
+        return XCTFail("Expected .inspected failure, got \(postDeniedOutcome)")
+      }
+      XCTAssertEqual(probeCalls.value, 2)
+      XCTAssertNil(postDeniedEngine)
+      XCTAssertNotNil(postDeniedFailure)
+
+      // Post-fallback still-unmounted container with >1.5 GB free also fails closed!
+      XCTAssertThrowsError(
+        try NativeInstallPlanner.validatePostFallbackTopology(
+          initiallyUnmountedTopology,
+          inventory: cleanFallbackOutput.validated.inventory
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? NativePlanningError,
+          .unreadableOSContainerPermissionDenied(partitionIdentifier: "disk0s3")
+        )
+      }
     }
 
     // MARK: - Helpers

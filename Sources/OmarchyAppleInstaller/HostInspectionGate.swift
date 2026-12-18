@@ -534,10 +534,21 @@
             }
             if let fallbackInspectEngine {
               let fallback = try await fallbackInspectEngine(host)
+              let postFallbackTopology = try await probeTopology()
+              try NativeInstallPlanner.validatePostFallbackTopology(
+                postFallbackTopology,
+                inventory: fallback.validated.inventory
+              )
+              box.store(postFallbackTopology)
+              onTopologyCaptured?(postFallbackTopology)
+              let postRecognition = postFallbackTopology.recognizeForInstall(
+                osLabel: metadata.defaultOSName
+              )
+              onRecognitionCaptured?(postRecognition)
               return EngineInspectionOutput(
                 validated: fallback.validated,
                 transcript: fallback.transcript,
-                recognition: fallback.recognition ?? recognition
+                recognition: fallback.recognition ?? postRecognition
               )
             }
             throw NativePlanningError.unverifiedUnmountedOSContainer(

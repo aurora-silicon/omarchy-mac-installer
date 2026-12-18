@@ -460,6 +460,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let signedInspection: EngineInspectionResult
     let planCoordinator: InstallerPlanPreparationCoordinator
     let effectiveRecognition: StorageInstallRecognition
+    let activeTopology: StorageTopology
     if release.assets.repairManifest != nil {
       let stagedEngine = release.assets.engine
       let archive = try PinnedAsahiEngineArchive(
@@ -472,6 +473,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         planner: PinnedAsahiEngineExecutor()
       )
       effectiveRecognition = freshTopology.recognizeForInstall()
+      activeTopology = freshTopology
     } else {
       let firmware = try await Task.detached(priority: .userInitiated) {
         try IOKitHostFirmwareReader().read()
@@ -495,6 +497,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         )
         planCoordinator = InstallerPlanPreparationCoordinator()
         effectiveRecognition = signedInspection.recognition ?? topologyRecognition
+        activeTopology = freshTopology
       } catch NativePlanningError.unverifiedUnmountedOSContainer {
         // Explicit fallback to the staged catalog Python engine ONLY when an
         // unmounted non-booted APFS OS container requires root/mount inspection
@@ -506,23 +509,37 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
             firmware: firmware,
             stagedMetadata: metadata
           )
+          let stagedEngine = release.assets.engine
+          let archive = try PinnedAsahiEngineArchive(
+            fileURL: stagedEngine.fileURL,
+            expectedDigest: stagedEngine.artifact.expectedDigest,
+            expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
+          )
+          signedInspection = try await EngineInspectionRunner().inspect(archive)
+          // Re-probe immediately after Python fallback mounted secondary OS
+          // volumes: if any volume is now root-only (`EACCES`/`EPERM`) or still
+          // unverified, fail closed so unprivileged `PermissionError` inside
+          // Python cannot produce a drifting `layout_digest`.
+          let postFallbackTopology = try await Task.detached(priority: .userInitiated) {
+            try StorageTopologyProbe().probe()
+          }.value
+          try NativeInstallPlanner.validatePostFallbackTopology(
+            postFallbackTopology,
+            inventory: signedInspection.validated.inventory
+          )
+          activeTopology = postFallbackTopology
+          planCoordinator = InstallerPlanPreparationCoordinator(
+            planner: PinnedAsahiEngineExecutor()
+          )
+          effectiveRecognition = postFallbackTopology.recognizeForInstall(
+            osLabel: metadata.defaultOSName
+          )
         } catch {
           if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
             throw EngineXPCSubmissionError.engineFailed(notice)
           }
           throw error
         }
-        let stagedEngine = release.assets.engine
-        let archive = try PinnedAsahiEngineArchive(
-          fileURL: stagedEngine.fileURL,
-          expectedDigest: stagedEngine.artifact.expectedDigest,
-          expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
-        )
-        signedInspection = try await EngineInspectionRunner().inspect(archive)
-        planCoordinator = InstallerPlanPreparationCoordinator(
-          planner: PinnedAsahiEngineExecutor()
-        )
-        effectiveRecognition = topologyRecognition
       } catch NativePlanningError.trappedMacOSContainer(let partition, let ceiling) {
         throw InstallerPlanPreparationError.trappedMacOSContainer(
           partitionSizeBytes: partition,
@@ -563,7 +580,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let noGuardFloors: [String: UInt64]
     do {
       noGuardFloors = try NativeInstallPlanner().perContainerNoGuardAdditionalFloors(
-        for: freshTopology,
+        for: activeTopology,
         inventory: inventory
       )
     } catch {
@@ -578,7 +595,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       reservedBytes: planningReserve,
       additionalMinimumContainerBytesBySource: noGuardFloors,
       snapshotConstraint: {
-        APFSSnapshotInspector().constraint(in: freshTopology)
+        APFSSnapshotInspector().constraint(in: activeTopology)
       }
     )
     let candidate = recommendation.candidate

@@ -566,6 +566,76 @@
         return XCTFail(
           "Expected Welcome .metricsInvalid, got \(String(describing: unprobedWelcome))")
       }
+
+      // Contradictory `CurrentSize` or `ContainerCurrentSize` (e.g. 299 GB on a 300 GB container)
+      // on a Python-fallback resize candidate MUST also fail closed in
+      // `perContainerNoGuardAdditionalFloors` and Welcome `spaceCheck`!
+      for badLimits in [
+        APFSResizeLimits(
+          minimumPreferredSizeBytes: 120_000_000_000,
+          minimumNoGuardSizeBytes: 110_000_000_000,
+          currentSizeBytes: 299_000_000_000,
+          containerCurrentSizeBytes: storeB.sizeBytes,
+          maximumSizeBytes: storeB.sizeBytes
+        ),
+        APFSResizeLimits(
+          minimumPreferredSizeBytes: 120_000_000_000,
+          minimumNoGuardSizeBytes: 110_000_000_000,
+          currentSizeBytes: storeB.sizeBytes,
+          containerCurrentSizeBytes: 299_000_000_000,
+          maximumSizeBytes: storeB.sizeBytes
+        ),
+      ] {
+        let badContainerB = StorageAPFSContainer(
+          containerReference: containerB.containerReference,
+          containerUUID: containerB.containerUUID,
+          physicalStoreIdentifier: containerB.physicalStoreIdentifier,
+          physicalStoreUUID: containerB.physicalStoreUUID,
+          capacityCeilingBytes: containerB.capacityCeilingBytes,
+          capacityFreeBytes: containerB.capacityFreeBytes,
+          volumes: [],
+          osInstallations: [],
+          resizeLimits: badLimits
+        )
+        let badTopology = StorageTopology(
+          diskIdentifier: "disk0",
+          deviceTreePath: "IODeviceTree:/arm-io/ans",
+          diskSizeBytes: diskSize,
+          contentScheme: "GUID_partition_scheme",
+          isInternal: true,
+          isPhysical: true,
+          fileVaultEnabled: true,
+          macOSContainerIdentifier: "disk3",
+          macOSContainerUUID: containerA.containerUUID,
+          macOSPhysicalStoreIdentifier: "disk0s2",
+          macOSPhysicalStoreUUID: storeA.uuid,
+          macOSContainerSizeBytes: storeA.sizeBytes,
+          macOSContainerCeilingBytes: storeA.sizeBytes,
+          macOSContainerFreeBytes: containerA.capacityFreeBytes,
+          macOSPhysicalStoreSizeBytes: storeA.sizeBytes,
+          macOSResizeLimits: limitsA,
+          partitions: [isc, storeA, storeB, recovery],
+          containers: [containerA, badContainerB]
+        )
+        XCTAssertThrowsError(
+          try NativeInstallPlanner().perContainerNoGuardAdditionalFloors(
+            for: badTopology,
+            inventory: inventory
+          )
+        ) { error in
+          guard case NativePlanningError.inconsistentResizeMetrics = error else {
+            return XCTFail("Expected inconsistentResizeMetrics, got \(error)")
+          }
+        }
+        let badWelcome = LiveInstallerEnvironment.spaceCheck(
+          engine: inspected.validated,
+          host: host,
+          topology: badTopology
+        )
+        guard case .metricsInvalid = badWelcome else {
+          return XCTFail("Expected Welcome .metricsInvalid, got \(String(describing: badWelcome))")
+        }
+      }
     }
 
     // MARK: - B4: Native Firmware & Resize Diagnostics Map to Existing PlainLanguage Cards

@@ -1495,20 +1495,98 @@
       return candidates
     }
 
+    /// Re-verifies secondary APFS OS containers immediately after an
+    /// unprivileged Python fallback `inspect` completes. If Python mounted a
+    /// previously unmounted OS volume whose `SystemVersion*.plist` or `/Library`
+    /// is root-only (`EACCES`/`EPERM`), Python's `.28/osenum.py:218-233`
+    /// suppresses `PermissionError` (leaving `version = None` and drifting from
+    /// root execution). Fail closed if any secondary OS volume is now
+    /// `.unreadablePermissionDenied`, or remains `.unmountedUnverified` while
+    /// appearing in `inventory.candidates` or exceeding the resize free floor.
+    public static func validatePostFallbackTopology(
+      _ postFallbackTopology: StorageTopology,
+      inventory: ValidatedEngineInventory?
+    ) throws {
+      let candidateSources = Set((inventory?.candidates ?? []).map(\.sourceIdentifier))
+      for partition in postFallbackTopology.partitions where partition.contentType == "Apple_APFS" {
+        guard
+          let container = postFallbackTopology.container(forPhysicalStore: partition.identifier)
+        else {
+          continue
+        }
+        if container.osInstallations.contains(where: { $0.isUnreadablePermissionDenied }) {
+          throw NativePlanningError.unreadableOSContainerPermissionDenied(
+            partitionIdentifier: partition.identifier
+          )
+        }
+        if container.osInstallations.contains(where: { $0.isUnmountedUnverified }) {
+          let appearsInInventory = candidateSources.contains(partition.identifier)
+          let couldAffectResizeInventory =
+            container.capacityFreeBytes > Self.nonOSRequiredFreeBytes + Self.resizeFreeHeadroomBytes
+          if appearsInInventory || couldAffectResizeInventory {
+            throw NativePlanningError.unreadableOSContainerPermissionDenied(
+              partitionIdentifier: partition.identifier
+            )
+          }
+        }
+      }
+    }
+
+    /// Validates all APFS resize limits invariants shared by native planning
+    /// and post-fallback candidate checks (`CurrentSize`, `ContainerCurrentSize`,
+    /// `MinimumSizePreferred`, and `MinimumSizeNoGuard` bounds).
+    static func validateResizeLimits(
+      diskSizeBytes: UInt64,
+      partitionSizeBytes: UInt64,
+      totalBytes: UInt64,
+      freeBytes: UInt64,
+      limits: APFSResizeLimits,
+      partAlignmentBytes: UInt64
+    ) throws {
+      let preferredMinimumBytes = limits.minimumPreferredSizeBytes
+      // Match `omarchy_asahi.py:1885-1899`: validate `0 < noGuard <= totalBytes`
+      // without rejecting `MinimumSizeNoGuard > MinimumSizePreferred`.
+      let noGuardValid =
+        limits.minimumNoGuardSizeBytes.map {
+          $0 > 0 && $0 <= totalBytes
+        } ?? true
+      let currentValid = limits.currentSizeBytes.map { $0 == totalBytes } ?? true
+      let containerCurrentValid = limits.containerCurrentSizeBytes.map { $0 == totalBytes } ?? true
+      guard totalBytes > 0,
+        totalBytes == partitionSizeBytes,
+        totalBytes <= diskSizeBytes,
+        freeBytes <= totalBytes,
+        preferredMinimumBytes > 0,
+        preferredMinimumBytes <= totalBytes,
+        noGuardValid,
+        currentValid,
+        containerCurrentValid,
+        partAlignmentBytes > 0
+      else {
+        throw NativePlanningError.inconsistentResizeMetrics("inconsistent macOS resize metrics")
+      }
+    }
+
     /// Computes per-container extra container-floor bytes when
     /// `MinimumSizeNoGuard > MinimumSizePreferred` so each resize candidate
     /// enforces its own `max(MinimumSizePreferred, MinimumSizeNoGuard)` shrink
     /// guard (`omarchy_asahi.py:1885-1899`) without penalizing sibling
     /// containers, while preserving exact `omarchy_planner.py` `layout_digest`
-    /// parity. Fails closed if any selectable resize candidate lacks probed
-    /// `resizeLimits` or reports an out-of-range `MinimumSizeNoGuard`.
+    /// parity. Validates full resize-limit invariants (`CurrentSize`,
+    /// `ContainerCurrentSize`, `MinimumSizePreferred`, `MinimumSizeNoGuard`)
+    /// on both native and Python-fallback paths and fails closed if any
+    /// selectable resize candidate lacks probed `resizeLimits`.
     public func perContainerNoGuardAdditionalFloors(
       for topology: StorageTopology,
       inventory: ValidatedEngineInventory
     ) throws -> [String: UInt64] {
       var floors = [String: UInt64]()
       for candidate in inventory.candidates where candidate.kind == "resize" {
-        guard let container = topology.container(forPhysicalStore: candidate.sourceIdentifier),
+        guard
+          let partition = topology.partitions.first(where: {
+            $0.identifier == candidate.sourceIdentifier
+          }),
+          let container = topology.container(forPhysicalStore: candidate.sourceIdentifier),
           let limits = container.resizeLimits
         else {
           let shrinkable =
@@ -1522,13 +1600,19 @@
           floors[candidate.sourceIdentifier] = candidate.lengthBytes
           continue
         }
-        if let noGuard = limits.minimumNoGuardSizeBytes {
-          guard noGuard > 0, noGuard <= container.capacityCeilingBytes else {
-            throw NativePlanningError.inconsistentResizeMetrics(
-              "inconsistent MinimumSizeNoGuard for \(candidate.sourceIdentifier)"
-            )
-          }
+        guard partition.sizeBytes == candidate.lengthBytes else {
+          throw NativePlanningError.inconsistentResizeMetrics(
+            "partition size mismatch for \(candidate.sourceIdentifier)"
+          )
         }
+        try Self.validateResizeLimits(
+          diskSizeBytes: topology.diskSizeBytes,
+          partitionSizeBytes: partition.sizeBytes,
+          totalBytes: container.capacityCeilingBytes,
+          freeBytes: container.capacityFreeBytes,
+          limits: limits,
+          partAlignmentBytes: partAlignmentBytes
+        )
         let effectiveMinimum = limits.effectiveMinimumSizeBytes
         let delta =
           effectiveMinimum > candidate.minimumContainerBytes
@@ -1564,28 +1648,15 @@
       freeBytes: UInt64,
       limits: APFSResizeLimits
     ) throws -> UInt64 {
+      try Self.validateResizeLimits(
+        diskSizeBytes: diskSizeBytes,
+        partitionSizeBytes: partitionSizeBytes,
+        totalBytes: totalBytes,
+        freeBytes: freeBytes,
+        limits: limits,
+        partAlignmentBytes: partAlignmentBytes
+      )
       let preferredMinimumBytes = limits.minimumPreferredSizeBytes
-      // Match `omarchy_asahi.py:1885-1899`: validate `0 < noGuard <= totalBytes`
-      // without rejecting `MinimumSizeNoGuard > MinimumSizePreferred`.
-      let noGuardValid =
-        limits.minimumNoGuardSizeBytes.map {
-          $0 > 0 && $0 <= totalBytes
-        } ?? true
-      let currentValid = limits.currentSizeBytes.map { $0 == totalBytes } ?? true
-      let containerCurrentValid = limits.containerCurrentSizeBytes.map { $0 == totalBytes } ?? true
-      guard totalBytes > 0,
-        totalBytes == partitionSizeBytes,
-        totalBytes <= diskSizeBytes,
-        freeBytes <= totalBytes,
-        preferredMinimumBytes > 0,
-        preferredMinimumBytes <= totalBytes,
-        noGuardValid,
-        currentValid,
-        containerCurrentValid,
-        partAlignmentBytes > 0
-      else {
-        throw NativePlanningError.inconsistentResizeMetrics("inconsistent macOS resize metrics")
-      }
       let used = totalBytes - freeBytes
       let (withReserve, reserveOverflow) = used.addingReportingOverflow(
         Self.macOSRequiredFreeBytes
