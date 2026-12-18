@@ -302,6 +302,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     } catch {
       return everyChannelFailed(error)
     }
+    let installerVersion = InstallerVersion.current()
+    let installerVersionPolicy = buildProfile.installerVersionPolicy()
     return await withTaskGroup(
       of: (ReleaseChannel, ReleaseChannelAvailability).self
     ) { group in
@@ -323,7 +325,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               channel: channel,
               deviceIdentifier: deviceIdentifier,
               validationTime: Date(),
-              previouslyAcceptedCatalog: previouslyAccepted
+              previouslyAcceptedCatalog: previouslyAccepted,
+              installerVersion: installerVersion,
+              installerVersionPolicy: installerVersionPolicy
             )
           )
         }
@@ -378,6 +382,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           validationTime: validationTime,
           previouslyAcceptedCatalog: previouslyAcceptedCatalog,
           installerVersion: InstallerVersion.current(),
+          installerVersionPolicy: buildProfile.installerVersionPolicy(),
           stagingDirectory: workspace.staging
         ),
         progress: { event in

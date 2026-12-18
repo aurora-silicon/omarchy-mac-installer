@@ -1738,5 +1738,598 @@ class ReadBackTests(unittest.TestCase):
         self.assertEqual(request.get_header("User-agent"), "omarchy-mac-catalog")
 
 
+@unittest.skipIf(OPENSSL is None, "OpenSSL 3 is required")
+class SchemaFiveAndTombstoneTests(ReleaseTestCase):
+    def test_prepare_schema_5_emits_per_board_minimum_installer_version_and_preview_notes(self) -> None:
+        result = self.prepare("default", None, "out-s5", "--schema", "5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        catalog_path = self.directory / "out-s5" / "catalog-edge.json"
+        catalog = json.loads(catalog_path.read_text())
+
+        self.assertEqual(catalog["schemaVersion"], 5)
+        self.assertEqual(catalog["channel"], "edge")
+        self.assertNotIn("expiresAt", catalog)
+        minimums = release.supported_models.app_minimums()
+        notes = release.supported_models.notes()
+        for model in catalog["models"]:
+            identifier = model["deviceIdentifier"]
+            self.assertEqual(model.get("minimumInstallerVersion"), minimums.get(identifier))
+            self.assertEqual(model.get("previewNote"), notes.get(identifier))
+
+        # Signs, wraps envelope, verifies envelope, and passes Swift verify.
+        signed = self.sign(catalog_path, out="signed-s5")
+        self.assertEqual(signed.returncode, 0, signed.stderr)
+        envelope = self.directory / "signed-s5" / "catalog-edge.signed.json"
+        verified = self.run_tool(
+            "verify-envelope", "--envelope", str(envelope), "--trust-root", str(self.trust_root),
+            "--expect-sha256", sha(catalog_path.read_bytes()),
+        )
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn("catalog_signature=passed", verified.stdout)
+
+        # Default prepare (without --schema) stays Schema 4 without minimumInstallerVersion.
+        default_path = self.built_catalog()
+        default_catalog = json.loads(default_path.read_text())
+        self.assertEqual(default_catalog["schemaVersion"], 4)
+        for model in default_catalog["models"]:
+            self.assertNotIn("minimumInstallerVersion", model)
+
+    def test_schema_5_allows_lower_top_level_minimum_when_single_board_needs_newer_app(self) -> None:
+        # Simulate a future board with app_minimum 2.6.0 while top-level stays 2.5.0
+        # and latestVersion is 2.6.0.
+        real_minimums = release.supported_models.app_minimums
+        patched_minimums = lambda *a, **k: dict(real_minimums(*a, **k), **{"apple,j616s": "2.6.0"})
+        release.supported_models.app_minimums = patched_minimums
+        self.addCleanup(setattr, release.supported_models, "app_minimums", real_minimums)
+
+        installer = {
+            "minimumVersion": "2.5.0",
+            "latestVersion": "2.6.0",
+            "downloadURL": f"{release_base('app-v2.6.0')}/Omarchy-Installer.dmg",
+        }
+        now = datetime.datetime(2026, 10, 14, tzinfo=datetime.timezone.utc)
+        catalog = release.build_catalog(
+            "edge", IMAGE, payload_document(), engine_document(),
+            artifact(IMAGE, "installer_data.json", METADATA),
+            evidence_document(), installer, now, schema_version=5,
+        )
+        by_id = {m["deviceIdentifier"]: m for m in catalog["models"]}
+        self.assertEqual(by_id["apple,j616s"]["minimumInstallerVersion"], "2.6.0")
+        self.assertEqual(by_id["apple,j700"]["minimumInstallerVersion"], "2.3.17")
+        self.assertNotIn("minimumInstallerVersion", by_id["apple,j274"])
+
+        # Schema 4 still refuses 2.5.0 top-level when j616s needs 2.6.0.
+        with self.assertRaisesRegex(release.Refusal, "apple,j616s needs app 2.6.0"):
+            release.build_catalog(
+                "edge", IMAGE, payload_document(), engine_document(),
+                artifact(IMAGE, "installer_data.json", METADATA),
+                evidence_document(), installer, now, schema_version=4,
+            )
+
+    def test_tombstone_generates_channel_bound_schema_4_catalogs_preserving_models(self) -> None:
+        # Prepare and sign a Schema-5 edge catalog as the source.
+        self.assertEqual(self.prepare("default", None, "src-edge", "--schema", "5").returncode, 0)
+        self.assertEqual(
+            self.sign(self.directory / "src-edge" / "catalog-edge.json", out="src-signed").returncode,
+            0,
+        )
+        source_envelope = self.directory / "src-signed" / "catalog-edge.signed.json"
+        tombstone_installer = self.write(
+            "tombstone-installer.json",
+            {
+                "minimumVersion": "2.5.0",
+                "latestVersion": "2.5.0",
+                "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+            },
+        )
+        later = "2026-10-15T00:00:00Z"
+
+        # Generate three distinct channel-bound Schema-4 tombstones (edge, rc, stable).
+        for channel in ("edge", "rc", "stable"):
+            out_dir = self.directory / f"tomb-{channel}"
+            result = self.run_tool(
+                "tombstone",
+                "--channel", channel,
+                "--source-channel", "edge",
+                "--source-envelope", str(source_envelope),
+                "--installer", str(tombstone_installer),
+                "--trust-root", str(self.trust_root),
+                "--now", later,
+                "--out", str(out_dir),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            catalog_path = out_dir / f"catalog-{channel}.json"
+            tombstone = json.loads(catalog_path.read_text())
+
+            self.assertEqual(tombstone["schemaVersion"], 4)
+            self.assertEqual(tombstone["channel"], channel)
+            self.assertNotIn("expiresAt", tombstone)
+            self.assertEqual(tombstone["installer"]["minimumVersion"], "2.5.0")
+            self.assertEqual(tombstone["installer"]["latestVersion"], "2.5.0")
+            self.assertEqual(
+                [m["deviceIdentifier"] for m in tombstone["models"]],
+                release.supported_models.boards_for(channel),
+            )
+            self.assertTrue(len(tombstone["models"]) > 0, "tombstone must never emit models: []")
+            for model in tombstone["models"]:
+                self.assertNotIn("minimumInstallerVersion", model)
+                if channel != "edge":
+                    self.assertNotIn("previewNote", model)
+
+            # Tombstone signs, verifies, and can be published cleanly.
+            signed = self.sign(catalog_path, out=f"tomb-{channel}-signed")
+            self.assertEqual(signed.returncode, 0, signed.stderr)
+            envelope = self.directory / f"tomb-{channel}-signed" / f"catalog-{channel}.signed.json"
+            verified = self.run_tool(
+                "verify-envelope", "--envelope", str(envelope), "--trust-root", str(self.trust_root),
+            )
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+
+            if platform.system() == "Darwin" and shutil.which("xcrun"):
+                signature = self.directory / f"tomb-{channel}-signed" / f"catalog-{channel}.json.sig"
+                swift = subprocess.run(
+                    ["xcrun", "swift", str(SIGNING_TOOL), "verify", str(self.trust_root),
+                     str(catalog_path), str(signature)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(swift.stdout.strip(), "catalog_signature=passed", swift.stderr)
+
+    def test_tombstone_supports_stable_source_across_all_channels_and_future_manifest_growth(self) -> None:
+        # Prepare a signed stable Schema-4 catalog (35 models) as the last valid
+        # stopgap stable release (per bundled-catalog-study.md:207).
+        stable_payload = artifact(STABLE_IMAGE, STABLE_ZIP, PAYLOAD)
+        stable_meta = artifact(STABLE_IMAGE, "installer_data.json", METADATA)
+        stable_evidence = dict(evidence_document(), image=STABLE_IMAGE)
+        prepared = self.run_tool(
+            "prepare", "--channel", "stable", "--image", STABLE_IMAGE,
+            "--payload", str(self.write("stable-payload.json", stable_payload)),
+            "--engine", str(self.write("stable-engine.json", engine_document())),
+            "--installer-data", str(self.write("stable-meta.json", stable_meta)),
+            "--evidence", str(self.write("stable-evidence.json", stable_evidence)),
+            "--installer", str(self.write("stable-installer.json", installer_document())),
+            "--now", NOW, "--out", str(self.directory / "src-stable"),
+        )
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertEqual(
+            self.sign(self.directory / "src-stable" / "catalog-stable.json", out="src-stable-signed").returncode,
+            0,
+        )
+        source_envelope = self.directory / "src-stable-signed" / "catalog-stable.signed.json"
+        tombstone_installer = self.write(
+            "tombstone-stable-installer.json",
+            {
+                "minimumVersion": "2.5.0",
+                "latestVersion": "2.5.0",
+                "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+            },
+        )
+        later = "2026-10-15T00:00:00Z"
+        scratch_host = self.directory / "scratch-stopgap"
+
+        # Generate, sign (--tombstone), and publish (--tombstone) all three
+        # channel-bound Schema-4 stopgap tombstones from the last valid stable
+        # catalog, preserving all 35 stable models (even on edge!).
+        for channel in ("edge", "rc", "stable"):
+            out_dir = self.directory / f"tomb-from-stable-{channel}"
+            result = self.run_tool(
+                "tombstone",
+                "--channel", channel,
+                "--source-channel", "stable",
+                "--source-envelope", str(source_envelope),
+                "--installer", str(tombstone_installer),
+                "--trust-root", str(self.trust_root),
+                "--now", later,
+                "--out", str(out_dir),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            catalog_path = out_dir / f"catalog-{channel}.json"
+            tombstone = json.loads(catalog_path.read_text())
+            self.assertEqual(tombstone["schemaVersion"], 4)
+            self.assertEqual(tombstone["channel"], channel)
+            self.assertEqual(
+                [m["deviceIdentifier"] for m in tombstone["models"]],
+                release.supported_models.boards_for("stable"),
+            )
+
+            signed = self.run_tool(
+                "sign", "--tombstone", "--key-env", "CATALOG_SIGNING_KEY",
+                "--catalog", str(catalog_path),
+                "--trust-root", str(self.trust_root),
+                "--out", str(self.directory / f"tomb-from-stable-{channel}-signed"),
+                environment=dict(self.environment, CATALOG_SIGNING_KEY=self.key),
+            )
+            self.assertEqual(signed.returncode, 0, signed.stderr)
+            envelope = self.directory / f"tomb-from-stable-{channel}-signed" / f"catalog-{channel}.signed.json"
+            published = self.run_tool(
+                "publish", "--tombstone", "--channel", channel,
+                "--envelope", str(envelope),
+                "--host", f"scratch:{scratch_host}",
+                "--trust-root", str(self.trust_root),
+            )
+            self.assertEqual(published.returncode, 0, published.stderr)
+
+        # Even if supported-models.json later adds a brand-new /v1 board to edge,
+        # build_tombstone_catalog preserves the last valid stopgap model list.
+        real_boards_for = release.supported_models.boards_for
+        release.supported_models.boards_for = (
+            lambda ch, *a, **k: sorted(real_boards_for(ch, *a, **k) + (["apple,k999"] if ch == "edge" else []))
+        )
+        self.addCleanup(setattr, release.supported_models, "boards_for", real_boards_for)
+        stable_source = json.loads((self.directory / "src-stable" / "catalog-stable.json").read_text())
+        grown = release.build_tombstone_catalog(
+            stable_source,
+            "edge",
+            json.loads(tombstone_installer.read_text()),
+            datetime.datetime(2026, 10, 15, tzinfo=datetime.timezone.utc),
+            source_channel="stable",
+        )
+        self.assertEqual(
+            [m["deviceIdentifier"] for m in grown["models"]],
+            real_boards_for("stable"),
+        )
+
+    def test_tombstone_refuses_non_upgrading_floor_per_board_downgrade_url_mismatch_and_channelless_s5(self) -> None:
+        catalog_path = self.built_catalog()
+        source = json.loads(catalog_path.read_text())
+        now = datetime.datetime(2026, 10, 15, tzinfo=datetime.timezone.utc)
+        tombstone_installer = {
+            "minimumVersion": "2.5.0",
+            "latestVersion": "2.5.0",
+            "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+        }
+
+        # Empty models[] source must be refused (never emit models: []).
+        with self.assertRaisesRegex(release.Refusal, "never models: \\[\\]"):
+            release.build_tombstone_catalog(
+                dict(source, models=[]), "edge", tombstone_installer, now
+            )
+
+        # Below cutover floor (e.g. 2.3.17 or 2.4.2) must be refused so pre-2.5.0 apps cannot install.
+        for low_version in ("2.3.17", "2.4.2"):
+            non_upgrading = {
+                "minimumVersion": low_version,
+                "latestVersion": low_version,
+                "downloadURL": f"{release_base(f'app-v{low_version}')}/Omarchy-Installer.dmg",
+            }
+            with self.assertRaisesRegex(release.Refusal, "must require at least installer 2.5.0"):
+                release.build_tombstone_catalog(source, "edge", non_upgrading, now)
+
+        # Equal Schema-4 source floor (2.5.0 -> 2.5.0) must be refused (must strictly upgrade).
+        s4_250 = dict(source, installer=dict(tombstone_installer))
+        with self.assertRaisesRegex(release.Refusal, "must strictly exceed"):
+            release.build_tombstone_catalog(s4_250, "edge", tombstone_installer, now)
+
+        # Schema-5 source with per-board minimumInstallerVersion 2.6.0 cannot be downgraded to 2.5.0.
+        s5_models = [dict(m) for m in source["models"]]
+        s5_models[0]["minimumInstallerVersion"] = "2.6.0"
+        s5_source = dict(
+            source,
+            schemaVersion=5,
+            installer={
+                "minimumVersion": "2.5.0",
+                "latestVersion": "2.6.0",
+                "downloadURL": f"{release_base('app-v2.6.0')}/Omarchy-Installer.dmg",
+            },
+            models=s5_models,
+        )
+        with self.assertRaisesRegex(release.Refusal, "highest floor 2.6.0"):
+            release.build_tombstone_catalog(s5_source, "edge", tombstone_installer, now)
+        # Upgrading to 2.6.0 succeeds.
+        tomb_260 = release.build_tombstone_catalog(
+            s5_source,
+            "edge",
+            {
+                "minimumVersion": "2.6.0",
+                "latestVersion": "2.6.0",
+                "downloadURL": f"{release_base('app-v2.6.0')}/Omarchy-Installer.dmg",
+            },
+            now,
+        )
+        self.assertEqual(tomb_260["installer"]["minimumVersion"], "2.6.0")
+
+        # downloadURL embedding a mismatched version (2.3.17 while latestVersion is 2.5.0) is refused.
+        mismatched_url = {
+            "minimumVersion": "2.5.0",
+            "latestVersion": "2.5.0",
+            "downloadURL": f"{release_base('app-v2.3.17')}/Omarchy-Installer.dmg",
+        }
+        with self.assertRaisesRegex(release.Refusal, "does not match installer.latestVersion"):
+            release.build_tombstone_catalog(source, "edge", mismatched_url, now)
+
+        # Non-increasing sequence must be refused.
+        stale_now = datetime.datetime(2026, 10, 14, tzinfo=datetime.timezone.utc)
+        with self.assertRaisesRegex(release.Refusal, "does not follow the source catalog"):
+            release.build_tombstone_catalog(source, "edge", tombstone_installer, stale_now)
+
+        # Channel-less Schema-5 source catalog must be refused in BOTH tombstone and promotion.
+        channelless_s5 = {k: v for k, v in s5_source.items() if k != "channel"}
+        with self.assertRaisesRegex(release.Refusal, "must declare its channel"):
+            release.build_tombstone_catalog(
+                channelless_s5,
+                "edge",
+                {
+                    "minimumVersion": "2.6.0",
+                    "latestVersion": "2.6.0",
+                    "downloadURL": f"{release_base('app-v2.6.0')}/Omarchy-Installer.dmg",
+                },
+                now,
+            )
+        with self.assertRaisesRegex(release.Refusal, "must declare its channel"):
+            release.promote_catalog(channelless_s5, now, "rc", source_channel="edge")
+
+    def test_tombstone_validates_required_schema_4_fields_publish_channels_floor_and_rejects_float_schema(self) -> None:
+        catalog_path = self.built_catalog()
+        source = json.loads(catalog_path.read_text())
+        now = datetime.datetime(2026, 10, 15, tzinfo=datetime.timezone.utc)
+        tombstone_installer = {
+            "minimumVersion": "2.5.0",
+            "latestVersion": "2.5.0",
+            "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+        }
+
+        # B2.2: Missing engineVersion (or invalid evidenceRevision / asahiInstallerTag / operation) is refused.
+        missing_engine_version = json.loads(json.dumps(source))
+        del missing_engine_version["models"][0]["engineVersion"]
+        with self.assertRaisesRegex(release.Refusal, "missing or invalid engineVersion"):
+            release.build_tombstone_catalog(missing_engine_version, "edge", tombstone_installer, now)
+
+        bad_evidence = json.loads(json.dumps(source))
+        bad_evidence["models"][0]["evidenceRevision"] = "BAD UPPERCASE!"
+        with self.assertRaisesRegex(release.Refusal, "evidenceRevision is invalid"):
+            release.build_tombstone_catalog(bad_evidence, "edge", tombstone_installer, now)
+        missing_evidence = json.loads(json.dumps(source))
+        del missing_evidence["models"][0]["evidenceRevision"]
+        with self.assertRaisesRegex(release.Refusal, "missing or invalid evidenceRevision"):
+            release.build_tombstone_catalog(missing_evidence, "edge", tombstone_installer, now)
+
+        bad_operation = json.loads(json.dumps(source))
+        bad_operation["models"][0]["operation"] = "repair-installed-system"
+        with self.assertRaisesRegex(release.Refusal, "unsupported operation"):
+            release.build_tombstone_catalog(bad_operation, "edge", tombstone_installer, now)
+
+        # B2.1: Direct `publish-channels envelope --tombstone` rejects a 2.3.17 floor and missing installer block.
+        seed = base64.b64decode(self.key)
+        for label, bad_catalog in (
+            ("low-floor", source),  # installer.minimumVersion is 2.3.17
+            ("no-installer", {k: v for k, v in source.items() if k != "installer"}),
+            ("missing-engine-version", dict(missing_engine_version, installer=tombstone_installer)),
+        ):
+            bad_path = self.directory / f"bad-tomb-{label}.json"
+            bad_path.write_bytes(release.catalog_bytes(bad_catalog))
+            sig_path = self.directory / f"bad-tomb-{label}.sig"
+            sig_path.write_bytes(release.openssl_sign(OPENSSL, seed, bad_path))
+            out_env = self.directory / f"bad-tomb-{label}.signed.json"
+            with self.assertRaisesRegex(release.Refusal, "publish-channels envelope failed"):
+                release.make_envelope(bad_path, sig_path, out_env, self.trust_root, tombstone=True)
+
+        # B3.2: Float schemaVersion (5.0 / 4.0) is refused across build, tombstone, promote, and verify_envelope.
+        for bad_schema in (5.0, 4.0, True):
+            with self.assertRaisesRegex(release.Refusal, "unsupported schema version"):
+                release.build_catalog(
+                    "edge", IMAGE, payload_document(), engine_document(),
+                    artifact(IMAGE, "installer_data.json", METADATA),
+                    evidence_document(), installer_document(), now, schema_version=bad_schema,
+                )
+            float_source = dict(source, schemaVersion=bad_schema)
+            with self.assertRaisesRegex(release.Refusal, "not a schema 4 or 5 catalog"):
+                release.build_tombstone_catalog(float_source, "edge", tombstone_installer, now)
+            with self.assertRaisesRegex(release.Refusal, "not a schema 4 or 5 catalog"):
+                release.promote_catalog(float_source, now, "rc", source_channel="edge")
+            float_bytes = (json.dumps(float_source) + "\n").encode()
+            float_path = self.directory / f"float-schema-{bad_schema}.json"
+            float_path.write_bytes(float_bytes)
+            sig = release.openssl_sign(OPENSSL, seed, float_path)
+            envelope_bytes = json.dumps({
+                "schema_version": 1,
+                "catalog": base64.b64encode(float_bytes).decode(),
+                "signature": base64.b64encode(sig).decode(),
+            }).encode()
+            with self.assertRaisesRegex(release.Refusal, "not a schema 4 or 5 catalog"):
+                release.verify_envelope(envelope_bytes, self.trust_root.read_bytes(), OPENSSL)
+
+    def test_rejects_trailing_newlines_uint64_overflows_bad_sequences_and_malformed_urls(self) -> None:
+        catalog_path = self.built_catalog()
+        source = json.loads(catalog_path.read_text())
+        now = datetime.datetime(2026, 10, 15, tzinfo=datetime.timezone.utc)
+        seed = base64.b64decode(self.key)
+        tombstone_installer = {
+            "minimumVersion": "2.5.0",
+            "latestVersion": "2.5.0",
+            "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+        }
+
+        # B2.2: Trailing newline in digests / versions / revisions / filenames is rejected (\Z + fullmatch).
+        for field in (
+            "engineDigest",
+            "payloadDigest",
+            "metadataDigest",
+            "engineVersion",
+            "evidenceRevision",
+            "asahiInstallerTag",
+            "downstreamRevision",
+        ):
+            nl_source = json.loads(json.dumps(source))
+            for model in nl_source["models"]:
+                model[field] = model[field] + "\n"
+            with self.assertRaises(release.Refusal, msg=field):
+                release.build_tombstone_catalog(nl_source, "edge", tombstone_installer, now)
+        nl_engine_digest = json.loads(json.dumps(source))
+        for model in nl_engine_digest["models"]:
+            model["engineDigest"] = model["engineDigest"] + "\n"
+        with self.assertRaises(release.Refusal):
+            release.catalog_engine_digest(nl_engine_digest)
+        with self.assertRaises(release.Refusal):
+            release.catalog_payload_digest(
+                {
+                    **source,
+                    "models": [{**m, "payloadDigest": m["payloadDigest"] + "\n"} for m in source["models"]],
+                }
+            )
+        bad_artifact = artifact(IMAGE, "installer_data.json\n", METADATA)
+        with self.assertRaises(release.Refusal):
+            release.check_artifact(bad_artifact, "installer_data")
+
+        # B2.2: sizeBytes >= 2**64 (Swift UInt64 overflow) is rejected in check_artifact and tombstones.
+        overflow_u64 = 1 << 64
+        overflow_artifact = artifact(IMAGE, "installer_data.json", METADATA)
+        overflow_artifact["sizeBytes"] = overflow_u64
+        with self.assertRaisesRegex(release.Refusal, "uint64"):
+            release.check_artifact(overflow_artifact, "installer_data")
+        overflow_size_source = json.loads(json.dumps(source))
+        for model in overflow_size_source["models"]:
+            model["metadataArtifact"]["sizeBytes"] = overflow_u64
+        with self.assertRaisesRegex(release.Refusal, "uint64"):
+            release.build_tombstone_catalog(overflow_size_source, "edge", tombstone_installer, now)
+
+        # B2.2 & B3.2: sequence must be exact positive int <= UInt64.max across build, tombstone, promote, verify_envelope.
+        for bad_seq in (True, 5.0, 0, -1, overflow_u64):
+            bad_seq_source = dict(source, sequence=bad_seq)
+            with self.assertRaises(release.Refusal, msg=("tombstone", bad_seq)):
+                release.build_tombstone_catalog(bad_seq_source, "edge", tombstone_installer, now)
+            with self.assertRaises(release.Refusal, msg=("promote", bad_seq)):
+                release.promote_catalog(bad_seq_source, now, "rc", source_channel="edge")
+            with self.assertRaises(release.Refusal, msg=("check_same_pins_source", bad_seq)):
+                release.check_same_pins(bad_seq_source, dict(source, channel="rc", sequence=source["sequence"] + 1), "rc")
+            with self.assertRaises(release.Refusal, msg=("check_same_pins_promoted", bad_seq)):
+                release.check_same_pins(source, dict(source, channel="rc", sequence=bad_seq), "rc")
+            with self.assertRaises(release.Refusal, msg=("check_tombstone_models", bad_seq)):
+                release.check_tombstone_models(bad_seq_source)
+            seq_bytes = (json.dumps(bad_seq_source) + "\n").encode()
+            seq_path = self.directory / f"bad-seq-{bad_seq}.json"
+            seq_path.write_bytes(seq_bytes)
+            sig = release.openssl_sign(OPENSSL, seed, seq_path)
+            envelope_bytes = json.dumps({
+                "schema_version": 1,
+                "catalog": base64.b64encode(seq_bytes).decode(),
+                "signature": base64.b64encode(sig).decode(),
+            }).encode()
+            with self.assertRaises(release.Refusal, msg=("verify_envelope", bad_seq)):
+                release.verify_envelope(envelope_bytes, self.trust_root.read_bytes(), OPENSSL)
+        # Huge CLI --sequence string fails cleanly as Refusal instead of int_max_str_digits ValueError.
+        self.assert_refused(self.prepare("default", None, "bad-seq-huge", "--sequence", "9" * 5000), "positive integer")
+        self.assert_refused(self.prepare("default", None, "bad-seq-u64", "--sequence", str(overflow_u64)), "positive integer")
+
+        # Non-blocking polish: malformed bracketed URLs and invalid ports raise Refusal cleanly (not ValueError).
+        for bad_url in (
+            "https://[::1/app.dmg",
+            "https://releases.omarchy.org:99999/mac/installer/app.dmg",
+            "https://releases.omarchy.org/mac/installer/app.dmg#",
+            "https://releases.omarchy.org/mac/installer/app.dmg?",
+            "https://@releases.omarchy.org/mac/installer/app.dmg",
+            "https://releases.omarchy.org/mac/installer/app name.dmg",
+        ):
+            with self.assertRaises(release.Refusal, msg=bad_url):
+                release.check_url(bad_url, "installer.downloadURL", release.installer_bases())
+            with self.assertRaises(release.Refusal, msg=("tombstone_installer", bad_url)):
+                release._check_tombstone_installer({**tombstone_installer, "downloadURL": bad_url})
+        bad_ev = evidence_document()
+        bad_ev["run_url"] = "https://[::1/run"
+        with self.assertRaisesRegex(release.Refusal, "run_url must be https"):
+            release.check_evidence(bad_ev, bad_ev["image_sha256"])
+        with self.assertRaisesRegex(release.Refusal, "invalid catalog base"):
+            release.R2CatalogHost(None, "https://[::1/mac")
+
+        # Round 4 edge cases: optional repairManifestArtifact/repairManifestDigest, promote_catalog string fields, and publish-channels empty-catalog uint64 wrap.
+        valid_repair_digest = f"sha256:{sha(METADATA)}"
+        valid_repair_artifact = {
+            "sourceURL": f"{release_base(IMAGE)}/repair.json",
+            "fileName": "repair.json",
+            "sizeBytes": len(METADATA),
+        }
+        repair_ok = json.loads(json.dumps(source))
+        for model in repair_ok["models"]:
+            model["repairManifestDigest"] = valid_repair_digest
+            model["repairManifestArtifact"] = dict(valid_repair_artifact)
+        tomb_with_repair = release.build_tombstone_catalog(repair_ok, "edge", tombstone_installer, now)
+        self.assertEqual(tomb_with_repair["models"][0]["repairManifestDigest"], valid_repair_digest)
+        promo_with_repair = release.promote_catalog(repair_ok, now, "rc", source_channel="edge")
+        self.assertEqual(promo_with_repair["models"][0]["repairManifestDigest"], valid_repair_digest)
+
+        for bad_size in (overflow_u64, True, 5.0, 0):
+            bad_repair = json.loads(json.dumps(repair_ok))
+            bad_repair["models"][0]["repairManifestArtifact"]["sizeBytes"] = bad_size
+            with self.assertRaises(release.Refusal, msg=("tombstone-repair-size", bad_size)):
+                release.build_tombstone_catalog(bad_repair, "edge", tombstone_installer, now)
+            with self.assertRaises(release.Refusal, msg=("promote-repair-size", bad_size)):
+                release.promote_catalog(bad_repair, now, "rc", source_channel="edge")
+            with self.assertRaises(release.Refusal, msg=("check_tombstone_models-repair-size", bad_size)):
+                release.check_tombstone_models(bad_repair)
+
+        nl_repair_digest = json.loads(json.dumps(repair_ok))
+        nl_repair_digest["models"][0]["repairManifestDigest"] = valid_repair_digest + "\n"
+        with self.assertRaises(release.Refusal):
+            release.build_tombstone_catalog(nl_repair_digest, "edge", tombstone_installer, now)
+        with self.assertRaises(release.Refusal):
+            release.promote_catalog(nl_repair_digest, now, "rc", source_channel="edge")
+
+        orphan_repair = json.loads(json.dumps(repair_ok))
+        del orphan_repair["models"][0]["repairManifestDigest"]
+        with self.assertRaises(release.Refusal):
+            release.build_tombstone_catalog(orphan_repair, "edge", tombstone_installer, now)
+        with self.assertRaises(release.Refusal):
+            release.promote_catalog(orphan_repair, now, "rc", source_channel="edge")
+
+        orphan_repair_digest = json.loads(json.dumps(repair_ok))
+        del orphan_repair_digest["models"][0]["repairManifestArtifact"]
+        with self.assertRaises(release.Refusal):
+            release.build_tombstone_catalog(orphan_repair_digest, "edge", tombstone_installer, now)
+        with self.assertRaises(release.Refusal):
+            release.promote_catalog(orphan_repair_digest, now, "rc", source_channel="edge")
+
+        # Direct check_same_pins validates source models too: catches dropped edge-only orphans and bool/float sizeBytes aliasing.
+        rc_boards = set(release.supported_models.boards_for("rc"))
+        edge_only_idx = next(
+            i for i, m in enumerate(source["models"]) if m["deviceIdentifier"] not in rc_boards
+        )
+        dropped_orphan_source = json.loads(json.dumps(source))
+        dropped_orphan_source["models"][edge_only_idx]["repairManifestArtifact"] = dict(valid_repair_artifact)
+        promoted_from_clean = release.promote_catalog(source, now, "rc", source_channel="edge")
+        with self.assertRaises(release.Refusal):
+            release.check_same_pins(dropped_orphan_source, promoted_from_clean, "rc")
+
+        for bad_src_size, int_dst_size in ((True, 1), (5.0, 5)):
+            aliased_source = json.loads(json.dumps(repair_ok))
+            aliased_promoted = json.loads(json.dumps(promo_with_repair))
+            for m in aliased_source["models"]:
+                m["repairManifestArtifact"]["sizeBytes"] = bad_src_size
+            for m in aliased_promoted["models"]:
+                m["repairManifestArtifact"]["sizeBytes"] = int_dst_size
+            with self.assertRaises(release.Refusal, msg=("check_same_pins-alias", bad_src_size)):
+                release.check_same_pins(aliased_source, aliased_promoted, "rc")
+
+        # promote_catalog rejects trailing newline in revisions, tags, engineVersion, and evidenceRevision.
+        for field in (
+            "asahiInstallerTag",
+            "asahiInstallerRevision",
+            "asahiInstallerDataRevision",
+            "downstreamRevision",
+            "engineVersion",
+            "evidenceRevision",
+        ):
+            nl_promo = json.loads(json.dumps(source))
+            nl_promo["models"][0][field] = nl_promo["models"][0][field] + "\n"
+            with self.assertRaises(release.Refusal, msg=("promote-nl", field)):
+                release.promote_catalog(nl_promo, now, "rc", source_channel="edge")
+
+        # publish-channels empty-catalog rejects 2**64 wrap, 5000-digit, 0, negative, and future sequences without writing output.
+        for bad_seq in (str(overflow_u64), str(1 << 63), "9" * 5000, "0", "-1", "abc"):
+            out_path = self.directory / f"empty-bad-{abs(hash(bad_seq))}.json"
+            proc = subprocess.run(
+                [str(release.PUBLISH_CHANNELS), "empty-catalog", "--output", str(out_path), "--sequence", bad_seq],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, (bad_seq, proc.stdout, proc.stderr))
+            self.assertFalse(out_path.exists(), bad_seq)
+        good_empty = self.directory / "empty-good.json"
+        proc_ok = subprocess.run(
+            [str(release.PUBLISH_CHANNELS), "empty-catalog", "--output", str(good_empty), "--sequence", "1700000000"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        self.assertEqual(json.loads(good_empty.read_text())["sequence"], 1700000000)
+
+
 if __name__ == "__main__":
     unittest.main()

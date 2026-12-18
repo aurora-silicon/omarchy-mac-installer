@@ -86,6 +86,7 @@
       "apple,j516m": mac("MacBook Pro 16-inch (M3 Max, 2023)", "MacBook Pro", "M3"),
       "apple,j613": mac("MacBook Air 13-inch (M3, 2024)", "MacBook Air", "M3"),
       "apple,j615": mac("MacBook Air 15-inch (M3, 2024)", "MacBook Air", "M3"),
+      "apple,j575d": mac("Mac Studio (M3 Ultra, 2025)", "Mac Studio", "M3"),
       "apple,j604": mac("MacBook Pro 14-inch (M4, 2024)", "MacBook Pro", "M4"),
       "apple,j623": mac("iMac 24-inch (M4, 2024, two ports)", "iMac", "M4"),
       "apple,j624": mac("iMac 24-inch (M4, 2024, four ports)", "iMac", "M4"),
