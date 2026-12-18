@@ -1483,22 +1483,33 @@
             # `/Library` and `System/Library/CoreServices/SystemVersion.plist` from disk!
             mounts_root = root / "mounts"
             mounts_root.mkdir()
-            root_store = root_info["APFSPhysicalStores"][0]["APFSPhysicalStore"]
             vg_by_ct = {}
+            booted_vg = root_info.get("APFSVolumeGroupID")
+            booted_sys_ids = set()
             for c in vg_plist.get("Containers", []):
                 vg_by_ct[c.get("ContainerReference")] = c
                 vg_by_ct[c.get("APFSContainerUUID")] = c
+                for vg in c.get("VolumeGroups", []):
+                    if booted_vg and vg.get("APFSVolumeGroupUUID") == booted_vg:
+                        for v in vg.get("Volumes", []):
+                            if v.get("Role") == "System" and v.get("DeviceIdentifier"):
+                                booted_sys_ids.add(v["DeviceIdentifier"])
 
             vol_to_mount_dir = {}
             for ct in apfs_list.get("Containers", []):
-                store_id = ct.get("DesignatedPhysicalStore")
                 for vol in ct.get("Volumes", []):
                     dev_id = vol["DeviceIdentifier"]
                     mdir = mounts_root / dev_id
                     mdir.mkdir(parents=True, exist_ok=True)
                     roles = vol.get("Roles", [])
                     if "System" in roles:
-                        if store_id == root_store:
+                        mp = vol.get("MountPoint")
+                        is_booted_vol = (
+                            mp == "/"
+                            or dev_id in booted_sys_ids
+                            or any(s.get("MountPoint") == "/" for s in vol.get("Snapshots", []))
+                        )
+                        if is_booted_vol:
                             (mdir / "Library").mkdir(exist_ok=True)
                             cs = mdir / "System/Library/CoreServices"
                             cs.mkdir(parents=True, exist_ok=True)
@@ -1506,7 +1517,6 @@
                                 plistlib.dumps({"ProductVersion": fw["macos_ver"]})
                             )
                         else:
-                            mp = vol.get("MountPoint")
                             fs = mounted_volumes.get(mp) if mp else None
                             if fs is None:
                                 raise RuntimeError(f"Unmounted non-booted OS volume {dev_id} has no mock fs")

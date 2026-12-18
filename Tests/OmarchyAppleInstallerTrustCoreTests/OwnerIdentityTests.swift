@@ -410,6 +410,7 @@
             "DeviceIdentifier": "disk4s1",
             "VolumeUUID": realSystemUUID,
             "APFSVolumeGroupID": Self.sourceGroupUUID,
+            "APFSContainerReference": "disk4",
           ],
           "disk4s2": [
             "DeviceIdentifier": "disk4s2",
@@ -420,6 +421,7 @@
           prebootMount: [
             "DeviceIdentifier": "disk4s2",
             "VolumeUUID": Self.sourcePrebootUUID,
+            "APFSContainerReference": "disk4",
           ],
         ],
         apfsList: [
@@ -588,7 +590,11 @@
 
       // Preboot mount UUID drift fails closed.
       var driftedInfo = querier.infoByTarget
-      driftedInfo[prebootMount] = ["VolumeUUID": "88888888-8888-8888-8888-888888888888"]
+      driftedInfo[prebootMount] = [
+        "DeviceIdentifier": "disk4s2",
+        "VolumeUUID": "88888888-8888-8888-8888-888888888888",
+        "APFSContainerReference": "disk4",
+      ]
       let driftedPrebootQuerier = StubSystemQuerier(
         infoByTarget: driftedInfo,
         apfsList: querier.apfsList,
@@ -599,6 +605,98 @@
           .resolveLiveSourceContext()
       ) {
         XCTAssertEqual($0 as? OwnerIdentityError, .sourcePrebootIdentityChanged)
+      }
+
+      // Missing or contradictory container references & mounted-Preboot bindings fail closed.
+      let bindingTamperCases: [(String, [String: Any], OwnerIdentityError)] = [
+        (
+          "/",
+          [
+            "DeviceIdentifier": "disk4s1s1",
+            "VolumeUUID": snapshotUUID,
+            "APFSVolumeGroupID": Self.sourceGroupUUID,
+            "BooterDeviceIdentifier": "disk4s2",
+          ],
+          .sourceGroupIdentityChanged
+        ),
+        (
+          realSystemUUID,
+          [
+            "DeviceIdentifier": "disk4s1",
+            "VolumeUUID": realSystemUUID,
+            "APFSVolumeGroupID": Self.sourceGroupUUID,
+          ],
+          .sourceGroupIdentityChanged
+        ),
+        (
+          realSystemUUID,
+          [
+            "DeviceIdentifier": "disk4s1",
+            "VolumeUUID": realSystemUUID,
+            "APFSVolumeGroupID": Self.sourceGroupUUID,
+            "APFSContainerReference": "disk9",
+          ],
+          .sourceGroupIdentityChanged
+        ),
+        (
+          "disk4s2",
+          [
+            "DeviceIdentifier": "disk4s2",
+            "VolumeUUID": Self.sourcePrebootUUID,
+            "MountPoint": prebootMount,
+          ],
+          .sourcePrebootIdentityChanged
+        ),
+        (
+          "disk4s2",
+          [
+            "DeviceIdentifier": "disk9s2",
+            "VolumeUUID": Self.sourcePrebootUUID,
+            "APFSContainerReference": "disk4",
+            "MountPoint": prebootMount,
+          ],
+          .sourcePrebootIdentityChanged
+        ),
+        (
+          prebootMount,
+          [
+            "VolumeUUID": Self.sourcePrebootUUID,
+            "APFSContainerReference": "disk4",
+          ],
+          .sourcePrebootIdentityChanged
+        ),
+        (
+          prebootMount,
+          [
+            "DeviceIdentifier": "disk9s2",
+            "VolumeUUID": Self.sourcePrebootUUID,
+            "APFSContainerReference": "disk4",
+          ],
+          .sourcePrebootIdentityChanged
+        ),
+        (
+          prebootMount,
+          [
+            "DeviceIdentifier": "disk4s2",
+            "VolumeUUID": Self.sourcePrebootUUID,
+            "APFSContainerReference": "disk9",
+          ],
+          .sourcePrebootIdentityChanged
+        ),
+      ]
+      for (target, replacement, expectedError) in bindingTamperCases {
+        var tamperedInfo = querier.infoByTarget
+        tamperedInfo[target] = replacement
+        let tamperedQuerier = StubSystemQuerier(
+          infoByTarget: tamperedInfo,
+          apfsList: querier.apfsList,
+          listUsersByVolume: [:]
+        )
+        XCTAssertThrowsError(
+          try LiveSourceOwnerBootstrapReader(querier: tamperedQuerier).resolveLiveSourceContext()
+        ) {
+          XCTAssertEqual($0 as? OwnerIdentityError, expectedError, "target=\(target)")
+        }
       }
 
       // `verifySourceVolumeOwner` rejects caller-supplied context if live resolution disagrees!

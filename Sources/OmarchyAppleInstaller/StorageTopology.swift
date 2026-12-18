@@ -146,11 +146,12 @@
   }
 
   /// Whether an APFS OS installation's `/Library` and `SystemVersion*.plist`
-  /// were directly observed (mounted/booted) or left uninspected because the
-  /// System volume was unmounted during a read-only probe.
+  /// were directly observed (mounted/booted), left uninspected because the
+  /// System volume was unmounted, or unreadable due to `EACCES`/`EPERM`.
   public enum StorageAPFSOSInspectionState: Equatable, Sendable {
     case verifiedMounted
     case unmountedUnverified
+    case unreadablePermissionDenied
   }
 
   /// One OS or macOS stub discovered inside an APFS container.
@@ -187,6 +188,10 @@
 
     public var isUnmountedUnverified: Bool {
       inspectionState == .unmountedUnverified
+    }
+
+    public var isUnreadablePermissionDenied: Bool {
+      inspectionState == .unreadablePermissionDenied
     }
   }
 
@@ -926,8 +931,8 @@
         physicalStoreSize >= rootContainerCeiling,
         rootContainerFree <= rootContainerSize
       else {
-        throw AppleSiliconHostInspectionError.unsupportedStorage(
-          "invalid-apfs-size-relationship"
+        throw AppleSiliconHostInspectionError.inconsistentResizeMetrics(
+          "inconsistent macOS container size metrics"
         )
       }
       // Match `omarchy_asahi.py:1885-1899`: accept `MinimumSizeNoGuard > MinimumSizePreferred`
@@ -1224,12 +1229,19 @@
       container: StorageAPFSContainer,
       isEdu128GB: Bool
     ) -> Bool {
-      if container.osInstallations.contains(where: { $0.isUnmountedUnverified }) {
+      if container.osInstallations.contains(where: { $0.isUnreadablePermissionDenied }) {
         return false
       }
       let hasNonStubOS = container.osInstallations.contains { $0.version != nil && !$0.isStub }
       if hasNonStubOS {
         return true
+      }
+      // For an unmounted secondary OS container, version/stub status is unknown
+      // unprivileged; probe resize limits whenever `capacityFreeBytes` exceeds
+      // the lowest possible `can_resize` threshold (`1 GB + 500 MB`) so Python
+      // fallback never selects a container without probed `MinimumSizeNoGuard`.
+      if container.osInstallations.contains(where: { $0.isUnmountedUnverified }) {
+        return container.capacityFreeBytes > 1_000_000_000 + 500_000_000
       }
       let hasAnyOS = container.osInstallations.contains { $0.version != nil }
       let minFree: UInt64 = (hasAnyOS && !isEdu128GB) ? 38_000_000_000 : 1_000_000_000
@@ -1401,11 +1413,13 @@
           if libraryState == .unreadablePermissionDenied
             || versionResult == .unreadablePermissionDenied
           {
-            // A private-umask volume readable only by root cannot be safely
-            // classified unprivileged without risking `layout_digest` drift.
+            // A private-umask volume readable only by root cannot be verified by
+            // unprivileged Python either (`.28/osenum.py:218-233` hits the same
+            // PermissionError, diverging from root execution). Distinguish it
+            // from `.unmountedUnverified` so callers fail closed without fallback.
             isStub = false
             version = nil
-            inspectionState = .unmountedUnverified
+            inspectionState = .unreadablePermissionDenied
           } else {
             isStub = (libraryState == .absent)
             if case .found(let foundVersion) = versionResult {

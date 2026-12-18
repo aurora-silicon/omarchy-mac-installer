@@ -913,7 +913,8 @@
     case unsupportedDevice(String)
     case imageNotQualifiedForDevice(String)
     case unverifiedUnmountedOSContainer(partitionIdentifier: String)
-    case stubSizeDriftOnFallback(stagedStubSizeBytes: UInt64, bundledStubSizeBytes: UInt64)
+    case unreadableOSContainerPermissionDenied(partitionIdentifier: String)
+    case metadataDriftOnFallback(detail: String)
     case incompleteExistingInstall(String)
     case invalidPlanRequest(String)
   }
@@ -1028,13 +1029,21 @@
             diskUnchanged: true,
             summary: detail
           )
-        case .stubSizeDriftOnFallback(let staged, let bundled):
+        case .unreadableOSContainerPermissionDenied(let partitionIdentifier):
           return EngineFailureNotice(
             reason: .unclassified,
             exitStatus: 1,
             diskUnchanged: true,
             summary:
-              "omarchy_planner.PlanningError: unmounted APFS volume fallback refused because staged stub size (\(staged)B) differs from bundled engine stub size (\(bundled)B)"
+              "omarchy_planner.PlanningError: mounted APFS OS container \(partitionIdentifier) is not readable unprivileged"
+          )
+        case .metadataDriftOnFallback(let detail):
+          return EngineFailureNotice(
+            reason: .unclassified,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary:
+              "omarchy_planner.PlanningError: unmounted APFS volume fallback refused due to staged vs bundled metadata drift (\(detail))"
           )
         default:
           return nil
@@ -1101,6 +1110,20 @@
           partitionSizeBytes: topology.macOSPhysicalStoreSizeBytes,
           containerCeilingBytes: topology.macOSContainerCeilingBytes
         )
+      }
+
+      // Mounted secondary OS containers that fail with EACCES/EPERM cannot be
+      // verified by unprivileged Python either (`.28/osenum.py:218-233` hits
+      // the same PermissionError while root execution reads the file). Fail
+      // closed directly without invoking unprivileged Python fallback.
+      for partition in topology.partitions where partition.contentType == "Apple_APFS" {
+        if let container = topology.container(forPhysicalStore: partition.identifier),
+          container.osInstallations.contains(where: { $0.isUnreadablePermissionDenied })
+        {
+          throw NativePlanningError.unreadableOSContainerPermissionDenied(
+            partitionIdentifier: partition.identifier
+          )
+        }
       }
 
       // Never guess stub/version for unmounted non-booted APFS OS containers:
@@ -1472,10 +1495,53 @@
       return candidates
     }
 
-    /// Extra reserve bytes needed when `MinimumSizeNoGuard > MinimumSizePreferred`
-    /// so a planned resize never crosses `omarchy_asahi.py:1885-1899`'s
-    /// `max(MinimumSizePreferred, MinimumSizeNoGuard)` shrink guard, while
-    /// preserving exact `omarchy_planner.py` `layout_digest` parity.
+    /// Computes per-container extra container-floor bytes when
+    /// `MinimumSizeNoGuard > MinimumSizePreferred` so each resize candidate
+    /// enforces its own `max(MinimumSizePreferred, MinimumSizeNoGuard)` shrink
+    /// guard (`omarchy_asahi.py:1885-1899`) without penalizing sibling
+    /// containers, while preserving exact `omarchy_planner.py` `layout_digest`
+    /// parity. Fails closed if any selectable resize candidate lacks probed
+    /// `resizeLimits` or reports an out-of-range `MinimumSizeNoGuard`.
+    public func perContainerNoGuardAdditionalFloors(
+      for topology: StorageTopology,
+      inventory: ValidatedEngineInventory
+    ) throws -> [String: UInt64] {
+      var floors = [String: UInt64]()
+      for candidate in inventory.candidates where candidate.kind == "resize" {
+        guard let container = topology.container(forPhysicalStore: candidate.sourceIdentifier),
+          let limits = container.resizeLimits
+        else {
+          let shrinkable =
+            candidate.lengthBytes > candidate.minimumContainerBytes
+            ? candidate.lengthBytes - candidate.minimumContainerBytes : 0
+          if shrinkable >= candidate.minimumInstallBytes {
+            throw NativePlanningError.inconsistentResizeMetrics(
+              "missing resize limits for \(candidate.sourceIdentifier)"
+            )
+          }
+          floors[candidate.sourceIdentifier] = candidate.lengthBytes
+          continue
+        }
+        if let noGuard = limits.minimumNoGuardSizeBytes {
+          guard noGuard > 0, noGuard <= container.capacityCeilingBytes else {
+            throw NativePlanningError.inconsistentResizeMetrics(
+              "inconsistent MinimumSizeNoGuard for \(candidate.sourceIdentifier)"
+            )
+          }
+        }
+        let effectiveMinimum = limits.effectiveMinimumSizeBytes
+        let delta =
+          effectiveMinimum > candidate.minimumContainerBytes
+          ? effectiveMinimum - candidate.minimumContainerBytes : 0
+        if delta > 0 {
+          floors[candidate.sourceIdentifier] = delta
+        }
+      }
+      return floors
+    }
+
+    /// Extra reserve bytes needed for a single container when
+    /// `MinimumSizeNoGuard > MinimumSizePreferred`.
     public func noGuardAdditionalReserveBytes(
       for topology: StorageTopology,
       sourceIdentifier: String,

@@ -498,10 +498,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       } catch NativePlanningError.unverifiedUnmountedOSContainer {
         // Explicit fallback to the staged catalog Python engine ONLY when an
         // unmounted non-booted APFS OS container requires root/mount inspection
-        // in `osenum.py`, and ONLY when bundled vs staged `stubSize` match so
-        // Python `inspect` cannot drift from execution's `layout_digest`.
+        // in `osenum.py`, and ONLY when all inventory-affecting metadata fields
+        // match bundled `installer_data.json` so Python `inspect` cannot drift
+        // from execution's `layout_digest`.
         do {
-          try Self.validatePythonFallbackStubSizeParity(
+          try Self.validatePythonFallbackMetadataParity(
             firmware: firmware,
             stagedMetadata: metadata
           )
@@ -559,17 +560,23 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     if !existing.isEmpty {
       return .existingInstallChoice(existing)
     }
-    let noGuardExtraReserve = Self.noGuardAdditionalReserveBytes(
-      for: freshTopology,
-      inventory: inventory
-    )
-    let effectiveReserve =
-      planningReserve.addingReportingOverflow(noGuardExtraReserve).overflow
-      ? UInt64.max : planningReserve + noGuardExtraReserve
+    let noGuardFloors: [String: UInt64]
+    do {
+      noGuardFloors = try NativeInstallPlanner().perContainerNoGuardAdditionalFloors(
+        for: freshTopology,
+        inventory: inventory
+      )
+    } catch {
+      if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
+        throw EngineXPCSubmissionError.engineFailed(notice)
+      }
+      throw error
+    }
     let recommendation = try InstallerAllocationRecommendation(
       inventory: inventory,
       targetBytes: omarchyBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
-      reservedBytes: effectiveReserve,
+      reservedBytes: planningReserve,
+      additionalMinimumContainerBytesBySource: noGuardFloors,
       snapshotConstraint: {
         APFSSnapshotInspector().constraint(in: freshTopology)
       }
@@ -903,14 +910,21 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     if case .fits(let maximumBytes) = space {
       chipAndSpace += " · up to \(PlainLanguage.bytes(maximumBytes)) for Omarchy"
     }
+    let metricsBlockingReason: String?
+    if case .metricsInvalid(let detail) = space {
+      metricsBlockingReason = detail
+    } else {
+      metricsBlockingReason = nil
+    }
 
     return HostDisplay(
       chipAndSpace: chipAndSpace,
       chipAndFreeSpace: chipAndFreeSpace,
-      supported: !blocked && incompleteReason == nil && engine?.support == .supported,
+      supported: !blocked && incompleteReason == nil && metricsBlockingReason == nil
+        && engine?.support == .supported,
       blockingReason: blockingReason(
         host: host,
-        engineFailure: engineFailure ?? incompleteReason
+        engineFailure: engineFailure ?? incompleteReason ?? metricsBlockingReason
       ),
       existingInstalls: existing,
       spaceShortfall: space?.shortfall,
@@ -920,9 +934,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     )
   }
 
-  private enum SpaceCheck {
+  enum SpaceCheck: Equatable {
     case fits(maximumBytes: UInt64)
     case shortfall(InstallerAllocationRecommendationError)
+    case metricsInvalid(String)
 
     var shortfall: InstallerAllocationRecommendationError? {
       if case .shortfall(let error) = self { error } else { nil }
@@ -931,9 +946,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   /// Runs the allocation recommendation on the bundled engine's inventory, so
   /// a disk that cannot hold Omarchy is reported before the catalog is fetched
-  /// or the release downloaded. The handoff reserve is not known yet, so this
-  /// can only be more generous than the check after the download.
-  private static func spaceCheck(
+  /// or the release downloaded. Applies per-container `MinimumSizeNoGuard`
+  /// floors when `topology` is available. The handoff reserve is not known yet,
+  /// so this can only be more generous than the check after the download.
+  static func spaceCheck(
     engine: ValidatedEngineTranscript?,
     host: AppleSiliconHostInspection,
     topology: StorageTopology?
@@ -942,8 +958,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       return nil
     }
     do {
+      let noGuardFloors =
+        try topology.map {
+          try NativeInstallPlanner().perContainerNoGuardAdditionalFloors(
+            for: $0,
+            inventory: inventory
+          )
+        } ?? [:]
       let recommendation = try InstallerAllocationRecommendation(
         inventory: inventory,
+        additionalMinimumContainerBytesBySource: noGuardFloors,
         snapshotConstraint: {
           if let topology {
             return APFSSnapshotInspector().constraint(in: topology)
@@ -954,51 +978,57 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       return .fits(maximumBytes: recommendation.maximumBytes)
     } catch let error as InstallerAllocationRecommendationError {
       return .shortfall(error)
+    } catch let error as NativePlanningError {
+      if case .inconsistentResizeMetrics(let detail) = error {
+        return .metricsInvalid("macOS storage resize metrics couldn’t be verified (\(detail)).")
+      }
+      return nil
     } catch {
       return nil
     }
   }
 
-  /// Refuses the bundled-metadata Python fallback when the staged catalog's
-  /// `supported_fw` selects a different stub size than bundled `installer_data.json`
-  /// (e.g. M3 Air J613 staged `26.6.2` 6 GB stub vs bundled 2.5 GB stub),
-  /// preventing `layout_digest` drift between `inspect` and `install`.
-  static func validatePythonFallbackStubSizeParity(
+  /// Refuses the bundled-metadata Python fallback when ANY inventory-affecting
+  /// staged metadata field (`stubSize`, `minimumOSBytes`, `recommendedOSBytes`,
+  /// `isExpandable`, `defaultOSName`) differs from bundled `installer_data.json`,
+  /// preventing `layout_digest` or candidate-eligibility drift between unprivileged
+  /// Python `inspect` and root `install`.
+  static func validatePythonFallbackMetadataParity(
     firmware: HostFirmwareProfile,
     stagedMetadata: InstallerPayloadMetadata,
     firmwareCatalog: FirmwareCatalog = .current
   ) throws {
+    let bundled = InstallerPayloadMetadata.bundledDefault
     let stagedStubSize = firmwareCatalog.stubSizeBytes(
       host: firmware,
       supportedFirmware: stagedMetadata.supportedFirmware
     )
     let bundledStubSize = firmwareCatalog.stubSizeBytes(
       host: firmware,
-      supportedFirmware: InstallerPayloadMetadata.bundledDefault.supportedFirmware
+      supportedFirmware: bundled.supportedFirmware
     )
-    guard stagedStubSize == bundledStubSize else {
-      throw NativePlanningError.stubSizeDriftOnFallback(
-        stagedStubSizeBytes: stagedStubSize,
-        bundledStubSizeBytes: bundledStubSize
+    var drifts = [String]()
+    if stagedStubSize != bundledStubSize {
+      drifts.append("stubSize \(stagedStubSize)B != \(bundledStubSize)B")
+    }
+    if stagedMetadata.minimumOSBytes != bundled.minimumOSBytes {
+      drifts.append(
+        "minimumOSBytes \(stagedMetadata.minimumOSBytes)B != \(bundled.minimumOSBytes)B")
+    }
+    if stagedMetadata.recommendedOSBytes != bundled.recommendedOSBytes {
+      drifts.append(
+        "recommendedOSBytes \(stagedMetadata.recommendedOSBytes)B != \(bundled.recommendedOSBytes)B"
       )
     }
-  }
-
-  static func noGuardAdditionalReserveBytes(
-    for topology: StorageTopology,
-    inventory: ValidatedEngineInventory
-  ) -> UInt64 {
-    let planner = NativeInstallPlanner()
-    var extra: UInt64 = 0
-    for candidate in inventory.candidates where candidate.kind == "resize" {
-      let delta = planner.noGuardAdditionalReserveBytes(
-        for: topology,
-        sourceIdentifier: candidate.sourceIdentifier,
-        plannedMinimumContainerBytes: candidate.minimumContainerBytes
-      )
-      extra = max(extra, delta)
+    if stagedMetadata.isExpandable != bundled.isExpandable {
+      drifts.append("isExpandable \(stagedMetadata.isExpandable) != \(bundled.isExpandable)")
     }
-    return extra
+    if stagedMetadata.defaultOSName != bundled.defaultOSName {
+      drifts.append("defaultOSName differs")
+    }
+    guard drifts.isEmpty else {
+      throw NativePlanningError.metadataDriftOnFallback(detail: drifts.joined(separator: ", "))
+    }
   }
 
   /// Existing complete Omarchy installs reported either as engine `replace`

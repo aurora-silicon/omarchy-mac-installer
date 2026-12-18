@@ -1,10 +1,10 @@
 #if os(macOS)
   import Foundation
-  import OmarchyAppleInstallerTrustCore
   import OmarchyInstallerUXCore
   import XCTest
 
   @testable import OmarchyAppleInstallerApp
+  @testable import OmarchyAppleInstallerTrustCore
 
   final class Phase2LiveEnvironmentTests: XCTestCase {
     private static let gib: UInt64 = 1_073_741_824
@@ -208,9 +208,9 @@
       XCTAssertTrue(partialReason?.contains("Remove Omarchy") == true)
     }
 
-    func testPythonFallbackRefusesWhenStagedStubSizeDriftsFromBundledMetadata() throws {
-      // M3 Air (`j613ap`): bundled `["13.5", "14.8.3"]` selects 2.5 GB stub while staged
-      // `["26.6.2"]` selects 6 GB stub -> fallback MUST refuse instead of risking layout drift!
+    func testPythonFallbackRefusesWhenAnyInventoryAffectingMetadataFieldDrifts() throws {
+      // 1. M3 Air (`j613ap`): bundled `["13.5", "14.8.3"]` selects 2.5 GB stub while staged
+      //    `["26.6.2"]` selects 6 GB stub -> fallback MUST refuse!
       let m3Air = HostFirmwareProfile(
         deviceClass: "j613ap",
         chipID: 0x8122,
@@ -224,21 +224,19 @@
         partitions: InstallerPayloadMetadata.bundledDefault.partitions
       )
       XCTAssertThrowsError(
-        try LiveInstallerEnvironment.validatePythonFallbackStubSizeParity(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
           firmware: m3Air,
           stagedMetadata: macOS26OnlyMeta
         )
       ) { error in
-        XCTAssertEqual(
-          error as? NativePlanningError,
-          .stubSizeDriftOnFallback(
-            stagedStubSizeBytes: FirmwareCatalog.macOS26StubSizeBytes,
-            bundledStubSizeBytes: FirmwareCatalog.defaultStubSizeBytes
-          )
-        )
+        guard case NativePlanningError.metadataDriftOnFallback(let detail) = error else {
+          return XCTFail("Expected metadataDriftOnFallback, got \(error)")
+        }
+        XCTAssertTrue(detail.contains("stubSize"))
       }
 
-      // M1 Pro (`j314sap`): both bundled and staged edge select 2.5 GB stub -> allowed!
+      // 2. M1 Pro (`j314sap`): same 2.5 GB stub, but staged Root partition grew by +2 GiB
+      //    -> changes candidate eligibility and MUST refuse fallback!
       let m1Pro = HostFirmwareProfile(
         deviceClass: "j314sap",
         chipID: 0x6000,
@@ -246,17 +244,328 @@
         macOSVersion: "26.6.2",
         sfrRestoreVersion: "25.7.83.0.0,0"
       )
-      let edgeMeta = InstallerPayloadMetadata(
+      let largerRootPartitions = InstallerPayloadMetadata.bundledDefault.partitions.map { spec in
+        spec.expand
+          ? InstallerPayloadMetadata.PartitionSpec(
+            name: spec.name,
+            type: spec.type,
+            sizeBytes: spec.sizeBytes + 2 * 1_073_741_824,
+            expand: spec.expand
+          )
+          : spec
+      }
+      let largerRootMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["13.5", "14.8.3", "26.6.2"],
+        partitions: largerRootPartitions
+      )
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
+          firmware: m1Pro,
+          stagedMetadata: largerRootMeta
+        )
+      ) { error in
+        guard case NativePlanningError.metadataDriftOnFallback(let detail) = error else {
+          return XCTFail("Expected metadataDriftOnFallback, got \(error)")
+        }
+        XCTAssertTrue(detail.contains("minimumOSBytes"))
+      }
+
+      // 3. Same stub and minimum size, but `isExpandable` flipped (changes recommendedOSBytes)
+      //    or `defaultOSName` changed -> MUST refuse fallback!
+      let nonExpandableMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["13.5", "14.8.3"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions.map {
+          InstallerPayloadMetadata.PartitionSpec(
+            name: $0.name, type: $0.type, sizeBytes: $0.sizeBytes, expand: false
+          )
+        }
+      )
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
+          firmware: m1Pro,
+          stagedMetadata: nonExpandableMeta
+        )
+      ) { error in
+        guard case NativePlanningError.metadataDriftOnFallback(let detail) = error else {
+          return XCTFail("Expected metadataDriftOnFallback, got \(error)")
+        }
+        XCTAssertTrue(detail.contains("recommendedOSBytes"))
+      }
+
+      let renamedOSMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy Next",
+        supportedFirmware: ["13.5", "14.8.3"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
+          firmware: m1Pro,
+          stagedMetadata: renamedOSMeta
+        )
+      ) { error in
+        guard case NativePlanningError.metadataDriftOnFallback(let detail) = error else {
+          return XCTFail("Expected metadataDriftOnFallback, got \(error)")
+        }
+        XCTAssertTrue(detail.contains("defaultOSName"))
+      }
+
+      // 4. M1 Pro (`j314sap`) with matching stub, partition sizes, expandability, and name -> allowed!
+      let matchingEdgeMeta = InstallerPayloadMetadata(
         defaultOSName: "Omarchy",
         supportedFirmware: ["13.5", "14.8.3", "26.6.2"],
         partitions: InstallerPayloadMetadata.bundledDefault.partitions
       )
       XCTAssertNoThrow(
-        try LiveInstallerEnvironment.validatePythonFallbackStubSizeParity(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
           firmware: m1Pro,
-          stagedMetadata: edgeMeta
+          stagedMetadata: matchingEdgeMeta
         )
       )
+    }
+
+    func testWelcomeAndPlanNoGuardFloorsApplyPerContainerAndRejectUnprobedResizeCandidate() throws {
+      let isc = StoragePartition(
+        identifier: "disk0s1",
+        uuid: "11111111-1111-1111-1111-111111111111",
+        contentType: "Apple_APFS_ISC",
+        offsetBytes: 24_576,
+        sizeBytes: 524_288_000
+      )
+      // Container A (`disk0s2`): 400 GB, preferred min 200 GB, but NoGuard min 390 GB
+      // -> only 10 GB shrinkable (cannot fit 40 GB Omarchy!).
+      let storeA = StoragePartition(
+        identifier: "disk0s2",
+        uuid: "22222222-2222-2222-2222-222222222222",
+        contentType: "Apple_APFS",
+        offsetBytes: isc.endBytes,
+        sizeBytes: 400_000_000_000
+      )
+      // Container B (`disk0s3`): 300 GB, preferred min 120 GB, NoGuard min 110 GB
+      // -> 180 GB shrinkable (MUST stay eligible and NOT be penalized by Container A's NoGuard!).
+      let storeB = StoragePartition(
+        identifier: "disk0s3",
+        uuid: "33333333-3333-3333-3333-333333333333",
+        contentType: "Apple_APFS",
+        offsetBytes: storeA.endBytes,
+        sizeBytes: 300_000_000_000
+      )
+      let recovery = StoragePartition(
+        identifier: "disk0s4",
+        uuid: "44444444-4444-4444-4444-444444444444",
+        contentType: "Apple_APFS_Recovery",
+        offsetBytes: storeB.endBytes,
+        sizeBytes: 5_368_664_064
+      )
+      let diskSize = recovery.endBytes
+      let limitsA = APFSResizeLimits(
+        minimumPreferredSizeBytes: 200_000_000_000,
+        minimumNoGuardSizeBytes: 390_000_000_000,
+        currentSizeBytes: storeA.sizeBytes,
+        maximumSizeBytes: storeA.sizeBytes
+      )
+      let limitsB = APFSResizeLimits(
+        minimumPreferredSizeBytes: 120_000_000_000,
+        minimumNoGuardSizeBytes: 110_000_000_000,
+        currentSizeBytes: storeB.sizeBytes,
+        maximumSizeBytes: storeB.sizeBytes
+      )
+      let containerA = StorageAPFSContainer(
+        containerReference: "disk3",
+        containerUUID: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA",
+        physicalStoreIdentifier: "disk0s2",
+        physicalStoreUUID: storeA.uuid,
+        capacityCeilingBytes: storeA.sizeBytes,
+        capacityFreeBytes: 220_000_000_000,
+        volumes: [],
+        osInstallations: [
+          StorageAPFSOSInstallation(
+            volumeGroupUUID: "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB",
+            label: "Macintosh HD",
+            isStub: false,
+            version: "15.6",
+            systemVolumeIdentifier: "disk3s1",
+            dataVolumeIdentifier: "disk3s5"
+          )
+        ],
+        resizeLimits: limitsA
+      )
+      let containerB = StorageAPFSContainer(
+        containerReference: "disk4",
+        containerUUID: "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC",
+        physicalStoreIdentifier: "disk0s3",
+        physicalStoreUUID: storeB.uuid,
+        capacityCeilingBytes: storeB.sizeBytes,
+        capacityFreeBytes: 190_000_000_000,
+        volumes: [],
+        osInstallations: [],
+        resizeLimits: limitsB
+      )
+      let multiTopology = StorageTopology(
+        diskIdentifier: "disk0",
+        deviceTreePath: "IODeviceTree:/arm-io/ans",
+        diskSizeBytes: diskSize,
+        contentScheme: "GUID_partition_scheme",
+        isInternal: true,
+        isPhysical: true,
+        fileVaultEnabled: true,
+        macOSContainerIdentifier: "disk3",
+        macOSContainerUUID: containerA.containerUUID,
+        macOSPhysicalStoreIdentifier: "disk0s2",
+        macOSPhysicalStoreUUID: storeA.uuid,
+        macOSContainerSizeBytes: storeA.sizeBytes,
+        macOSContainerCeilingBytes: storeA.sizeBytes,
+        macOSContainerFreeBytes: containerA.capacityFreeBytes,
+        macOSPhysicalStoreSizeBytes: storeA.sizeBytes,
+        macOSResizeLimits: limitsA,
+        partitions: [isc, storeA, storeB, recovery],
+        containers: [containerA, containerB]
+      )
+      let firmware = HostFirmwareProfile(
+        deviceClass: "j314sap",
+        chipID: 0x6000,
+        systemFirmwareVersion: "iBoot-10151.140.19",
+        macOSVersion: "15.6",
+        sfrRestoreVersion: "23.10.220.0.0,0"
+      )
+      let inspected = try NativeInstallPlanner().inspect(
+        topology: multiTopology,
+        firmware: firmware
+      )
+      let inventory = try XCTUnwrap(inspected.validated.inventory)
+      let floors = try NativeInstallPlanner().perContainerNoGuardAdditionalFloors(
+        for: multiTopology,
+        inventory: inventory
+      )
+      XCTAssertGreaterThan(floors["disk0s2"] ?? 0, 100_000_000_000)
+      XCTAssertNil(floors["disk0s3"])
+
+      // Container B (`disk0s3`) wins cleanly even though Container A is blocked by NoGuard!
+      // 300 GB - (110 GB used + 38 GB macOS reserve) = 152 GB; minus 5% drift margin = 144.4 GB.
+      let rec = try InstallerAllocationRecommendation(
+        inventory: inventory,
+        additionalMinimumContainerBytesBySource: floors
+      )
+      XCTAssertEqual(rec.candidate.sourceIdentifier, "disk0s3")
+      XCTAssertEqual(rec.maximumBytes, 144_399_400_960)
+
+      // Welcome `spaceCheck` applies per-container NoGuard too!
+      let host = AppleSiliconHostInspection(
+        identity: AppleMacIdentity(
+          model: "MacBookPro18,3", chip: "Apple M1 Pro", deviceIdentifier: "apple,j314s"
+        ),
+        eligibility: .requiresSignedCatalog,
+        macOSVersion: "Version 15.6",
+        powerSource: .ac,
+        fileVaultEnabled: true,
+        storage: multiTopology.apfsStorageInspection
+      )
+      let welcomeSpace = LiveInstallerEnvironment.spaceCheck(
+        engine: inspected.validated,
+        host: host,
+        topology: multiTopology
+      )
+      guard case .fits(let welcomeMax) = welcomeSpace else {
+        return XCTFail(
+          "Expected Welcome .fits via Container B, got \(String(describing: welcomeSpace))")
+      }
+      XCTAssertEqual(welcomeMax, rec.maximumBytes)
+
+      // Single-container high NoGuard triggers Welcome `.shortfall(.insufficientSpace)`!
+      let singleRecovery = StoragePartition(
+        identifier: "disk0s3",
+        uuid: "44444444-4444-4444-4444-444444444444",
+        contentType: "Apple_APFS_Recovery",
+        offsetBytes: storeA.endBytes,
+        sizeBytes: 5_368_664_064
+      )
+      let singleConstrainedTopology = StorageTopology(
+        diskIdentifier: "disk0",
+        deviceTreePath: "IODeviceTree:/arm-io/ans",
+        diskSizeBytes: singleRecovery.endBytes,
+        contentScheme: "GUID_partition_scheme",
+        isInternal: true,
+        isPhysical: true,
+        fileVaultEnabled: true,
+        macOSContainerIdentifier: "disk3",
+        macOSContainerUUID: containerA.containerUUID,
+        macOSPhysicalStoreIdentifier: "disk0s2",
+        macOSPhysicalStoreUUID: storeA.uuid,
+        macOSContainerSizeBytes: storeA.sizeBytes,
+        macOSContainerCeilingBytes: storeA.sizeBytes,
+        macOSContainerFreeBytes: containerA.capacityFreeBytes,
+        macOSPhysicalStoreSizeBytes: storeA.sizeBytes,
+        macOSResizeLimits: limitsA,
+        partitions: [isc, storeA, singleRecovery],
+        containers: [containerA]
+      )
+      let singleInspected = try NativeInstallPlanner().inspect(
+        topology: singleConstrainedTopology,
+        firmware: firmware
+      )
+      let singleWelcome = LiveInstallerEnvironment.spaceCheck(
+        engine: singleInspected.validated,
+        host: host,
+        topology: singleConstrainedTopology
+      )
+      guard case .shortfall(.insufficientSpace) = singleWelcome else {
+        return XCTFail(
+          "Expected Welcome .shortfall(.insufficientSpace), got \(String(describing: singleWelcome))"
+        )
+      }
+
+      // Unprobed selectable resize candidate MUST fail closed (`metricsInvalid` / `inconsistentResizeMetrics`)!
+      let unprobedContainerB = StorageAPFSContainer(
+        containerReference: containerB.containerReference,
+        containerUUID: containerB.containerUUID,
+        physicalStoreIdentifier: containerB.physicalStoreIdentifier,
+        physicalStoreUUID: containerB.physicalStoreUUID,
+        capacityCeilingBytes: containerB.capacityCeilingBytes,
+        capacityFreeBytes: containerB.capacityFreeBytes,
+        volumes: [],
+        osInstallations: [],
+        resizeLimits: nil
+      )
+      let unprobedTopology = StorageTopology(
+        diskIdentifier: "disk0",
+        deviceTreePath: "IODeviceTree:/arm-io/ans",
+        diskSizeBytes: diskSize,
+        contentScheme: "GUID_partition_scheme",
+        isInternal: true,
+        isPhysical: true,
+        fileVaultEnabled: true,
+        macOSContainerIdentifier: "disk3",
+        macOSContainerUUID: containerA.containerUUID,
+        macOSPhysicalStoreIdentifier: "disk0s2",
+        macOSPhysicalStoreUUID: storeA.uuid,
+        macOSContainerSizeBytes: storeA.sizeBytes,
+        macOSContainerCeilingBytes: storeA.sizeBytes,
+        macOSContainerFreeBytes: containerA.capacityFreeBytes,
+        macOSPhysicalStoreSizeBytes: storeA.sizeBytes,
+        macOSResizeLimits: limitsA,
+        partitions: [isc, storeA, storeB, recovery],
+        containers: [containerA, unprobedContainerB]
+      )
+      XCTAssertThrowsError(
+        try NativeInstallPlanner().perContainerNoGuardAdditionalFloors(
+          for: unprobedTopology,
+          inventory: inventory
+        )
+      ) { error in
+        guard case NativePlanningError.inconsistentResizeMetrics = error else {
+          return XCTFail("Expected inconsistentResizeMetrics, got \(error)")
+        }
+      }
+      let unprobedWelcome = LiveInstallerEnvironment.spaceCheck(
+        engine: inspected.validated,
+        host: host,
+        topology: unprobedTopology
+      )
+      guard case .metricsInvalid = unprobedWelcome else {
+        return XCTFail(
+          "Expected Welcome .metricsInvalid, got \(String(describing: unprobedWelcome))")
+      }
     }
 
     // MARK: - B4: Native Firmware & Resize Diagnostics Map to Existing PlainLanguage Cards
@@ -288,14 +597,21 @@
 
       let driftNotice = try XCTUnwrap(
         NativeInstallPlanner.engineFailureNotice(
-          for: NativePlanningError.stubSizeDriftOnFallback(
-            stagedStubSizeBytes: FirmwareCatalog.macOS26StubSizeBytes,
-            bundledStubSizeBytes: FirmwareCatalog.defaultStubSizeBytes
-          )
+          for: NativePlanningError.metadataDriftOnFallback(detail: "stubSize drift")
         )
       )
       XCTAssertTrue(driftNotice.diskUnchanged)
-      XCTAssertTrue(driftNotice.summary.contains("stub size"))
+      XCTAssertTrue(driftNotice.summary.contains("metadata drift"))
+
+      let deniedNotice = try XCTUnwrap(
+        NativeInstallPlanner.engineFailureNotice(
+          for: NativePlanningError.unreadableOSContainerPermissionDenied(
+            partitionIdentifier: "disk0s3"
+          )
+        )
+      )
+      XCTAssertTrue(deniedNotice.diskUnchanged)
+      XCTAssertTrue(deniedNotice.summary.contains("disk0s3"))
     }
 
     // MARK: - B5: LiveInstallerEnvironment Execution Authorization Wiring

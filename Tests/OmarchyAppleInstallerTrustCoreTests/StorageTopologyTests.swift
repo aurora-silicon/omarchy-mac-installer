@@ -626,6 +626,44 @@
         }
       }
 
+      // Container ceiling exceeding physical store size or free > total MUST also map to
+      // `.inconsistentResizeMetrics` so PlainLanguage renders the resize-metrics card.
+      let ceilingExceedsStoreRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .partitionInfo(let id) = command, id.rawValue == "disk0s2" else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        plist["Size"] = 100_000_000_000
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(
+        try StorageTopologyProbe(commands: ceilingExceedsStoreRunner).probe()
+      ) {
+        guard case AppleSiliconHostInspectionError.inconsistentResizeMetrics = $0 else {
+          return XCTFail("Expected inconsistentResizeMetrics, got \($0)")
+        }
+      }
+
+      let freeExceedsTotalRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .rootDiskInfo = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        plist["APFSContainerFree"] = 999_999_999_999_999
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(
+        try StorageTopologyProbe(commands: freeExceedsTotalRunner).probe()
+      ) {
+        guard case AppleSiliconHostInspectionError.inconsistentResizeMetrics = $0 else {
+          return XCTFail("Expected inconsistentResizeMetrics, got \($0)")
+        }
+      }
+
       // 7. Missing or float `diskInfo["Size"]`, missing `APFSVolumeGroupID`, and
       //    non-ISC raw `Partitions[0]["Content"]` fail closed.
       let missingDiskInfoSizeRunner = OverrideFixtureRunner(directory: fixture) { command, data in
@@ -751,8 +789,8 @@
       XCTAssertNil(mountedStub.version)
 
       // 3. Permission-denied (`EACCES`/`EPERM`) on `SystemVersion*.plist` on a mounted secondary
-      //    volume MUST classify as `.unmountedUnverified` (never `.verifiedMounted` with nil
-      //    version, which would diverge from root Python `osenum.py`).
+      //    volume MUST classify as `.unreadablePermissionDenied` (distinct from
+      //    `.unmountedUnverified` so callers fail closed without invoking unprivileged Python).
       let permissionDeniedInspector = StubMountedSystemInspector(
         libraryStates: ["/Volumes/OmarchyStub": .absent],
         versionResults: ["/Volumes/OmarchyStub": .unreadablePermissionDenied]
@@ -764,9 +802,45 @@
       let deniedStub = try XCTUnwrap(
         permissionDeniedTopology.container(forPhysicalStore: "disk0s3")?.osInstallations.first
       )
-      XCTAssertEqual(deniedStub.inspectionState, .unmountedUnverified)
+      XCTAssertEqual(deniedStub.inspectionState, .unreadablePermissionDenied)
       XCTAssertNil(deniedStub.version)
       XCTAssertFalse(deniedStub.isVerifiedStub)
+      XCTAssertTrue(deniedStub.isUnreadablePermissionDenied)
+
+      // 4. Secondary unmounted containers above the 1.5 GB `can_resize` floor MUST be probed
+      //    for `resizeLimits` so Python fallback cannot select an unprobed container.
+      let largeUnmountedSecondary = StorageAPFSContainer(
+        containerReference: "disk9",
+        containerUUID: "99999999-9999-9999-9999-999999999999",
+        physicalStoreIdentifier: "disk0s9",
+        physicalStoreUUID: "88888888-8888-8888-8888-888888888888",
+        capacityCeilingBytes: 200_000_000_000,
+        capacityFreeBytes: 120_000_000_000,
+        volumes: [],
+        osInstallations: [
+          StorageAPFSOSInstallation(
+            volumeGroupUUID: "77777777-7777-7777-7777-777777777777",
+            label: "Secondary macOS",
+            isStub: false,
+            version: nil,
+            systemVolumeIdentifier: "disk9s1",
+            dataVolumeIdentifier: "disk9s5",
+            inspectionState: .unmountedUnverified
+          )
+        ]
+      )
+      XCTAssertTrue(
+        StorageTopologyProbe.needsResizeLimitsProbe(
+          container: largeUnmountedSecondary,
+          isEdu128GB: false
+        )
+      )
+      XCTAssertFalse(
+        StorageTopologyProbe.needsResizeLimitsProbe(
+          container: unmountedStubContainer,
+          isEdu128GB: false
+        )
+      )
     }
 
     func testRecognizeForInstallScansOmarchyMarkersOutsideStandardPartitionOrder() {
@@ -917,6 +991,78 @@
         return XCTFail("Expected .completeInstalls captured before fallback")
       }
       XCTAssertEqual(installs.count, 1)
+
+      // Permission-denied mounted secondary OS MUST fail closed WITHOUT invoking Python fallback!
+      let deniedFallbackCount = Counter()
+      let deniedContainer = StorageAPFSContainer(
+        containerReference: "disk9",
+        containerUUID: "99999999-9999-9999-9999-999999999999",
+        physicalStoreIdentifier: "disk0s3",
+        physicalStoreUUID: "33333333-3333-3333-3333-333333333333",
+        capacityCeilingBytes: 120_000_000_000,
+        capacityFreeBytes: 90_000_000_000,
+        volumes: [],
+        osInstallations: [
+          StorageAPFSOSInstallation(
+            volumeGroupUUID: "77777777-7777-7777-7777-777777777777",
+            label: "Locked macOS",
+            isStub: false,
+            version: nil,
+            systemVolumeIdentifier: "disk9s1",
+            dataVolumeIdentifier: "disk9s5",
+            inspectionState: .unreadablePermissionDenied
+          )
+        ]
+      )
+      let deniedTopology = Self.makeTopologyWithMiddlePartitions(
+        middle: [
+          StoragePartition(
+            identifier: "disk0s3",
+            uuid: "33333333-3333-3333-3333-333333333333",
+            contentType: "Apple_APFS",
+            offsetBytes: 700_000_000_000,
+            sizeBytes: 120_000_000_000
+          )
+        ],
+        extraContainers: [deniedContainer]
+      )
+      let deniedGate = HostInspectionGate.native(
+        observeHelperWork: { .idle },
+        detectActiveResize: { .none },
+        probeTopology: { deniedTopology },
+        inspectHost: { probed in
+          AppleSiliconHostInspection(
+            identity: AppleMacIdentity(
+              model: "MacBookPro18,3",
+              chip: "Apple M1 Pro",
+              deviceIdentifier: "apple,j314s"
+            ),
+            eligibility: .requiresSignedCatalog,
+            macOSVersion: "Version 15.6",
+            powerSource: .ac,
+            fileVaultEnabled: probed.fileVaultEnabled,
+            storage: probed.apfsStorageInspection
+          )
+        },
+        readFirmware: { firmware },
+        fallbackInspectEngine: { _ in
+          deniedFallbackCount.increment()
+          return HostInspectionGate.EngineInspectionOutput(
+            validated: cleanFallbackOutput.validated,
+            transcript: cleanFallbackOutput.transcript
+          )
+        }
+      )
+      let deniedOutcome = try await deniedGate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+      guard case .inspected(_, let deniedEngine, _, let deniedFailure) = deniedOutcome else {
+        return XCTFail("Expected .inspected with failure, got \(deniedOutcome)")
+      }
+      XCTAssertEqual(deniedFallbackCount.value, 0)
+      XCTAssertNil(deniedEngine)
+      XCTAssertNotNil(deniedFailure)
     }
 
     // MARK: - Helpers
