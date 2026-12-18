@@ -157,7 +157,138 @@ struct EngineTranscriptDecoder: Sendable {
     return envelopes
   }
 
-  private func decodeLine(_ data: Data, lineNumber: Int) throws -> EngineContractEnvelope {
+  struct ValidationState: Sendable {
+    private var planDigest: String?
+    private var inventory: EngineInventoryMessage?
+    private var checkpointIdentifiers = Set<String>()
+    private var highestPhase = -1
+    private var completed = false
+
+    mutating func validate(
+      _ envelope: EngineContractEnvelope,
+      lineNumber: Int,
+      decoder: EngineTranscriptDecoder = EngineTranscriptDecoder()
+    ) throws {
+      let index = lineNumber - 1
+      let expectedSequence = UInt64(lineNumber)
+      guard envelope.sequence == expectedSequence else {
+        throw EngineContractError.invalidSequence(
+          expected: expectedSequence,
+          actual: envelope.sequence
+        )
+      }
+      guard !completed else {
+        throw EngineContractError.messageAfterCompletion(lineNumber)
+      }
+
+      switch envelope.message {
+      case .inspection(let inspection):
+        guard index == 0, decoder.isDeviceIdentifier(inspection.deviceIdentifier),
+          ["supported", "unsupported"].contains(inspection.support)
+        else {
+          throw EngineContractError.invalidMessage(lineNumber)
+        }
+      case .inventory(let candidateInventory):
+        guard index == 1, inventory == nil,
+          decoder.isSHA256Digest(candidateInventory.layoutDigest),
+          candidateInventory.layoutDigest == candidateInventory.computedLayoutDigest,
+          decoder.isStoreIdentifier(candidateInventory.systemStoreIdentifier)
+        else {
+          throw EngineContractError.invalidMessage(lineNumber)
+        }
+        var candidateIdentities = Set<String>()
+        for candidate in candidateInventory.candidates {
+          guard ["free", "resize", "repair", "replace"].contains(candidate.kind),
+            decoder.isPartitionIdentifier(candidate.sourceIdentifier),
+            candidateIdentities.insert("\(candidate.kind):\(candidate.sourceIdentifier)").inserted,
+            candidate.lengthBytes > 0,
+            candidate.minimumInstallBytes > 0,
+            (candidate.recommendedInstallBytes == nil
+              && candidate.recommendedContainerBytes == nil)
+              || (["resize", "free", "replace"].contains(candidate.kind)
+                && candidate.recommendedInstallBytes.map { $0 >= candidate.minimumInstallBytes }
+                  == true
+                && candidate.recommendedContainerBytes.map { $0 >= candidate.minimumContainerBytes }
+                  == true),
+            candidate.offsetBytes.addingReportingOverflow(candidate.lengthBytes).overflow == false,
+            (candidate.kind == "free" && candidate.minimumContainerBytes == 0
+              && candidate.identityDigest == nil)
+              || (candidate.kind == "resize"
+                && candidate.minimumContainerBytes > 0
+                && candidate.identityDigest == nil)
+              || (candidate.kind == "repair"
+                && candidate.minimumContainerBytes == 0
+                && candidate.minimumInstallBytes == candidate.lengthBytes
+                && candidate.identityDigest.map(decoder.isSHA256Digest) == true)
+              || (candidate.kind == "replace"
+                && candidate.minimumContainerBytes == 0
+                && candidate.minimumInstallBytes <= candidate.lengthBytes
+                && candidate.identityDigest.map(decoder.isSHA256Digest) == true)
+          else {
+            throw EngineContractError.unsafeExtent(lineNumber)
+          }
+        }
+        inventory = candidateInventory
+      case .plan(let plan):
+        guard let inventory, planDigest == nil, decoder.isDeviceIdentifier(plan.deviceIdentifier),
+          decoder.isPlanDigest(plan.planDigest), plan.planDigest == plan.computedPlanDigest,
+          decoder.isSHA256Digest(plan.engineDigest),
+          decoder.isSHA256Digest(plan.metadataDigest), decoder.isSHA256Digest(plan.payloadDigest),
+          (plan.candidateKind == "repair"
+            && plan.repairManifestDigest.map(decoder.isSHA256Digest) == true)
+            || (plan.candidateKind != "repair" && plan.repairManifestDigest == nil),
+          plan.storeIdentifier == inventory.systemStoreIdentifier,
+          plan.layoutDigest == inventory.layoutDigest,
+          decoder.planMatchesInventory(plan, inventory),
+          plan.lengthBytes > 0,
+          plan.offsetBytes.addingReportingOverflow(plan.lengthBytes).overflow == false,
+          !plan.engineVersion.isEmpty,
+          !plan.requiredHumanSteps.isEmpty
+        else {
+          if plan.lengthBytes == 0
+            || plan.offsetBytes.addingReportingOverflow(plan.lengthBytes).overflow
+          {
+            throw EngineContractError.unsafeExtent(lineNumber)
+          }
+          throw EngineContractError.invalidDigest(lineNumber)
+        }
+        planDigest = plan.planDigest
+      case .event(let event):
+        try decoder.requireCurrentPlan(event.planDigest, planDigest, lineNumber)
+        guard !event.name.isEmpty else {
+          throw EngineContractError.invalidMessage(lineNumber)
+        }
+      case .checkpoint(let checkpoint):
+        try decoder.requireCurrentPlan(checkpoint.planDigest, planDigest, lineNumber)
+        guard decoder.isSHA256Digest(checkpoint.evidenceDigest),
+          checkpointIdentifiers.insert(checkpoint.identifier).inserted
+        else {
+          if checkpointIdentifiers.contains(checkpoint.identifier) {
+            throw EngineContractError.duplicateCheckpoint(checkpoint.identifier)
+          }
+          throw EngineContractError.invalidDigest(lineNumber)
+        }
+        guard let phase = EngineTranscriptDecoder.phaseOrder[checkpoint.phase] else {
+          throw EngineContractError.invalidMessage(lineNumber)
+        }
+        guard phase >= highestPhase else {
+          throw EngineContractError.phaseRegression(lineNumber)
+        }
+        highestPhase = phase
+      case .completion(let completion):
+        try decoder.requireCurrentPlan(completion.planDigest, planDigest, lineNumber)
+        guard
+          ["awaiting_recovery", "awaiting_media", "installed", "manual_recovery_required"]
+            .contains(completion.outcome)
+        else {
+          throw EngineContractError.invalidMessage(lineNumber)
+        }
+        completed = true
+      }
+    }
+  }
+
+  func decodeLine(_ data: Data, lineNumber: Int) throws -> EngineContractEnvelope {
     guard
       let object = try? JSONSerialization.jsonObject(with: data),
       let envelope = object as? [String: Any],
@@ -271,129 +402,9 @@ struct EngineTranscriptDecoder: Sendable {
   }
 
   private func validate(_ envelopes: [EngineContractEnvelope]) throws {
-    var planDigest: String?
-    var inventory: EngineInventoryMessage?
-    var checkpointIdentifiers = Set<String>()
-    var highestPhase = -1
-    var completed = false
-
+    var state = ValidationState()
     for (index, envelope) in envelopes.enumerated() {
-      let lineNumber = index + 1
-      let expectedSequence = UInt64(lineNumber)
-      guard envelope.sequence == expectedSequence else {
-        throw EngineContractError.invalidSequence(
-          expected: expectedSequence,
-          actual: envelope.sequence
-        )
-      }
-      guard !completed else {
-        throw EngineContractError.messageAfterCompletion(lineNumber)
-      }
-
-      switch envelope.message {
-      case .inspection(let inspection):
-        guard index == 0, isDeviceIdentifier(inspection.deviceIdentifier),
-          ["supported", "unsupported"].contains(inspection.support)
-        else {
-          throw EngineContractError.invalidMessage(lineNumber)
-        }
-      case .inventory(let candidateInventory):
-        guard index == 1, inventory == nil,
-          isSHA256Digest(candidateInventory.layoutDigest),
-          candidateInventory.layoutDigest == candidateInventory.computedLayoutDigest,
-          isStoreIdentifier(candidateInventory.systemStoreIdentifier)
-        else {
-          throw EngineContractError.invalidMessage(lineNumber)
-        }
-        var candidateIdentities = Set<String>()
-        for candidate in candidateInventory.candidates {
-          guard ["free", "resize", "repair", "replace"].contains(candidate.kind),
-            isPartitionIdentifier(candidate.sourceIdentifier),
-            candidateIdentities.insert("\(candidate.kind):\(candidate.sourceIdentifier)").inserted,
-            candidate.lengthBytes > 0,
-            candidate.minimumInstallBytes > 0,
-            (candidate.recommendedInstallBytes == nil
-              && candidate.recommendedContainerBytes == nil)
-              || (["resize", "free", "replace"].contains(candidate.kind)
-                && candidate.recommendedInstallBytes.map { $0 >= candidate.minimumInstallBytes }
-                  == true
-                && candidate.recommendedContainerBytes.map { $0 >= candidate.minimumContainerBytes }
-                  == true),
-            candidate.offsetBytes.addingReportingOverflow(candidate.lengthBytes).overflow == false,
-            (candidate.kind == "free" && candidate.minimumContainerBytes == 0
-              && candidate.identityDigest == nil)
-              || (candidate.kind == "resize"
-                && candidate.minimumContainerBytes > 0
-                && candidate.identityDigest == nil)
-              || (candidate.kind == "repair"
-                && candidate.minimumContainerBytes == 0
-                && candidate.minimumInstallBytes == candidate.lengthBytes
-                && candidate.identityDigest.map(isSHA256Digest) == true)
-              || (candidate.kind == "replace"
-                && candidate.minimumContainerBytes == 0
-                && candidate.minimumInstallBytes <= candidate.lengthBytes
-                && candidate.identityDigest.map(isSHA256Digest) == true)
-          else {
-            throw EngineContractError.unsafeExtent(lineNumber)
-          }
-        }
-        inventory = candidateInventory
-      case .plan(let plan):
-        guard let inventory, planDigest == nil, isDeviceIdentifier(plan.deviceIdentifier),
-          isPlanDigest(plan.planDigest), plan.planDigest == plan.computedPlanDigest,
-          isSHA256Digest(plan.engineDigest),
-          isSHA256Digest(plan.metadataDigest), isSHA256Digest(plan.payloadDigest),
-          (plan.candidateKind == "repair"
-            && plan.repairManifestDigest.map(isSHA256Digest) == true)
-            || (plan.candidateKind != "repair" && plan.repairManifestDigest == nil),
-          plan.storeIdentifier == inventory.systemStoreIdentifier,
-          plan.layoutDigest == inventory.layoutDigest,
-          planMatchesInventory(plan, inventory),
-          plan.lengthBytes > 0,
-          plan.offsetBytes.addingReportingOverflow(plan.lengthBytes).overflow == false,
-          !plan.engineVersion.isEmpty,
-          !plan.requiredHumanSteps.isEmpty
-        else {
-          if plan.lengthBytes == 0
-            || plan.offsetBytes.addingReportingOverflow(plan.lengthBytes).overflow
-          {
-            throw EngineContractError.unsafeExtent(lineNumber)
-          }
-          throw EngineContractError.invalidDigest(lineNumber)
-        }
-        planDigest = plan.planDigest
-      case .event(let event):
-        try requireCurrentPlan(event.planDigest, planDigest, lineNumber)
-        guard !event.name.isEmpty else {
-          throw EngineContractError.invalidMessage(lineNumber)
-        }
-      case .checkpoint(let checkpoint):
-        try requireCurrentPlan(checkpoint.planDigest, planDigest, lineNumber)
-        guard isSHA256Digest(checkpoint.evidenceDigest),
-          checkpointIdentifiers.insert(checkpoint.identifier).inserted
-        else {
-          if checkpointIdentifiers.contains(checkpoint.identifier) {
-            throw EngineContractError.duplicateCheckpoint(checkpoint.identifier)
-          }
-          throw EngineContractError.invalidDigest(lineNumber)
-        }
-        guard let phase = Self.phaseOrder[checkpoint.phase] else {
-          throw EngineContractError.invalidMessage(lineNumber)
-        }
-        guard phase >= highestPhase else {
-          throw EngineContractError.phaseRegression(lineNumber)
-        }
-        highestPhase = phase
-      case .completion(let completion):
-        try requireCurrentPlan(completion.planDigest, planDigest, lineNumber)
-        guard
-          ["awaiting_recovery", "awaiting_media", "installed", "manual_recovery_required"]
-            .contains(completion.outcome)
-        else {
-          throw EngineContractError.invalidMessage(lineNumber)
-        }
-        completed = true
-      }
+      try state.validate(envelope, lineNumber: index + 1, decoder: self)
     }
   }
 

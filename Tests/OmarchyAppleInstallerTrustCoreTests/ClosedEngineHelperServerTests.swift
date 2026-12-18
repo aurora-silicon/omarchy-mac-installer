@@ -931,6 +931,105 @@
       XCTAssertEqual(disks.mountCalls, 1)
     }
 
+    func testHelperWorkStateWritesAndClearsDurableActiveJobMarkerAcrossSubmitAndFailures()
+      async throws
+    {
+      for shouldFail in [false, true] {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let expectedBootUUID = "12345678-1234-4234-8234-123456789ABC"
+        let destination = fixture.destination
+        let primaryMarker = HelperActiveJobMarker.markerURL(in: destination)
+        let mirrorMarker = try XCTUnwrap(HelperActiveJobMarker.readableMirrorURL(for: destination))
+
+        let executor = ObservingHandoffExecutor(onExecute: {
+          XCTAssertTrue(FileManager.default.fileExists(atPath: primaryMarker.path))
+          XCTAssertTrue(FileManager.default.fileExists(atPath: mirrorMarker.path))
+          let read = HelperActiveJobMarker.read(in: destination, expectedOwner: geteuid())
+          guard case .present(let marker) = read else {
+            XCTFail("Expected active-job marker during execution, got \(read)")
+            return fixture.transcript
+          }
+          XCTAssertEqual(marker.format, HelperActiveJobMarker.currentFormat)
+          XCTAssertEqual(marker.pid, getpid())
+          XCTAssertEqual(marker.bootSessionUUID, expectedBootUUID)
+          XCTAssertGreaterThan(marker.startedAtUnixSeconds, 0)
+          if shouldFail {
+            throw PinnedAsahiEngineExecutionError.engineFailed(
+              EngineFailureReport(
+                notice: EngineFailureNotice(
+                  reason: .unclassified,
+                  exitStatus: 1,
+                  diskUnchanged: true,
+                  summary: "injected failure"
+                ),
+                redactedStandardErrorTail: "injected failure"
+              )
+            )
+          }
+          return fixture.transcript
+        })
+        let server = ClosedEngineHelperServer(
+          workingDirectory: destination,
+          executor: executor,
+          credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+          removalDisks: UnusedRemovalDisks(),
+          removalAdminValidator: { _ in },
+          currentBootSessionUUID: { expectedBootUUID }
+        )
+        let source = try openDirectory(fixture.source)
+        defer { try? source.close() }
+        if shouldFail {
+          await assertThrowsErrorAsync(
+            try await server.submit(
+              packageDirectory: source,
+              authorization: try machineOwnerAuthorization()
+            )
+          )
+        } else {
+          _ = try await server.submit(
+            packageDirectory: source,
+            authorization: try machineOwnerAuthorization()
+          )
+        }
+        XCTAssertFalse(
+          FileManager.default.fileExists(atPath: primaryMarker.path),
+          "endJob() must remove active-job marker on \(shouldFail ? "failure" : "success")"
+        )
+        XCTAssertFalse(
+          FileManager.default.fileExists(atPath: mirrorMarker.path),
+          "endJob() must remove readable mirror on \(shouldFail ? "failure" : "success")"
+        )
+      }
+    }
+
+    func testHelperWorkStateBeginJobFailsClosedWithoutWedgingWhenActiveJobMarkerCannotBeWritten()
+      throws
+    {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let blockingDir = HelperActiveJobMarker.markerURL(in: fixture.destination)
+      try FileManager.default.createDirectory(at: blockingDir, withIntermediateDirectories: false)
+
+      let work = HelperWorkState(
+        workingDirectory: fixture.destination,
+        currentBootSessionUUID: { "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE" }
+      )
+      XCTAssertThrowsError(try work.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .bootSessionUnavailable)
+      }
+      XCTAssertFalse(
+        work.isWorking,
+        "Failed marker write must not leave HelperWorkState wedged in working phase"
+      )
+      // Removing the obstacle lets the next job start cleanly.
+      try FileManager.default.removeItem(at: blockingDir)
+      XCTAssertNoThrow(try work.beginJob())
+      XCTAssertTrue(work.isWorking)
+      work.endJob()
+      XCTAssertFalse(work.isWorking)
+    }
+
     private func makeFixture(
       deviceIdentifier: String = "apple,j314s",
       transcriptPlanMismatch: Bool = false,

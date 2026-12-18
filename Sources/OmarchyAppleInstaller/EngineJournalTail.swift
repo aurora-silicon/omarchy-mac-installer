@@ -37,6 +37,7 @@
     private let sink: any EngineJournalProgressSink
 
     private var offset: UInt64 = 0
+    private var lastIdentity: (dev: dev_t, ino: ino_t)?
     private var task: Task<Void, Never>?
     private var disabled = false
 
@@ -106,7 +107,17 @@
         return
       }
 
+      let identity = (dev: status.st_dev, ino: status.st_ino)
       let size = UInt64(max(0, status.st_size))
+      // Handle atomic replacement (e.g. 4->3-line uncommitted-event rollback
+      // via os.replace) or truncation by resetting offset to 0 and replaying
+      // from sequence 1 so the UI resets cleanly.
+      if let previous = lastIdentity,
+        previous.dev != identity.dev || previous.ino != identity.ino || size < offset
+      {
+        offset = 0
+      }
+      lastIdentity = identity
       guard size > offset else {
         return
       }

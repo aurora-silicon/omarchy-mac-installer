@@ -2,20 +2,29 @@
   import Darwin
   import Foundation
 
-  /// Reconciles an uncommitted `apfs_preparation_started` execution journal left
-  /// behind when `diskutil apfs resizeContainer` (e.g. `-69716: Storage system
-  /// verify or repair failed`) or `addPartition` failed without changing the
-  /// visible partition table or leaving trapped APFS space.
+  /// Reconciles uncommitted `apfs_preparation_started` execution journals
+  /// across both the current binding and historical cross-version bindings
+  /// (for example, an interrupted `v2.4.2` journal whose `bindingDigest`
+  /// differs after upgrading the installer or catalog) left behind when
+  /// `diskutil apfs resizeContainer` (e.g. `-69716: Storage system verify or
+  /// repair failed`) or `addPartition` failed without changing the visible
+  /// partition table or leaving trapped APFS space.
   ///
-  /// Retires the matching journal (and its diagnostic `.performance.jsonl`
-  /// timing log, if present) into `retired-execution-journals/` only when every
-  /// guard holds simultaneously:
+  /// Discovery inspects `execution-journals/` strictly read-only (`O_RDONLY`,
+  /// `O_NOFOLLOW`, `O_NONBLOCK`), preserving original file timestamps until
+  /// classification completes. Historical empty (0-byte) and 1–3 record
+  /// read-only transcripts are preserved untouched. Eligible 4-record
+  /// uncommitted `apfs_preparation_started` journals (and their optional
+  /// `.performance.jsonl` timing logs) are retired into
+  /// `retired-execution-journals/` only when every guard holds simultaneously:
   /// 1. The journal is a well-formed, owner-only 4-line transcript that passes
   ///    full `EngineTranscriptDecoder` validation (including `inspection`,
   ///    `inventory`, `layout_digest`, `plan_digest` recomputation, and
-  ///    inventory-to-plan matching), ends at `apfs_preparation_started` for
-  ///    this exact admitted `resize` or `free` plan, and has no unexpected
-  ///    companion files (only `<journal>.performance.jsonl` is allowed).
+  ///    inventory-to-plan matching), ends at `apfs_preparation_started` for an
+  ///    admitted `resize` or `free` plan on this exact device and store (and,
+  ///    for the current binding, this exact `planDigest`), and has no
+  ///    unexpected companion files (only `<journal>.performance.jsonl` is
+  ///    allowed).
   /// 2. No active APFS preparation mutation (`diskutil apfs resizeContainer`,
   ///    `diskutil addPartition`, or `diskutil apfs updatePreboot`) is running
   ///    (and process inspection succeeds with no unreadable `(diskutil)`),
@@ -24,7 +33,7 @@
   ///    (`Apple_APFS_ISC`, macOS `Apple_APFS`, `Apple_APFS_Recovery`) on the
   ///    plan's exact store, with `CapacityCeiling == size` (zero trapped APFS
   ///    space), no interrupted tight-notch recovery checkpoint, and exact
-  ///    pre-mutation geometry matching the journaled plan (`macOS.end ==
+  ///    pre-mutation geometry matching each journaled plan (`macOS.end ==
   ///    plan.offset + plan.length` for `resize`, `macOS.end == plan.offset` and
   ///    `plan.offset + plan.length <= recovery.offset` for `free`).
   ///
@@ -36,7 +45,7 @@
   /// while `diskutil`'s own pre-resize verification still guards internal APFS
   /// health.
   ///
-  /// Retirement moves the optional `.performance.jsonl` timing log first so any
+  /// Retirement moves optional `.performance.jsonl` timing logs first so any
   /// failure before the primary `.jsonl` `renameat` leaves the primary journal
   /// active in `execution-journals/`. Moving the primary `.jsonl` via `renameat`
   /// is the commit point; if a subsequent `fsync` fails, the error aborts the
@@ -44,13 +53,17 @@
   /// journal has already been moved out of `execution-journals/` in the
   /// filesystem namespace).
   ///
-  /// Positively verified clean or checkpointed resume states return
-  /// `.notApplicable`. Confirmed intact uncommitted `apfs_preparation_started`
-  /// journals that fail live verification return `.leftInPlace` (preserving
-  /// recovery markers; the engine's `validate_stage1_resume` deterministically
-  /// rejects them with `AmbiguousMutationState` before any disk operation).
-  /// Unverifiable, corrupted, truncated, or unsafe journal states throw so the
-  /// helper terminates submission without clearing recovery markers or invoking
+  /// Positively verified clean or checkpointed resume states for the current
+  /// binding (alongside only empty or 1–3 record no-mutation historical
+  /// transcripts) return `.notApplicable`. Confirmed intact uncommitted
+  /// `apfs_preparation_started` journals for the current binding that fail live
+  /// verification return `.leftInPlace` (preserving recovery markers; the
+  /// engine's `validate_stage1_resume` deterministically rejects them with
+  /// `AmbiguousMutationState` before any disk operation). Ambiguous, mutating
+  /// (completed APFS checkpoint, interrupted stub/ESP, completed install),
+  /// unverifiable, corrupted, truncated, or unsafe historical journals — as
+  /// well as unverifiable current journals — throw so the helper terminates
+  /// submission without retiring files, clearing recovery markers, or invoking
   /// the executor.
   enum UncommittedAPFSJournalReconciler {
     enum CandidateKind: String, Equatable, Sendable {
@@ -68,19 +81,71 @@
       let lengthBytes: UInt64
     }
 
+    /// Classification of a historical (cross-version / different-binding) v1
+    /// execution journal discovered under `execution-journals/*.jsonl`.
+    enum HistoricalJournalClassification: Equatable, Sendable {
+      /// Verified 0-byte owner-only regular file with no non-performance
+      /// companions. Preserved untouched.
+      case empty
+      /// Verified 1–3 record read-only transcript (`inspection`, `inventory`,
+      /// `plan`) with no mutation events and no non-performance companions.
+      /// Preserved untouched.
+      case readOnlyPrefix(recordCount: Int)
+      /// Verified 4-record `resize` or `free` transcript ending at
+      /// `apfs_preparation_started` for this device and store, with no
+      /// non-performance companions; eligible for live untouched-disk checks
+      /// and atomic retirement.
+      case reconcilableUncommittedAPFS(ParsedJournal)
+      /// Verified 4-record `apfs_preparation_started` transcript that cannot be
+      /// retired safely (orphaned companion evidence, device/store mismatch, or
+      /// failed live disk/safety verification). Fails closed retaining evidence.
+      case ambiguousUncommittedAPFS
+      /// Valid transcript that completed the `apfs-target-prepared` checkpoint
+      /// before starting stub/ESP writes. Fails closed retaining evidence.
+      case completedAPFSCheckpoint
+      /// Valid transcript that progressed into stub/ESP installation, recovery
+      /// handoff, existing-install removal, repair, or completion. Fails closed
+      /// retaining evidence.
+      case interruptedOrCompletedMutation
+      /// Truncated, corrupted, forged, invalid-stage, symlinked, bad-mode,
+      /// oversized, or otherwise unverifiable journal/companion state. Fails
+      /// closed retaining evidence.
+      case corruptOrUnsafe
+    }
+
+    struct HistoricalJournalEntry: Equatable, Sendable {
+      let formatVersion: Int
+      let filename: String
+      let bindingHex: String
+      let isCurrentBinding: Bool
+      let hasPerformanceCompanion: Bool
+      let hasOtherCompanion: Bool
+      let classification: HistoricalJournalClassification
+    }
+
+    enum LegacyJournalScanResult: Equatable, Sendable {
+      case absent
+      case scanned([HistoricalJournalEntry])
+      case unsafeDirectoryOrEntries
+    }
+
     enum Outcome: Equatable, Sendable {
-      /// No uncommitted `apfs_preparation_started` journal matched this package:
+      /// No uncommitted `apfs_preparation_started` journal needed retirement:
       /// journal is absent, a clean 0-byte initial file, a read-only 1–3 record
-      /// transcript, or a positively verified checkpointed/completed resume.
+      /// transcript, or a positively verified current-binding checkpointed or
+      /// completed resume (with any historical journals preserved as empty or
+      /// 1–3 record no-mutation transcripts).
       case notApplicable
       /// A decoder-verified uncommitted `apfs_preparation_started` journal
-      /// exists for this package, but live safety/disk verification or an
-      /// orphaned companion file prevented retirement. Callers must preserve
+      /// exists for the current package, but live safety/disk verification or
+      /// an orphaned companion file prevented retirement. Callers must preserve
       /// recovery markers (`trapped-space-observation.json`,
       /// `interrupted-tight-notch.json`, `last-install-boot-session`).
       case leftInPlace
-      /// The uncommitted journal (and optional `.performance.jsonl` companion)
-      /// was retired into `retired-execution-journals/`.
+      /// One or more uncommitted `apfs_preparation_started` journals (current
+      /// and/or historical cross-version bindings, plus optional
+      /// `.performance.jsonl` companions) were retired into
+      /// `retired-execution-journals/`.
       case reconciled
     }
 
@@ -91,22 +156,40 @@
     }
 
     private struct CandidateRead {
+      let filename: String
+      let bindingHex: String
       let transcript: Data
       let identity: JournalIdentity
       let hasPerformanceCompanion: Bool
       let hasOtherCompanion: Bool
     }
 
-    private enum CandidateScanResult {
-      /// Journal is absent or is a verified empty (0-byte) initial journal with
-      /// no non-performance companion files.
-      case absentOrEmpty
-      case candidate(CandidateRead)
+    private struct DirectoryEntryRead {
+      let filename: String
+      let bindingHex: String
+      let isEmptyFile: Bool
+      let candidate: CandidateRead?
+      let hasPerformanceCompanion: Bool
+      let hasOtherCompanion: Bool
+      let isUnsafe: Bool
+    }
+
+    private enum DirectoryScanResult {
+      case absent
+      case scanned([DirectoryEntryRead])
       case unsafeOrUnreadable
+    }
+
+    private struct ReconcilableCandidate {
+      let read: CandidateRead
+      let parsed: ParsedJournal
+      let isCurrentBinding: Bool
     }
 
     enum RetirementError: Error, Equatable {
       case unsafeOrUnverifiableJournal
+      case ambiguousHistoricalJournal
+      case mutatingHistoricalJournal
       case unsafeWorkingDirectory
       case unsafeJournalDirectory
       case journalChangedBeforeRename
@@ -118,7 +201,57 @@
 
     /// Matches `PinnedAsahiEngineExecutor.maximumTranscriptBytes` (4 MiB).
     static let maximumTranscriptBytes: Int64 = 4 * 1024 * 1024
+    /// Matches `RecoveryAccountHandoff.discover`'s directory cardinality cap.
+    static let maximumScannedJournals = 128
+    static let legacyJournalFormatVersion = 1
     static let performanceCompanionSuffix = ".performance.jsonl"
+
+    /// Performs a strictly read-only, timestamp-preserving discovery and
+    /// classification of all v1 `execution-journals/*.jsonl` files in
+    /// `workingDirectory`.
+    static func discoverLegacyJournals(
+      in workingDirectory: URL,
+      expectedDeviceIdentifier: String,
+      expectedStoreIdentifier: String,
+      currentBindingDigest: String? = nil,
+      expectedOwner: uid_t = geteuid()
+    ) -> LegacyJournalScanResult {
+      let journalsDir = workingDirectory.appendingPathComponent(
+        "execution-journals",
+        isDirectory: true
+      )
+      let currentFilename = currentBindingDigest.flatMap {
+        EngineJournalLocator.journalURL(
+          workingDirectory: workingDirectory,
+          bindingDigest: $0
+        )?.lastPathComponent
+      }
+
+      switch scanJournalDirectory(in: journalsDir, expectedOwner: expectedOwner) {
+      case .absent:
+        return .absent
+      case .unsafeOrUnreadable:
+        return .unsafeDirectoryOrEntries
+      case .scanned(let entries):
+        let records = entries.map { entry in
+          let classification = classifyHistoricalEntry(
+            entry,
+            expectedDeviceIdentifier: expectedDeviceIdentifier,
+            expectedStoreIdentifier: expectedStoreIdentifier
+          )
+          return HistoricalJournalEntry(
+            formatVersion: legacyJournalFormatVersion,
+            filename: entry.filename,
+            bindingHex: entry.bindingHex,
+            isCurrentBinding: entry.filename == currentFilename,
+            hasPerformanceCompanion: entry.hasPerformanceCompanion,
+            hasOtherCompanion: entry.hasOtherCompanion,
+            classification: classification
+          )
+        }
+        return .scanned(records)
+      }
+    }
 
     static func reconcileIfUnchanged(
       package: ImportedEngineHandoffPackage,
@@ -140,71 +273,138 @@
         "execution-journals",
         isDirectory: true
       )
-      let filename = journalURL.lastPathComponent
+      let currentFilename = journalURL.lastPathComponent
 
-      let initial: CandidateRead
-      switch scanUncommittedJournalCandidate(
-        filename: filename,
-        in: journalsDir,
-        expectedOwner: expectedOwner
-      ) {
-      case .absentOrEmpty:
+      let scannedEntries: [DirectoryEntryRead]
+      switch scanJournalDirectory(in: journalsDir, expectedOwner: expectedOwner) {
+      case .absent:
         return .notApplicable
       case .unsafeOrUnreadable:
         // Never clear recovery markers or invoke the executor when the journal
-        // file/directory state cannot be verified (e.g. symlink, bad mode,
-        // readdir error, or 0-byte journal paired with orphaned evidence).
+        // directory, entry naming, or companion state cannot be verified (e.g.
+        // symlink, bad mode, readdir error, non-canonical file, or orphaned
+        // evidence).
         throw RetirementError.unsafeOrUnverifiableJournal
-      case .candidate(let read):
-        initial = read
+      case .scanned(let entries):
+        scannedEntries = entries
       }
 
-      // Positively classify the journal using EngineTranscriptDecoder before
-      // deciding whether it is a valid clean/resume state, a confirmed
-      // uncommitted apfs_preparation_started journal, or an unverifiable state.
-      guard let envelopes = decodeExactNewlineTranscript(initial.transcript) else {
-        // Truncated (e.g. partial 5th checkpoint line), malformed, or forged
-        // transcripts are unverifiable: fail closed at the helper boundary.
-        throw RetirementError.unsafeOrUnverifiableJournal
-      }
-
-      if isConfirmedCleanOrCheckpointedResume(
-        envelopes,
-        hasOtherCompanion: initial.hasOtherCompanion
-      ) {
+      if scannedEntries.isEmpty {
         return .notApplicable
       }
 
-      // Anything else with non-performance companions (e.g. a valid 4-record
-      // apfs_preparation_started journal with orphaned checkpoint evidence) must
-      // remain in place without clearing recovery markers.
-      if initial.hasOtherCompanion {
-        guard isConfirmedUncommittedAPFS(envelopes) else {
+      // Phase 1: classify every discovered journal purely read-only without
+      // touching any file or mutating timestamps. Any corrupt, unsafe,
+      // mutating, or non-reconcilable historical journal fails closed before
+      // any retirement is attempted.
+      var currentLeftInPlace = false
+      var reconcilableCurrent: ReconcilableCandidate?
+      var reconcilableHistorical = [ReconcilableCandidate]()
+      var historicalFailure: RetirementError?
+
+      for entry in scannedEntries {
+        if entry.isUnsafe {
           throw RetirementError.unsafeOrUnverifiableJournal
         }
-        return .leftInPlace
-      }
 
-      guard
-        let parsed = extractReconcilableAPFSPlan(
-          envelopes,
-          expectedPlanDigest: package.planDigest,
-          expectedDeviceIdentifier: package.deviceIdentifier,
-          expectedStoreIdentifier: package.storeIdentifier
-        )
-      else {
-        // Confirmed uncommitted resize/free apfs_preparation_started journal
-        // whose plan digest or device/store identifiers do not match this
-        // submission stays in place for engine rejection; any other
-        // uncommitted, incompatible (e.g. replace/repair), or unexpected
-        // transcript state fails closed at the helper boundary.
-        if isConfirmedUncommittedAPFS(envelopes) {
-          return .leftInPlace
+        if entry.filename == currentFilename {
+          if entry.isEmptyFile {
+            if entry.hasOtherCompanion {
+              throw RetirementError.unsafeOrUnverifiableJournal
+            }
+            continue
+          }
+          guard let read = entry.candidate,
+            let envelopes = decodeExactNewlineTranscript(read.transcript)
+          else {
+            // Truncated (e.g. partial 5th checkpoint line), malformed, or forged
+            // transcripts are unverifiable: fail closed at the helper boundary.
+            throw RetirementError.unsafeOrUnverifiableJournal
+          }
+          if isConfirmedCleanOrCheckpointedResume(
+            envelopes,
+            hasOtherCompanion: read.hasOtherCompanion
+          ) {
+            continue
+          }
+          if read.hasOtherCompanion {
+            guard isConfirmedUncommittedAPFS(envelopes) else {
+              throw RetirementError.unsafeOrUnverifiableJournal
+            }
+            currentLeftInPlace = true
+            continue
+          }
+          if let parsed = extractReconcilableAPFSPlan(
+            envelopes,
+            expectedPlanDigest: package.planDigest,
+            expectedDeviceIdentifier: package.deviceIdentifier,
+            expectedStoreIdentifier: package.storeIdentifier
+          ) {
+            reconcilableCurrent = ReconcilableCandidate(
+              read: read,
+              parsed: parsed,
+              isCurrentBinding: true
+            )
+          } else if isConfirmedUncommittedAPFS(envelopes) {
+            // Confirmed uncommitted resize/free apfs_preparation_started
+            // journal whose plan digest or device/store identifiers do not
+            // match this submission stays in place for engine rejection.
+            currentLeftInPlace = true
+          } else {
+            throw RetirementError.unsafeOrUnverifiableJournal
+          }
+        } else {
+          let classification = classifyHistoricalEntry(
+            entry,
+            expectedDeviceIdentifier: package.deviceIdentifier,
+            expectedStoreIdentifier: package.storeIdentifier
+          )
+          switch classification {
+          case .empty, .readOnlyPrefix:
+            // Preserve empty and 1–3 record no-mutation historical transcripts
+            // untouched along with their original timestamps.
+            continue
+          case .reconcilableUncommittedAPFS(let parsed):
+            guard let read = entry.candidate else {
+              throw RetirementError.unsafeOrUnverifiableJournal
+            }
+            reconcilableHistorical.append(
+              ReconcilableCandidate(
+                read: read,
+                parsed: parsed,
+                isCurrentBinding: false
+              )
+            )
+          case .ambiguousUncommittedAPFS:
+            if historicalFailure == nil {
+              historicalFailure = .ambiguousHistoricalJournal
+            }
+          case .completedAPFSCheckpoint, .interruptedOrCompletedMutation:
+            if historicalFailure == nil || historicalFailure == .ambiguousHistoricalJournal {
+              historicalFailure = .mutatingHistoricalJournal
+            }
+          case .corruptOrUnsafe:
+            throw RetirementError.unsafeOrUnverifiableJournal
+          }
         }
-        throw RetirementError.unsafeOrUnverifiableJournal
       }
 
+      if let historicalFailure {
+        throw historicalFailure
+      }
+
+      let allReconcilable =
+        reconcilableHistorical + (reconcilableCurrent.map { [$0] } ?? [])
+      guard !allReconcilable.isEmpty else {
+        return currentLeftInPlace ? .leftInPlace : .notApplicable
+      }
+
+      // Phase 2: live process and disk verification before retiring anything.
+      let hasHistoricalReconcilable = !reconcilableHistorical.isEmpty
       guard !disks.hasActiveAPFSPreparationProcess() else {
+        if hasHistoricalReconcilable {
+          throw RetirementError.ambiguousHistoricalJournal
+        }
         return .leftInPlace
       }
 
@@ -212,46 +412,54 @@
       do {
         snapshot = try disks.snapshot()
       } catch {
+        if hasHistoricalReconcilable {
+          throw RetirementError.ambiguousHistoricalJournal
+        }
         return .leftInPlace
       }
 
-      guard snapshotProvesUntouchedLayout(snapshot, for: parsed, disks: disks) else {
-        return .leftInPlace
+      for candidate in reconcilableHistorical {
+        guard snapshotProvesUntouchedLayout(snapshot, for: candidate.parsed, disks: disks) else {
+          throw RetirementError.ambiguousHistoricalJournal
+        }
+      }
+      if let current = reconcilableCurrent {
+        guard snapshotProvesUntouchedLayout(snapshot, for: current.parsed, disks: disks) else {
+          return .leftInPlace
+        }
       }
 
       // Re-verify no active APFS preparation mutation started while reading the
       // disk snapshot.
       guard !disks.hasActiveAPFSPreparationProcess() else {
+        if hasHistoricalReconcilable {
+          throw RetirementError.ambiguousHistoricalJournal
+        }
         return .leftInPlace
       }
 
+      // If the current binding itself must stay in place for deterministic
+      // engine refusal, leave historical journals untouched as well so every
+      // piece of evidence stays intact.
+      if currentLeftInPlace {
+        return .leftInPlace
+      }
+
+      // Phase 3: atomic retirement of all verified uncommitted journals.
+      let candidatesToRetire = allReconcilable.map(\.read)
       let removalName = "reconciled-\(UUID().uuidString)"
       if let retireOverride {
-        guard
-          case .candidate(let rechecked) = scanUncommittedJournalCandidate(
-            filename: filename,
-            in: journalsDir,
-            expectedOwner: expectedOwner
-          ),
-          !rechecked.hasOtherCompanion,
-          rechecked.identity == initial.identity,
-          rechecked.transcript == initial.transcript
-        else {
-          throw RetirementError.journalChangedBeforeRename
-        }
-        var files = [URL]()
-        if rechecked.hasPerformanceCompanion {
-          files.append(journalsDir.appendingPathComponent(filename + performanceCompanionSuffix))
-        }
-        files.append(journalURL)
+        let files = try verifyCandidatesForOverride(
+          candidatesToRetire,
+          in: journalsDir,
+          expectedOwner: expectedOwner
+        )
         try retireOverride(workingDirectory, removalName, files)
         return .reconciled
       }
 
-      try retireJournalAtomically(
-        filename: filename,
-        expectedIdentity: initial.identity,
-        expectedTranscript: initial.transcript,
+      try retireJournalsAtomically(
+        candidates: candidatesToRetire,
         workingDirectory: workingDirectory,
         removalName: removalName,
         expectedOwner: expectedOwner
@@ -479,9 +687,121 @@
       return true
     }
 
+    private static func classifyHistoricalEntry(
+      _ entry: DirectoryEntryRead,
+      expectedDeviceIdentifier: String,
+      expectedStoreIdentifier: String
+    ) -> HistoricalJournalClassification {
+      if entry.isUnsafe {
+        return .corruptOrUnsafe
+      }
+      if entry.isEmptyFile {
+        return entry.hasOtherCompanion ? .corruptOrUnsafe : .empty
+      }
+      guard let read = entry.candidate,
+        let envelopes = decodeExactNewlineTranscript(read.transcript)
+      else {
+        return .corruptOrUnsafe
+      }
+
+      if envelopes.count <= 3 {
+        let readOnly = envelopes.allSatisfy {
+          switch $0.message {
+          case .inspection, .inventory, .plan: return true
+          case .event, .checkpoint, .completion: return false
+          }
+        }
+        return (readOnly && !read.hasOtherCompanion)
+          ? .readOnlyPrefix(recordCount: envelopes.count)
+          : .corruptOrUnsafe
+      }
+
+      if isConfirmedUncommittedAPFS(envelopes) {
+        if read.hasOtherCompanion {
+          return .ambiguousUncommittedAPFS
+        }
+        if let parsed = extractReconcilableAPFSPlan(
+          envelopes,
+          expectedPlanDigest: nil,
+          expectedDeviceIdentifier: expectedDeviceIdentifier,
+          expectedStoreIdentifier: expectedStoreIdentifier
+        ) {
+          return .reconcilableUncommittedAPFS(parsed)
+        }
+        return .ambiguousUncommittedAPFS
+      }
+
+      return classifyHistoricalPostPlanEnvelopes(envelopes)
+    }
+
+    private static func classifyHistoricalPostPlanEnvelopes(
+      _ envelopes: [EngineContractEnvelope]
+    ) -> HistoricalJournalClassification {
+      guard envelopes.count >= 4,
+        case .inspection = envelopes[0].message,
+        case .inventory = envelopes[1].message,
+        case .plan(let plan) = envelopes[2].message,
+        let spec = stageSequence(for: plan.candidateKind)
+      else {
+        return .corruptOrUnsafe
+      }
+
+      var stageIndex = 0
+      var stageStarted = false
+      var completedOutcome: String?
+
+      for envelope in envelopes.dropFirst(3) {
+        if completedOutcome != nil {
+          return .corruptOrUnsafe
+        }
+        switch envelope.message {
+        case .inspection, .inventory, .plan:
+          return .corruptOrUnsafe
+        case .event(let event):
+          guard stageIndex < spec.stages.count,
+            !stageStarted,
+            event.planDigest == plan.planDigest,
+            event.name == spec.stages[stageIndex].event
+          else {
+            return .corruptOrUnsafe
+          }
+          stageStarted = true
+        case .checkpoint(let checkpoint):
+          guard stageIndex < spec.stages.count,
+            stageStarted,
+            checkpoint.planDigest == plan.planDigest,
+            checkpoint.identifier == spec.stages[stageIndex].checkpoint,
+            checkpoint.phase == spec.stages[stageIndex].phase
+          else {
+            return .corruptOrUnsafe
+          }
+          stageStarted = false
+          stageIndex += 1
+        case .completion(let completion):
+          guard completion.planDigest == plan.planDigest,
+            completion.outcome == spec.completionOutcome,
+            !stageStarted,
+            stageIndex == spec.stages.count
+          else {
+            return .corruptOrUnsafe
+          }
+          completedOutcome = completion.outcome
+        }
+      }
+
+      if plan.candidateKind == "resize" || plan.candidateKind == "free",
+        stageIndex == 1,
+        !stageStarted,
+        completedOutcome == nil
+      {
+        return .completedAPFSCheckpoint
+      }
+      return .interruptedOrCompletedMutation
+    }
+
     private static func extractReconcilableAPFSPlan(
       _ envelopes: [EngineContractEnvelope],
-      expectedPlanDigest: String,
+      expectedPlanDigest: String?,
       expectedDeviceIdentifier: String,
       expectedStoreIdentifier: String
     ) -> ParsedJournal? {
@@ -492,7 +812,7 @@
         case .event(let event) = envelopes[3].message,
         inspection.support == "supported",
         inspection.deviceIdentifier == expectedDeviceIdentifier,
-        plan.planDigest == expectedPlanDigest,
+        expectedPlanDigest == nil || plan.planDigest == expectedPlanDigest,
         plan.deviceIdentifier == expectedDeviceIdentifier,
         plan.storeIdentifier == expectedStoreIdentifier,
         let candidateKind = CandidateKind(rawValue: plan.candidateKind),
@@ -597,36 +917,51 @@
       }
     }
 
-    /// Scans `directory` safely without following symlinks, verifying owner-only
-    /// permissions, checking `readdir` errors via `errno`, recording whether
-    /// `<filename>.performance.jsonl` or any other companion exists, and reading
-    /// `filename` along with its `(st_dev, st_ino, st_size)` identity.
-    private static func scanUncommittedJournalCandidate(
-      filename: String,
+    private static func canonicalBindingHex(for filename: String) -> String? {
+      let bytes = Array(filename.utf8)
+      guard bytes.count == 70,
+        filename.hasSuffix(".jsonl")
+      else {
+        return nil
+      }
+      for byte in bytes.prefix(64) {
+        let isDigit = byte >= 0x30 && byte <= 0x39
+        let isLowerHex = byte >= 0x61 && byte <= 0x66
+        guard isDigit || isLowerHex else {
+          return nil
+        }
+      }
+      return String(filename.prefix(64))
+    }
+
+    /// Scans `directory` strictly read-only without following symlinks,
+    /// verifying owner-only permissions, checking `readdir` errors via `errno`,
+    /// rejecting non-canonical entries or orphaned companions, and reading each
+    /// canonical `<64-hex>.jsonl` file along with its `(st_dev, st_ino, st_size)`
+    /// identity without modifying any timestamps.
+    private static func scanJournalDirectory(
       in directory: URL,
       expectedOwner: uid_t
-    ) -> CandidateScanResult {
+    ) -> DirectoryScanResult {
       let dirFD = Darwin.open(
         directory.path,
         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
       )
       guard dirFD >= 0 else {
-        return errno == ENOENT ? .absentOrEmpty : .unsafeOrUnreadable
+        return errno == ENOENT ? .absent : .unsafeOrUnreadable
       }
       defer { Darwin.close(dirFD) }
 
       return scanOpenJournalDirectory(
         dirFD: dirFD,
-        filename: filename,
         expectedOwner: expectedOwner
       )
     }
 
     private static func scanOpenJournalDirectory(
       dirFD: Int32,
-      filename: String,
       expectedOwner: uid_t
-    ) -> CandidateScanResult {
+    ) -> DirectoryScanResult {
       var dirStat = stat()
       guard fstat(dirFD, &dirStat) == 0,
         (dirStat.st_mode & S_IFMT) == S_IFDIR,
@@ -643,11 +978,8 @@
       }
       defer { closedir(stream) }
 
-      let companionPrefix = filename + "."
-      let allowedPerformanceCompanion = filename + performanceCompanionSuffix
-      var foundJournal = false
-      var hasPerformanceCompanion = false
-      var hasOtherCompanion = false
+      var allEntries = [String]()
+      var canonicalJournals = [String: String]()  // filename -> bindingHex
       while true {
         errno = 0
         guard let entry = readdir(stream) else {
@@ -659,72 +991,193 @@
         let name = withUnsafeBytes(of: entry.pointee.d_name) {
           String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
         }
-        if name == filename {
-          foundJournal = true
-        } else if name == allowedPerformanceCompanion {
-          hasPerformanceCompanion = true
-        } else if name.hasPrefix(companionPrefix) {
-          hasOtherCompanion = true
+        if name == "." || name == ".." { continue }
+        allEntries.append(name)
+        if let hex = canonicalBindingHex(for: name) {
+          canonicalJournals[name] = hex
         }
       }
-      guard foundJournal else {
-        // Orphaned companion evidence without a journal is unverifiable.
-        return hasOtherCompanion ? .unsafeOrUnreadable : .absentOrEmpty
-      }
 
-      let fileFD = openat(dirFD, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-      guard fileFD >= 0 else { return .unsafeOrUnreadable }
-      defer { Darwin.close(fileFD) }
-
-      var fileStat = stat()
-      guard fstat(fileFD, &fileStat) == 0,
-        (fileStat.st_mode & S_IFMT) == S_IFREG,
-        fileStat.st_uid == expectedOwner,
-        fileStat.st_mode & 0o077 == 0,
-        fileStat.st_size >= 0,
-        fileStat.st_size <= maximumTranscriptBytes
-      else {
+      guard canonicalJournals.count <= maximumScannedJournals else {
         return .unsafeOrUnreadable
       }
 
-      // A verified 0-byte regular file is a valid initial journal accepted by
-      // both PinnedAsahiEngineExecutor and omarchy_contract.Journal, provided
-      // no non-performance companion exists.
-      if fileStat.st_size == 0 {
-        return hasOtherCompanion ? .unsafeOrUnreadable : .absentOrEmpty
+      var performanceCompanions = Set<String>()
+      var otherCompanions = Set<String>()
+      for entry in allEntries {
+        if canonicalJournals[entry] != nil {
+          continue
+        }
+        // Any non-journal entry must be a companion `<64-hex>.jsonl.<suffix>`
+        // whose base journal is present. Orphaned evidence, orphaned receipts,
+        // non-canonical files, or leftover rollback temp files fail closed.
+        let bytes = Array(entry.utf8)
+        guard bytes.count > 71, bytes[70] == 0x2E else {
+          return .unsafeOrUnreadable
+        }
+        let base = String(decoding: bytes.prefix(70), as: UTF8.self)
+        guard canonicalJournals[base] != nil else {
+          return .unsafeOrUnreadable
+        }
+        if entry == base + performanceCompanionSuffix {
+          performanceCompanions.insert(base)
+        } else {
+          otherCompanions.insert(base)
+        }
       }
 
-      let handle = FileHandle(fileDescriptor: fileFD, closeOnDealloc: false)
-      guard let data = try? handle.readToEnd(),
-        data.count == Int(fileStat.st_size)
-      else {
-        return .unsafeOrUnreadable
-      }
+      var results = [DirectoryEntryRead]()
+      results.reserveCapacity(canonicalJournals.count)
+      for filename in canonicalJournals.keys.sorted() {
+        let bindingHex = canonicalJournals[filename]!
+        let hasPerf = performanceCompanions.contains(filename)
+        let hasOther = otherCompanions.contains(filename)
 
-      let identity = JournalIdentity(
-        dev: fileStat.st_dev,
-        ino: fileStat.st_ino,
-        size: fileStat.st_size
-      )
-      return .candidate(
-        CandidateRead(
-          transcript: data,
-          identity: identity,
-          hasPerformanceCompanion: hasPerformanceCompanion,
-          hasOtherCompanion: hasOtherCompanion
+        let fileFD = openat(dirFD, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fileFD >= 0 else {
+          results.append(
+            DirectoryEntryRead(
+              filename: filename,
+              bindingHex: bindingHex,
+              isEmptyFile: false,
+              candidate: nil,
+              hasPerformanceCompanion: hasPerf,
+              hasOtherCompanion: hasOther,
+              isUnsafe: true
+            )
+          )
+          continue
+        }
+        defer { Darwin.close(fileFD) }
+
+        var fileStat = stat()
+        guard fstat(fileFD, &fileStat) == 0,
+          (fileStat.st_mode & S_IFMT) == S_IFREG,
+          fileStat.st_uid == expectedOwner,
+          fileStat.st_mode & 0o077 == 0,
+          fileStat.st_size >= 0,
+          fileStat.st_size <= maximumTranscriptBytes
+        else {
+          results.append(
+            DirectoryEntryRead(
+              filename: filename,
+              bindingHex: bindingHex,
+              isEmptyFile: false,
+              candidate: nil,
+              hasPerformanceCompanion: hasPerf,
+              hasOtherCompanion: hasOther,
+              isUnsafe: true
+            )
+          )
+          continue
+        }
+
+        // A verified 0-byte regular file is a valid initial journal accepted by
+        // both PinnedAsahiEngineExecutor and omarchy_contract.Journal, provided
+        // no non-performance companion exists.
+        if fileStat.st_size == 0 {
+          results.append(
+            DirectoryEntryRead(
+              filename: filename,
+              bindingHex: bindingHex,
+              isEmptyFile: true,
+              candidate: nil,
+              hasPerformanceCompanion: hasPerf,
+              hasOtherCompanion: hasOther,
+              isUnsafe: hasOther
+            )
+          )
+          continue
+        }
+
+        let handle = FileHandle(fileDescriptor: fileFD, closeOnDealloc: false)
+        guard let data = try? handle.readToEnd(),
+          data.count == Int(fileStat.st_size)
+        else {
+          results.append(
+            DirectoryEntryRead(
+              filename: filename,
+              bindingHex: bindingHex,
+              isEmptyFile: false,
+              candidate: nil,
+              hasPerformanceCompanion: hasPerf,
+              hasOtherCompanion: hasOther,
+              isUnsafe: true
+            )
+          )
+          continue
+        }
+
+        let identity = JournalIdentity(
+          dev: fileStat.st_dev,
+          ino: fileStat.st_ino,
+          size: fileStat.st_size
         )
-      )
+        results.append(
+          DirectoryEntryRead(
+            filename: filename,
+            bindingHex: bindingHex,
+            isEmptyFile: false,
+            candidate: CandidateRead(
+              filename: filename,
+              bindingHex: bindingHex,
+              transcript: data,
+              identity: identity,
+              hasPerformanceCompanion: hasPerf,
+              hasOtherCompanion: hasOther
+            ),
+            hasPerformanceCompanion: hasPerf,
+            hasOtherCompanion: hasOther,
+            isUnsafe: false
+          )
+        )
+      }
+
+      return .scanned(results)
     }
 
-    /// Retires the optional `.performance.jsonl` timing companion first, then
-    /// commits retirement via POSIX `renameat` on the primary `.jsonl` journal
+    private static func verifyCandidatesForOverride(
+      _ candidates: [CandidateRead],
+      in journalsDir: URL,
+      expectedOwner: uid_t
+    ) throws -> [URL] {
+      guard
+        case .scanned(let entries) = scanJournalDirectory(
+          in: journalsDir,
+          expectedOwner: expectedOwner
+        )
+      else {
+        throw RetirementError.journalChangedBeforeRename
+      }
+      let byName = Dictionary(uniqueKeysWithValues: entries.map { ($0.filename, $0) })
+      var files = [URL]()
+      for expected in candidates {
+        guard let rechecked = byName[expected.filename],
+          !rechecked.isUnsafe,
+          !rechecked.hasOtherCompanion,
+          let candidate = rechecked.candidate,
+          candidate.identity == expected.identity,
+          candidate.transcript == expected.transcript
+        else {
+          throw RetirementError.journalChangedBeforeRename
+        }
+        if candidate.hasPerformanceCompanion {
+          files.append(
+            journalsDir.appendingPathComponent(expected.filename + performanceCompanionSuffix)
+          )
+        }
+        files.append(journalsDir.appendingPathComponent(expected.filename))
+      }
+      return files
+    }
+
+    /// Retires optional `.performance.jsonl` timing companions first, then
+    /// commits retirement via POSIX `renameat` on each primary `.jsonl` journal
     /// using open directory file descriptors and verified
     /// `(st_dev, st_ino, st_size)` identity, followed by `fsync` on every
     /// modified directory.
-    private static func retireJournalAtomically(
-      filename: String,
-      expectedIdentity: JournalIdentity,
-      expectedTranscript: Data,
+    private static func retireJournalsAtomically(
+      candidates: [CandidateRead],
       workingDirectory: URL,
       removalName: String,
       expectedOwner: uid_t
@@ -754,28 +1207,39 @@
       defer { Darwin.close(journalsFD) }
 
       guard
-        case .candidate(let rechecked) = scanOpenJournalDirectory(
+        case .scanned(let entries) = scanOpenJournalDirectory(
           dirFD: journalsFD,
-          filename: filename,
           expectedOwner: expectedOwner
-        ),
-        !rechecked.hasOtherCompanion,
-        rechecked.identity == expectedIdentity,
-        rechecked.transcript == expectedTranscript
+        )
       else {
         throw RetirementError.journalChangedBeforeRename
       }
+      let byName = Dictionary(uniqueKeysWithValues: entries.map { ($0.filename, $0) })
 
-      let perfFilename = filename + performanceCompanionSuffix
-      if rechecked.hasPerformanceCompanion {
-        var perfStat = stat()
-        guard fstatat(journalsFD, perfFilename, &perfStat, AT_SYMLINK_NOFOLLOW) == 0,
-          (perfStat.st_mode & S_IFMT) == S_IFREG,
-          perfStat.st_uid == expectedOwner,
-          perfStat.st_mode & 0o077 == 0
+      var verified = [CandidateRead]()
+      verified.reserveCapacity(candidates.count)
+      for expected in candidates {
+        guard let rechecked = byName[expected.filename],
+          !rechecked.isUnsafe,
+          !rechecked.hasOtherCompanion,
+          let candidate = rechecked.candidate,
+          candidate.identity == expected.identity,
+          candidate.transcript == expected.transcript
         else {
-          throw RetirementError.unsafePerformanceCompanion
+          throw RetirementError.journalChangedBeforeRename
         }
+        if candidate.hasPerformanceCompanion {
+          let perfFilename = expected.filename + performanceCompanionSuffix
+          var perfStat = stat()
+          guard fstatat(journalsFD, perfFilename, &perfStat, AT_SYMLINK_NOFOLLOW) == 0,
+            (perfStat.st_mode & S_IFMT) == S_IFREG,
+            perfStat.st_uid == expectedOwner,
+            perfStat.st_mode & 0o077 == 0
+          else {
+            throw RetirementError.unsafePerformanceCompanion
+          }
+        }
+        verified.append(candidate)
       }
 
       // Open or create `retired-execution-journals/` safely relative to workFD.
@@ -818,26 +1282,31 @@
       guard destFD >= 0 else { throw RetirementError.archiveCreationFailed }
       defer { Darwin.close(destFD) }
 
-      // Move optional diagnostic performance log first so any failure before
-      // the primary journal rename leaves the primary journal active.
-      if rechecked.hasPerformanceCompanion {
-        guard renameat(journalsFD, perfFilename, destFD, perfFilename) == 0 else {
+      for item in verified {
+        let filename = item.filename
+        let perfFilename = filename + performanceCompanionSuffix
+
+        // Move optional diagnostic performance log first so any failure before
+        // the primary journal rename leaves the primary journal active.
+        if item.hasPerformanceCompanion {
+          guard renameat(journalsFD, perfFilename, destFD, perfFilename) == 0 else {
+            throw RetirementError.renameFailed(errno)
+          }
+        }
+
+        // Final inode check on the primary journal right before the commit renameat.
+        var preRenameStat = stat()
+        guard fstatat(journalsFD, filename, &preRenameStat, AT_SYMLINK_NOFOLLOW) == 0,
+          preRenameStat.st_dev == item.identity.dev,
+          preRenameStat.st_ino == item.identity.ino,
+          preRenameStat.st_size == item.identity.size
+        else {
+          throw RetirementError.journalChangedBeforeRename
+        }
+
+        guard renameat(journalsFD, filename, destFD, filename) == 0 else {
           throw RetirementError.renameFailed(errno)
         }
-      }
-
-      // Final inode check on the primary journal right before the commit renameat.
-      var preRenameStat = stat()
-      guard fstatat(journalsFD, filename, &preRenameStat, AT_SYMLINK_NOFOLLOW) == 0,
-        preRenameStat.st_dev == expectedIdentity.dev,
-        preRenameStat.st_ino == expectedIdentity.ino,
-        preRenameStat.st_size == expectedIdentity.size
-      else {
-        throw RetirementError.journalChangedBeforeRename
-      }
-
-      guard renameat(journalsFD, filename, destFD, filename) == 0 else {
-        throw RetirementError.renameFailed(errno)
       }
 
       for fd in [destFD, journalsFD, retiredFD, workFD] {

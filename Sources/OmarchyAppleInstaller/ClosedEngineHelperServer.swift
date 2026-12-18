@@ -65,9 +65,28 @@
     /// blocking work after this long. The holder renews it immediately before
     /// it replaces the helper, so a lapse never lets it replace a working one.
     private let replacementLapse: TimeInterval
+    /// Optional durable state directory for writing the root-owned active-job
+    /// marker while a job is in flight (protecting in-process helper work from
+    /// being mistaken for idle by an unreachable-helper fallback check).
+    private let workingDirectory: URL?
+    private let currentBootSessionUUID: @Sendable () -> String?
+    private let currentPID: @Sendable () -> Int32
+    private let now: @Sendable () -> Date
 
-    init(replacementLapse: TimeInterval = 120) {
+    init(
+      replacementLapse: TimeInterval = 120,
+      workingDirectory: URL? = nil,
+      currentBootSessionUUID: @escaping @Sendable () -> String? = {
+        try? InstallBootSessionMarker.currentBootSessionUUID()
+      },
+      currentPID: @escaping @Sendable () -> Int32 = { getpid() },
+      now: @escaping @Sendable () -> Date = { Date() }
+    ) {
       self.replacementLapse = replacementLapse
+      self.workingDirectory = workingDirectory
+      self.currentBootSessionUUID = currentBootSessionUUID
+      self.currentPID = currentPID
+      self.now = now
     }
 
     /// Measured on a monotonic clock, so a change to the system time never
@@ -87,19 +106,42 @@
       try lock.withLock {
         switch phase {
         case .idle:
-          phase = .working
+          break
         case .working:
           throw ClosedEngineHelperError.busy
         case .replacing(_, let since):
           guard lapsed(since) else { throw ClosedEngineHelperError.beingReplaced }
-          phase = .working
         }
+        if let workingDirectory {
+          guard
+            let bootSessionUUID = currentBootSessionUUID().flatMap(
+              InstallBootSessionMarker.normalizeUUID)
+          else {
+            throw ClosedEngineHelperError.bootSessionUnavailable
+          }
+          let marker = HelperActiveJobMarker(
+            pid: currentPID(),
+            bootSessionUUID: bootSessionUUID,
+            startedAtUnixSeconds: now().timeIntervalSince1970
+          )
+          do {
+            try HelperActiveJobMarker.write(marker, in: workingDirectory)
+          } catch {
+            throw ClosedEngineHelperError.bootSessionUnavailable
+          }
+        }
+        phase = .working
       }
     }
 
     func endJob() {
       lock.withLock {
-        if case .working = phase { phase = .idle }
+        if case .working = phase {
+          if let workingDirectory {
+            HelperActiveJobMarker.clear(in: workingDirectory)
+          }
+          phase = .idle
+        }
       }
     }
 
@@ -176,7 +218,13 @@
       self.workingDirectory = workingDirectory
       self.executor = executor
       self.credentialValidator = credentialValidator
-      work = HelperWorkState()
+      let bootSession: @Sendable () -> String? = {
+        try? InstallBootSessionMarker.currentBootSessionUUID()
+      }
+      work = HelperWorkState(
+        workingDirectory: workingDirectory,
+        currentBootSessionUUID: bootSession
+      )
       importer = EngineHandoffPackageImporter()
       var disks = MacRemovalDiskOperator()
       disks.installJournals = workingDirectory.appendingPathComponent(
@@ -191,7 +239,7 @@
           StorageKitIdleExitGuard(),
         ])
       }
-      currentBootSessionUUID = { try? InstallBootSessionMarker.currentBootSessionUUID() }
+      currentBootSessionUUID = bootSession
     }
 
     init(
@@ -201,7 +249,7 @@
       removalAdminValidator: @escaping @Sendable (MachineOwnerAuthorization) throws -> Void,
       espDisks: any InstallConfESPDiskOperating = DiskutilInstallConfESPOperator(),
       selfUninstaller: any HelperSelfUninstalling = NoHelperSelfUninstall(),
-      work: HelperWorkState = HelperWorkState(),
+      work: HelperWorkState? = nil,
       keepAwakeFactory: @escaping @Sendable (String) -> any InstallerKeepAwakeHolding = {
         IOPMInstallerKeepAwake(reason: $0)
       },
@@ -212,7 +260,12 @@
       self.workingDirectory = workingDirectory
       self.executor = executor
       self.credentialValidator = credentialValidator
-      self.work = work
+      self.work =
+        work
+        ?? HelperWorkState(
+          workingDirectory: workingDirectory,
+          currentBootSessionUUID: currentBootSessionUUID
+        )
       importer = EngineHandoffPackageImporter()
       self.removalDisks = removalDisks
       self.removalAdminValidator = removalAdminValidator

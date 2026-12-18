@@ -6,9 +6,10 @@
   /// runs, and turns it into display state.
   ///
   /// Two rules keep this display-only:
-  /// 1. Every mutation is re-validated with the public
-  ///    `validateEngineTranscript(_:)`, the same decoder the authoritative
-  ///    post-run path uses; nothing is displayed that the trust core rejected.
+  /// 1. Every newly appended line is incrementally validated with
+  ///    `EngineTranscriptStreamDecoder`, sharing the exact contract rules of
+  ///    the authoritative `validateEngineTranscript(_:)` post-run path without
+  ///    re-decoding earlier lines on every chunk.
   /// 2. A validation failure sets `degraded` and freezes the last good state.
   ///    It never throws, never fails the install, and never cancels anything —
   ///    the authoritative outcome still arrives on the XPC reply path.
@@ -19,12 +20,13 @@
 
     private static let phaseOrder = [
       "preflight": 0,
-      "apfs_preparation": 1,
-      "stub_and_esp": 2,
-      "awaiting_recovery": 3,
-      "boot_policy": 4,
-      "media_handoff": 5,
-      "omarchy_install": 6,
+      "existing_removal": 1,
+      "apfs_preparation": 2,
+      "stub_and_esp": 3,
+      "awaiting_recovery": 4,
+      "boot_policy": 5,
+      "media_handoff": 6,
+      "omarchy_install": 7,
     ]
 
     public private(set) var raw = Data()
@@ -37,6 +39,18 @@
     public private(set) var totalShrinkSeconds: TimeInterval = 0
     public private(set) var feed = [JournalFeedLine]()
 
+    private var streamDecoder = EngineTranscriptStreamDecoder()
+    private var pendingFragment = Data()
+    private var pendingSequenceReset = false
+    private var hasPermanentCorruption = false
+    private var shrinkStartedMonotonic: TimeInterval?
+
+    /// Total number of transcript lines decoded by the incremental validator
+    /// since initialization or the most recent reset/sequence-1 replay.
+    public var decodedLineCount: Int {
+      streamDecoder.decodedLineCount
+    }
+
     public init() {}
 
     public var currentPhase: String? {
@@ -48,16 +62,61 @@
       return nil
     }
 
-    public mutating func consume(_ chunk: Data, at now: Date = Date()) {
+    public mutating func consume(
+      _ chunk: Data,
+      at now: Date = Date(),
+      monotonicNow: TimeInterval? = nil
+    ) {
       guard !chunk.isEmpty else {
         return
       }
+      let monotonic = monotonicNow ?? now.timeIntervalSinceReferenceDate
+
       if !raw.isEmpty, Self.beginsAtFirstSequence(chunk) {
         raw = chunk
-      } else {
-        raw.append(chunk)
+        pendingFragment = Data()
+        pendingSequenceReset = false
+        hasPermanentCorruption = false
+        consumeFreshTranscript(chunk, at: now, monotonicNow: monotonic)
+        return
       }
-      revalidate(now: now)
+
+      raw.append(chunk)
+      guard !hasPermanentCorruption else {
+        degraded = true
+        return
+      }
+
+      let combined: Data
+      if pendingFragment.isEmpty {
+        combined = chunk
+      } else {
+        var merged = pendingFragment
+        merged.append(chunk)
+        combined = merged
+      }
+
+      guard combined.last == 0x0A else {
+        pendingFragment = combined
+        degraded = true
+        return
+      }
+      pendingFragment = Data()
+
+      if pendingSequenceReset {
+        pendingSequenceReset = false
+        consumeFreshTranscript(combined, at: now, monotonicNow: monotonic)
+        return
+      }
+
+      do {
+        let records = try streamDecoder.append(combined)
+        degraded = false
+        apply(records, at: now, monotonicNow: monotonic)
+      } catch {
+        degraded = true
+        hasPermanentCorruption = true
+      }
     }
 
     public mutating func reset() {
@@ -68,8 +127,13 @@
       lastEventName = nil
       planCandidateKind = nil
       shrinkStartedAt = nil
+      shrinkStartedMonotonic = nil
       totalShrinkSeconds = 0
       feed = []
+      streamDecoder.reset()
+      pendingFragment = Data()
+      pendingSequenceReset = false
+      hasPermanentCorruption = false
     }
 
     /// True while a resize plan is actively shrinking macOS (`apfs_preparation_started`
@@ -122,87 +186,100 @@
       )
     }
 
-    private mutating func revalidate(now: Date) {
-      guard raw.last == 0x0A else {
+    private mutating func consumeFreshTranscript(
+      _ data: Data,
+      at now: Date,
+      monotonicNow: TimeInterval
+    ) {
+      guard data.last == 0x0A else {
+        pendingFragment = data
+        pendingSequenceReset = true
         degraded = true
         return
       }
-      guard
-        let validated = try? AppleInstallerTrustCore()
-          .validateEngineTranscript(raw)
-      else {
-        degraded = true
-        return
-      }
-      degraded = false
-      checkpoints = validated.checkpoints
-      completion = validated.completion
-      planCandidateKind = validated.plan?.candidateKind
-      rebuildFeed()
-      if isShrinkingMacOS {
-        if shrinkStartedAt == nil {
-          shrinkStartedAt = now
-        }
-      } else if let started = shrinkStartedAt {
-        totalShrinkSeconds += max(0, now.timeIntervalSince(started))
+      var freshDecoder = EngineTranscriptStreamDecoder()
+      do {
+        let records = try freshDecoder.append(data)
+        streamDecoder = freshDecoder
+        degraded = false
+        hasPermanentCorruption = false
+        checkpoints = []
+        completion = nil
+        lastEventName = nil
+        planCandidateKind = nil
         shrinkStartedAt = nil
+        shrinkStartedMonotonic = nil
+        totalShrinkSeconds = 0
+        feed = []
+        apply(records, at: now, monotonicNow: monotonicNow)
+      } catch {
+        degraded = true
+        hasPermanentCorruption = true
       }
     }
 
-    private mutating func rebuildFeed() {
-      var lines = [JournalFeedLine]()
-      var lastEvent: String?
-      for (index, line) in Self.lines(in: raw).enumerated() {
-        guard let envelope = Self.envelope(line) else {
-          continue
-        }
-        switch envelope.type {
-        case "event":
-          guard let name = envelope.name else { continue }
-          lastEvent = name
-          lines.append(
+    private mutating func apply(
+      _ records: [ValidatedEngineJournalRecord],
+      at now: Date,
+      monotonicNow: TimeInterval
+    ) {
+      for entry in records {
+        let lineIndex = Int(entry.sequence - 1)
+        switch entry.record {
+        case .inspection, .inventory:
+          break
+        case .plan(let plan):
+          planCandidateKind = plan.candidateKind
+        case .event(_, let name):
+          lastEventName = name
+          feed.append(
             JournalFeedLine(
-              id: index,
+              id: lineIndex,
               kind: .event,
               text: PlainLanguage.eventSummary(name)
             )
           )
-        case "checkpoint":
-          guard let identifier = envelope.identifier else { continue }
-          let evidence =
-            envelope.evidenceDigest.map {
-              " · verification \(PlainLanguage.shortDigest($0))"
-            } ?? ""
-          lines.append(
+        case .checkpoint(let checkpoint):
+          checkpoints.append(checkpoint)
+          let evidence = " · verification \(PlainLanguage.shortDigest(checkpoint.evidenceDigest))"
+          feed.append(
             JournalFeedLine(
-              id: index,
+              id: lineIndex,
               kind: .checkpoint,
-              text: PlainLanguage.checkpointSummary(identifier) + " ✓" + evidence
+              text: PlainLanguage.checkpointSummary(checkpoint.identifier) + " ✓" + evidence
             )
           )
-        case "completion":
-          guard let outcome = envelope.outcome else { continue }
-          lines.append(
+        case .completion(let outcome):
+          completion = outcome
+          feed.append(
             JournalFeedLine(
-              id: index,
+              id: lineIndex,
               kind: .completion,
               text: "Result: "
-                + outcome.replacingOccurrences(
+                + outcome.rawValue.replacingOccurrences(
                   of: "_",
                   with: " "
                 )
             )
           )
-        default:
-          continue
         }
       }
-      feed = lines
-      lastEventName = lastEvent
+
+      if isShrinkingMacOS {
+        if shrinkStartedAt == nil {
+          shrinkStartedAt = now
+          shrinkStartedMonotonic = monotonicNow
+        }
+      } else if let startedMonotonic = shrinkStartedMonotonic {
+        totalShrinkSeconds += max(0, monotonicNow - startedMonotonic)
+        shrinkStartedAt = nil
+        shrinkStartedMonotonic = nil
+      }
     }
 
     private static func phase(forEvent event: String?) -> String? {
       switch event {
+      case "existing_removal_started": "existing_removal"
       case "apfs_preparation_started": "apfs_preparation"
       case "stub_and_esp_started": "stub_and_esp"
       case "recovery_handoff_started": "awaiting_recovery"
@@ -211,12 +288,28 @@
     }
 
     private static func beginsAtFirstSequence(_ chunk: Data) -> Bool {
-      guard let first = lines(in: chunk).first,
-        let envelope = envelope(first)
+      guard let first = firstNonEmptyLine(in: chunk),
+        let object = try? JSONSerialization.jsonObject(with: first) as? [String: Any],
+        let sequence = object["sequence"] as? Int
       else {
         return false
       }
-      return envelope.sequence == 1
+      return sequence == 1
+    }
+
+    private static func firstNonEmptyLine(in data: Data) -> Data? {
+      var start = data.startIndex
+      while start < data.endIndex {
+        if let newline = data[start...].firstIndex(of: 0x0A) {
+          if newline > start {
+            return Data(data[start..<newline])
+          }
+          start = data.index(after: newline)
+        } else {
+          return Data(data[start...])
+        }
+      }
+      return nil
     }
 
     /// Newline-delimited records without their terminators. Empty lines are
@@ -235,32 +328,46 @@
       }
       return result
     }
+  }
 
-    private static func envelope(_ line: Data) -> JournalEnvelope? {
-      guard
-        let object = try? JSONSerialization.jsonObject(with: line)
-          as? [String: Any]
-      else {
-        return nil
+  /// Incrementally parsed live-journal state shared between the execution
+  /// environment (for monotonic shrink-duration tracking) and `InstallerSession`
+  /// (for UI progress rendering) so each appended chunk is decoded once.
+  public struct LiveInstallJournalUpdate: Sendable {
+    public let model: LiveInstallJournalModel
+
+    public init(model: LiveInstallJournalModel) {
+      self.model = model
+    }
+  }
+
+  /// Thread-safe single-parser journal stream that decodes incoming chunks once
+  /// incrementally and shares parsed snapshots with UI consumers while tracking
+  /// monotonic APFS shrink duration.
+  public final class LiveInstallJournalStream: @unchecked Sendable {
+    private let lock = NSLock()
+    private var model = LiveInstallJournalModel()
+
+    public init() {}
+
+    @discardableResult
+    public func consume(
+      _ chunk: Data,
+      at now: Date = Date(),
+      monotonicNow: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> LiveInstallJournalUpdate {
+      lock.withLock {
+        model.consume(chunk, at: now, monotonicNow: monotonicNow)
+        return LiveInstallJournalUpdate(model: model)
       }
-      let payload = object["payload"] as? [String: Any]
-      return JournalEnvelope(
-        sequence: object["sequence"] as? Int,
-        type: object["type"] as? String ?? "",
-        name: payload?["name"] as? String,
-        identifier: payload?["identifier"] as? String,
-        evidenceDigest: payload?["evidence_digest"] as? String,
-        outcome: payload?["outcome"] as? String
-      )
     }
 
-    private struct JournalEnvelope {
-      let sequence: Int?
-      let type: String
-      let name: String?
-      let identifier: String?
-      let evidenceDigest: String?
-      let outcome: String?
+    public var snapshot: LiveInstallJournalModel {
+      lock.withLock { model }
+    }
+
+    public var totalShrinkSeconds: TimeInterval {
+      lock.withLock { model.totalShrinkSeconds }
     }
   }
 #endif

@@ -629,6 +629,34 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     encryptLinuxDisk: Bool,
     journal: @escaping @Sendable (Data) -> Void
   ) async throws -> CompletionDisplay {
+    try await runExecution(
+      operation: operation,
+      authorization: authorization,
+      encryptLinuxDisk: encryptLinuxDisk,
+      onChunk: { chunk, _ in journal(chunk) }
+    )
+  }
+
+  func execute(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    journalUpdate: @escaping @Sendable (LiveInstallJournalUpdate) -> Void
+  ) async throws -> CompletionDisplay {
+    try await runExecution(
+      operation: operation,
+      authorization: authorization,
+      encryptLinuxDisk: encryptLinuxDisk,
+      onChunk: { _, update in journalUpdate(update) }
+    )
+  }
+
+  private func runExecution(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    onChunk: @escaping @Sendable (Data, LiveInstallJournalUpdate) -> Void
+  ) async throws -> CompletionDisplay {
     guard buildProfile.allowsEncryption || !encryptLinuxDisk else {
       throw InstallerPreSubmissionFailure(
         NSError(
@@ -661,10 +689,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let coordinator = InstallerExecutionCoordinator()
-    let shrinkTracker = LiveInstallShrinkTracker()
+    let journalStream = LiveInstallJournalStream()
     let trackedJournal: @Sendable (Data) -> Void = { chunk in
-      shrinkTracker.consume(chunk)
-      journal(chunk)
+      let update = journalStream.consume(chunk)
+      onChunk(chunk, update)
     }
     let progress: InstallerExecutionProgress
     do {
@@ -706,7 +734,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
       if operation == .install {
         let elapsed = ProcessInfo.processInfo.systemUptime - executionStarted
-        let nonShrinkSeconds = max(0, elapsed - shrinkTracker.totalShrinkSeconds)
+        let nonShrinkSeconds = max(0, elapsed - journalStream.totalShrinkSeconds)
         InstallationTimingHistory.recordCompleted(seconds: nonShrinkSeconds)
       }
     }
@@ -937,23 +965,5 @@ private final class StagingProgressCollector: @unchecked Sendable {
 
   func rows() -> [AssetProgressRow] {
     lock.withLock { AssetProgressRow.rows(from: latest) }
-  }
-}
-
-/// Measures monotonic APFS shrink duration from the live execution journal so
-/// `InstallationTimingHistory` records only non-shrink install seconds.
-private final class LiveInstallShrinkTracker: @unchecked Sendable {
-  private let lock = NSLock()
-  private var model = LiveInstallJournalModel()
-
-  func consume(_ chunk: Data) {
-    let monotonicNow = Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime)
-    lock.withLock {
-      model.consume(chunk, at: monotonicNow)
-    }
-  }
-
-  var totalShrinkSeconds: TimeInterval {
-    lock.withLock { model.totalShrinkSeconds }
   }
 }

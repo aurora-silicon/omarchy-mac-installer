@@ -167,6 +167,63 @@
       XCTAssertEqual(sink.text, "aaaaaaaaaa\nbb\n")
     }
 
+    func testAtomicFourToThreeLineRollbackReplaysFromOffsetZero() async throws {
+      let journal = temporaryJournalURL()
+      defer { try? FileManager.default.removeItem(at: journal) }
+      let sink = RecordingJournalSink()
+      let tailer = EngineJournalTailer(
+        journalURL: journal,
+        expectedOwner: geteuid(),
+        pollInterval: .milliseconds(20),
+        sink: sink
+      )
+
+      await tailer.start()
+      try write("line1\nline2\nline3\nline4-uncommitted\n", to: journal, append: false)
+      try await Task.sleep(for: .milliseconds(80))
+      XCTAssertEqual(sink.chunks.count, 1)
+      XCTAssertEqual(
+        String(decoding: sink.chunks[0], as: UTF8.self),
+        "line1\nline2\nline3\nline4-uncommitted\n"
+      )
+
+      // Atomic os.replace publishing a smaller 3-line rollback journal (new inode + shorter size).
+      try write("line1\nline2\nline3\n", to: journal, append: false)
+      try await Task.sleep(for: .milliseconds(80))
+      await tailer.stop()
+
+      XCTAssertEqual(sink.chunks.count, 2)
+      XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "line1\nline2\nline3\n")
+    }
+
+    func testInPlaceTruncationReplaysFromOffsetZero() async throws {
+      let journal = temporaryJournalURL()
+      defer { try? FileManager.default.removeItem(at: journal) }
+      let sink = RecordingJournalSink()
+      let tailer = EngineJournalTailer(
+        journalURL: journal,
+        expectedOwner: geteuid(),
+        pollInterval: .milliseconds(20),
+        sink: sink
+      )
+
+      await tailer.start()
+      try write("line1\nline2\nline3\nline4\n", to: journal, append: false)
+      try await Task.sleep(for: .milliseconds(80))
+      XCTAssertEqual(sink.chunks.count, 1)
+
+      // Truncate in place (same inode, smaller size).
+      let handle = try FileHandle(forWritingTo: journal)
+      try handle.truncate(atOffset: 0)
+      try handle.write(contentsOf: Data("line1\nline2\n".utf8))
+      try handle.close()
+      try await Task.sleep(for: .milliseconds(80))
+      await tailer.stop()
+
+      XCTAssertEqual(sink.chunks.count, 2)
+      XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "line1\nline2\n")
+    }
+
     private func temporaryJournalURL() -> URL {
       FileManager.default.temporaryDirectory.appendingPathComponent(
         "omarchy-journal-\(UUID().uuidString.lowercased()).jsonl"

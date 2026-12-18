@@ -425,14 +425,23 @@
   /// the helper's own XPC service for the rest.
   public struct SystemInstallerHelperProbe: InstallerHelperProbing {
     private let submitter: @Sendable () throws -> AuthenticatedEngineXPCSubmitter
+    private let workingDirectory: URL
+    private let expectedMarkerOwner: uid_t
 
     /// - Parameter submitter: builds a connection to the helper from the
     ///   release configuration; a failure counts as a helper that does not
     ///   answer.
     public init(
-      submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter
+      submitter: @escaping @Sendable () throws -> AuthenticatedEngineXPCSubmitter,
+      workingDirectory: URL = URL(
+        fileURLWithPath: InstallerProductIdentity.helperWorkingDirectory,
+        isDirectory: true
+      ),
+      expectedMarkerOwner: uid_t = 0
     ) {
       self.submitter = submitter
+      self.workingDirectory = workingDirectory
+      self.expectedMarkerOwner = expectedMarkerOwner
     }
 
     public var isRegistered: Bool {
@@ -486,45 +495,96 @@
       await (try? submitter())?.cancelReplacement(token: token)
     }
 
-    /// launchd reports the helper's pid without privileges, and `ps` lists
-    /// every process's parent; an engine runs as the helper's child. Only a
-    /// helper verifiably not running, or running with no child, while no other
-    /// copy of the installer is open, counts as idle; a failed read is unknown.
+    /// launchd reports the helper's pid without privileges, `ps` lists every
+    /// process's parent (catching child engine processes), and the helper's
+    /// durable active-job marker records in-process work (which spawns no child
+    /// process). Only a helper verifiably idle across all three signals while
+    /// no other copy of the installer is open counts as idle; any unreadable
+    /// process table, launchd output, or marker fails closed as `.unknown`.
     public func observeWork() async -> InstallerHelperWorkObservation {
       let label = InstallerProductIdentity.helperIdentifier
+      let workingDirectory = workingDirectory
+      let expectedMarkerOwner = expectedMarkerOwner
       return await Task.detached {
-        switch Self.anotherInstallerIsOpen() {
-        case true?: return .working
-        case nil: return .unknown
-        case false?: break
-        }
-        let launchd = Self.runWithStatus("/bin/launchctl", ["print", "system/\(label)"])
-        switch launchd.status {
-        case 0:
-          break
-        case 113:
-          return .idle  // no such job: nothing runs
-        default:
-          return .unknown
-        }
+        Self.observeWorkSnapshot(
+          label: label,
+          workingDirectory: workingDirectory,
+          expectedMarkerOwner: expectedMarkerOwner
+        )
+      }.value
+    }
+
+    static func observeWorkSnapshot(
+      label: String = InstallerProductIdentity.helperIdentifier,
+      workingDirectory: URL = URL(
+        fileURLWithPath: InstallerProductIdentity.helperWorkingDirectory,
+        isDirectory: true
+      ),
+      expectedMarkerOwner: uid_t = 0,
+      anotherInstallerIsOpen: () -> Bool? = { Self.anotherInstallerIsOpen() },
+      runLaunchctl: (String) -> (status: Int32, output: String) = {
+        Self.runWithStatus("/bin/launchctl", ["print", "system/\($0)"])
+      },
+      runPS: () -> (status: Int32, output: String) = {
+        Self.runWithStatus("/bin/ps", ["-axo", "ppid="])
+      },
+      currentBootSessionUUID: () -> String? = {
+        try? InstallBootSessionMarker.currentBootSessionUUID()
+      },
+      isHelperProcessAlive: (pid_t, pid_t?) -> Bool? = HelperActiveJobMarker.isHelperProcessAlive
+    ) -> InstallerHelperWorkObservation {
+      switch anotherInstallerIsOpen() {
+      case true?: return .working
+      case nil: return .unknown
+      case false?: break
+      }
+
+      let launchd = runLaunchctl(label)
+      let helperPID: pid_t?
+      switch launchd.status {
+      case 0:
         let pidLines = launchd.output.split(separator: "\n").filter {
           $0.trimmingCharacters(in: .whitespaces).hasPrefix("pid = ")
         }
-        guard let line = pidLines.first else {
+        if let line = pidLines.first {
+          let pidText = line.split(separator: "=").last?.trimmingCharacters(in: .whitespaces)
+          guard let pid = Int32(pidText ?? ""), pid > 0 else {
+            return .unknown
+          }
+          helperPID = pid
+        } else {
           // Loaded but not running: launchd prints a pid only for a live job.
-          return launchd.output.contains("state = not running") ? .idle : .unknown
+          guard launchd.output.contains("state = not running") else {
+            return .unknown
+          }
+          helperPID = nil
         }
-        let pidText = line.split(separator: "=").last?.trimmingCharacters(in: .whitespaces)
-        guard let pid = Int(pidText ?? ""), pid > 0 else {
-          return .unknown
-        }
-        let table = Self.runWithStatus("/bin/ps", ["-axo", "ppid="])
+      case 113:
+        // No such job: still inspect durable marker in case an orphaned helper
+        // process from this boot is still alive performing in-process work.
+        helperPID = nil
+      default:
+        return .unknown
+      }
+
+      if let pid = helperPID {
+        let table = runPS()
         guard table.status == 0 else { return .unknown }
         let hasChild = table.output.split(separator: "\n").contains {
-          Int($0.trimmingCharacters(in: .whitespaces)) == pid
+          Int32($0.trimmingCharacters(in: .whitespaces)) == pid
         }
-        return hasChild ? .working : .idle
-      }.value
+        if hasChild {
+          return .working
+        }
+      }
+
+      return HelperActiveJobMarker.observeWork(
+        in: workingDirectory,
+        helperPID: helperPID,
+        expectedOwner: expectedMarkerOwner,
+        currentBootSessionUUID: currentBootSessionUUID,
+        isHelperProcessAlive: isHelperProcessAlive
+      )
     }
 
     /// Another copy of the installer, of any build, name or user, is running:
