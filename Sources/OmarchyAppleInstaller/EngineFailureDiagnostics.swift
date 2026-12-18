@@ -219,12 +219,22 @@
         with: "b'\(redaction)'",
         options: .regularExpression
       )
-      // A credential-named key followed by `=` or `:` loses everything after
-      // the separator to the end of the line, so multiword values
-      // (`Authorization: Bearer x`) and escaped quotes cannot leave a tail.
+      // Redact quoted-key JSON/dict credential values first (handling multiple
+      // keys on one line and values wrapped across blank lines) so the
+      // line-scoped fallback below never needs to cross a newline.
       text = text.replacingOccurrences(
         of:
-          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(["'`]?\s*[=:][ \t]*(?:\n[ \t]*)?).*$"#,
+          #"(?i)(["'][A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*["'][ \t\n]*:[ \t\n]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z0-9._~+/=-]+)"#,
+        with: #"$1"\#(redaction)""#,
+        options: .regularExpression
+      )
+      // A credential-named key followed by `=` or `:` loses everything after
+      // the separator to the end of the line (never crossing `\n`), so
+      // multiword values (`Authorization: Bearer x`) and escaped quotes cannot
+      // leave a tail while an empty `token=` cannot eat the next line.
+      text = text.replacingOccurrences(
+        of:
+          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(["'`]?[ \t]*[=:]).*$"#,
         with: "$1$2 \(redaction)",
         options: .regularExpression
       )

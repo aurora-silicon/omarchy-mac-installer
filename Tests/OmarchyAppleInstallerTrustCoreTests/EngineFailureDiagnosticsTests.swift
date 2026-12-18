@@ -26,13 +26,19 @@
         token="prefix\\"TOPSECRET2"
         {"token":"JSONSECRET1","ok":1}
         {"token":
+
           "MULTILINESECRET1"
+        }
+        {"token":"JSONFIRST","secret":
+          "MULTILINESECRET2"
         }
         "secret": "before\u{2028}U2028SECRET1\u{2029}U2029SECRET2"
         'password': 'JSONSECRET2'
         "api_key" : "JSONSECRET3"
         "Authorization": "Bearer JSONSECRET4"
         curl -H 'Bearer abcdefgh12345678'
+        token=
+        Could not detect logged in user.
         ok=1
         value b'\\x00secret-bytes' and b"other"
         AsahiAdapterError: machine owner password is invalid
@@ -41,12 +47,17 @@
       let redacted = EngineStandardErrorRedactor.redact(raw, truncated: false, secrets: [])
       for leaked in [
         "abc123", "xyz", "k e y", "and more", "'s'", "secret-bytes", "other", "TOPSECRET",
-        "JSONSECRET1", "MULTILINESECRET1", "U2028SECRET1", "U2029SECRET2",
-        "JSONSECRET2", "JSONSECRET3", "JSONSECRET4", "abcdefgh12345678",
+        "JSONSECRET1", "JSONFIRST", "MULTILINESECRET1", "MULTILINESECRET2", "U2028SECRET1",
+        "U2029SECRET2", "JSONSECRET2", "JSONSECRET3", "JSONSECRET4", "abcdefgh12345678",
       ] {
         XCTAssertFalse(redacted.contains(leaked), leaked)
       }
       XCTAssertTrue(redacted.contains("ok=1"))
+      XCTAssertTrue(redacted.contains("Could not detect logged in user."))
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(in: redacted),
+        "Could not detect logged in user."
+      )
       // Plain messages that only mention a credential stay readable.
       XCTAssertTrue(redacted.contains("machine owner password is invalid"))
     }
