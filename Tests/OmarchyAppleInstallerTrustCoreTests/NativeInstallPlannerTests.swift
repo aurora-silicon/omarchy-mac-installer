@@ -1828,6 +1828,103 @@
       ]
       return try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
     }
+
+    func testFirmwareCatalogApplyingResolvedBoardHardwareProfileAdmitsNewBoardWithinCeiling()
+      throws
+    {
+      XCTAssertEqual(FirmwareCatalog.current.applying(nil), FirmwareCatalog.current)
+
+      let ipswURL = try XCTUnwrap(
+        URL(
+          string:
+            "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"
+        )
+      )
+      let j575dProfile = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j575d",
+        profile: BoardHardwareProfile(
+          deviceIdentifier: "apple,j575d",
+          displayName: "Mac Studio (M3 Ultra, 2025)",
+          chipIdentifier: "0x6041",
+          minMacOSVersion: "26.6.2"
+        ),
+        chip: ChipHardwareProfile(chipIdentifier: "0x6041", minMacOSVersion: "26.6"),
+        ipsws: [
+          IPSWDescriptor(
+            version: "26.6.2",
+            minMacOSVersion: "26.0",
+            minIBootVersion: "mBoot-18000.161.10",
+            minSFRVersion: "25.7.83.0.0,0",
+            expertOnly: false,
+            deviceIdentifiers: ["apple,j575d"],
+            url: ipswURL
+          )
+        ],
+        allowsCustomBootArguments: false
+      )
+      let merged = FirmwareCatalog.current.applying(j575dProfile)
+
+      let j575dHost = HostFirmwareProfile(
+        deviceClass: "j575dap",
+        chipID: 0x6041,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
+      )
+      XCTAssertFalse(FirmwareCatalog.current.isSupported(host: j575dHost))
+      XCTAssertTrue(merged.isSupported(host: j575dHost))
+      XCTAssertEqual(
+        try merged.defaultIPSW(host: j575dHost, supportedFirmware: nil)?.version,
+        "26.6.2"
+      )
+      XCTAssertEqual(
+        merged.stubSizeBytes(host: j575dHost, supportedFirmware: nil),
+        FirmwareCatalog.macOS26StubSizeBytes
+      )
+
+      // Unrelated unknown board stays unsupported.
+      let unrelatedHost = HostFirmwareProfile(
+        deviceClass: "j999ap",
+        chipID: 0x6041,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
+      )
+      XCTAssertFalse(merged.isSupported(host: unrelatedHost))
+
+      // Remote profile can tighten a compiled floor but never weaken it or clear expertOnly.
+      let attemptWeaken = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j700",
+        profile: BoardHardwareProfile(
+          deviceIdentifier: "apple,j700",
+          displayName: "MacBook Neo",
+          chipIdentifier: "0x8140",
+          minMacOSVersion: "13.0"
+        ),
+        chip: ChipHardwareProfile(chipIdentifier: "0x8140", minMacOSVersion: "11.0"),
+        ipsws: [],
+        allowsCustomBootArguments: true
+      )
+      let tightened = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j700",
+        profile: BoardHardwareProfile(
+          deviceIdentifier: "apple,j700",
+          displayName: "MacBook Neo",
+          chipIdentifier: "0x8140",
+          minMacOSVersion: "26.6.2"
+        ),
+        chip: ChipHardwareProfile(chipIdentifier: "0x8140", minMacOSVersion: "26.6.2"),
+        ipsws: [],
+        allowsCustomBootArguments: true
+      )
+      let afterWeaken = FirmwareCatalog.current.applying(attemptWeaken)
+      XCTAssertEqual(afterWeaken.devices["j700ap"]?.minimumVersion, "26.6")
+      XCTAssertEqual(afterWeaken.chipMinimumVersions[0x8140], "26.6")
+
+      let afterTighten = FirmwareCatalog.current.applying(tightened)
+      XCTAssertEqual(afterTighten.devices["j700ap"]?.minimumVersion, "26.6.2")
+      XCTAssertEqual(afterTighten.chipMinimumVersions[0x8140], "26.6.2")
+    }
   }
 
   // MARK: - Raw `diskutil` Plist Bundle Shared by Swift `StorageTopologyProbe` & Python

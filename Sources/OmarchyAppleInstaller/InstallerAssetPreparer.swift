@@ -51,6 +51,7 @@
     public let payload: StagedInstallerArtifact
     public let repairManifest: StagedInstallerArtifact?
     public let installerCompatibility: InstallerCompatibility?
+    public let resolvedHardwareProfile: ResolvedBoardHardwareProfile?
 
     /// Room beyond the staged downloads for the app handoff's full-copy
     /// fallback and the helper's verified copy, both of which remain on macOS
@@ -87,7 +88,8 @@
       metadata: StagedInstallerArtifact,
       payload: StagedInstallerArtifact,
       repairManifest: StagedInstallerArtifact? = nil,
-      installerCompatibility: InstallerCompatibility? = nil
+      installerCompatibility: InstallerCompatibility? = nil,
+      resolvedHardwareProfile: ResolvedBoardHardwareProfile? = nil
     ) {
       self.catalogIdentity = catalogIdentity
       self.installer = installer
@@ -96,6 +98,7 @@
       self.payload = payload
       self.repairManifest = repairManifest
       self.installerCompatibility = installerCompatibility
+      self.resolvedHardwareProfile = resolvedHardwareProfile
     }
   }
 
@@ -220,6 +223,10 @@
       guard let delivery = installer.delivery else {
         throw InstallerAssetPreparationError.deliveryMetadataUnavailable
       }
+      let resolvedHardwareProfile = CompiledHardwareCapabilityCeiling.resolve(
+        deviceIdentifier: deviceIdentifier,
+        in: catalog
+      )
       // Two releases can name an artifact identically (every channel ships an
       // installer_data.json) with different bytes. Staging by release keeps a
       // channel switch from tripping over the previous channel's download.
@@ -252,7 +259,8 @@
             catalogIdentity: catalog.acceptedIdentity, installer: installer,
             engine: previous.engine, metadata: previous.metadata, payload: previous.payload,
             repairManifest: previous.repairManifest,
-            installerCompatibility: catalog.installerCompatibility
+            installerCompatibility: catalog.installerCompatibility,
+            resolvedHardwareProfile: resolvedHardwareProfile
           )
         }
       }
@@ -285,7 +293,8 @@
           metadata: try await metadata,
           payload: try await payload,
           repairManifest: try await repairManifest,
-          installerCompatibility: catalog.installerCompatibility
+          installerCompatibility: catalog.installerCompatibility,
+          resolvedHardwareProfile: resolvedHardwareProfile
         )
       }
 
@@ -311,7 +320,8 @@
         metadata: try await metadata,
         payload: stagedPayload,
         repairManifest: try await repairManifest,
-        installerCompatibility: catalog.installerCompatibility
+        installerCompatibility: catalog.installerCompatibility,
+        resolvedHardwareProfile: resolvedHardwareProfile
       )
     }
 

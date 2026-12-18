@@ -8,9 +8,10 @@ struct EngineInspectionRunner: Sendable {
     topology: StorageTopology,
     firmware: HostFirmwareProfile,
     metadata: InstallerPayloadMetadata,
+    firmwareCatalog: FirmwareCatalog = .current,
     requireFirmwareEligibility: Bool = false
   ) throws -> EngineInspectionResult {
-    let output = try NativeInstallPlanner().inspect(
+    let output = try NativeInstallPlanner(firmwareCatalog: firmwareCatalog).inspect(
       topology: topology,
       firmware: firmware,
       metadata: metadata,

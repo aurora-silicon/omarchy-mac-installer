@@ -664,6 +664,122 @@
       }
       return defaultStubSizeBytes
     }
+
+    /// Merges a signed Schema-5 `ResolvedBoardHardwareProfile` into this
+    /// catalog strictly within `CompiledHardwareCapabilityCeiling`:
+    /// - Only affects the resolved admitted board (`deviceIdentifier`) and its
+    ///   declared chip; never widens another board's eligibility.
+    /// - Never lowers a compiled board or chip minimum macOS floor, and never
+    ///   clears a compiled `expertOnly` flag.
+    /// - Re-verifies every remote IPSW URL against Apple's compiled CDN host
+    ///   allowlist before admitting it for `deviceClass`.
+    public func applying(_ resolvedProfile: ResolvedBoardHardwareProfile?) -> FirmwareCatalog {
+      guard let resolvedProfile else {
+        return self
+      }
+      let normalizedID = resolvedProfile.deviceIdentifier.lowercased()
+      guard normalizedID.hasPrefix("apple,"),
+        normalizedID.range(of: #"^apple,[a-z0-9]+$"#, options: .regularExpression) != nil
+      else {
+        return self
+      }
+      let boardStem = String(normalizedID.dropFirst("apple,".count))
+      let deviceClass = boardStem.hasSuffix("ap") ? boardStem : "\(boardStem)ap"
+
+      var mergedChips = chipMinimumVersions
+      if let chip = resolvedProfile.chip,
+        chip.chipIdentifier == resolvedProfile.profile.chipIdentifier,
+        chip.chipIdentifier.hasPrefix("0x"),
+        let chipID = UInt32(chip.chipIdentifier.dropFirst(2), radix: 16)
+      {
+        if let existing = mergedChips[chipID] {
+          mergedChips[chipID] = Self.higherVersion(existing, chip.minMacOSVersion)
+        } else {
+          mergedChips[chipID] = chip.minMacOSVersion
+        }
+      }
+
+      var mergedDevices = devices
+      if let existing = mergedDevices[deviceClass] {
+        mergedDevices[deviceClass] = FirmwareDeviceEntry(
+          minimumVersion: Self.higherVersion(
+            existing.minimumVersion,
+            resolvedProfile.profile.minMacOSVersion
+          ),
+          expertOnly: existing.expertOnly
+        )
+      } else {
+        mergedDevices[deviceClass] = FirmwareDeviceEntry(
+          minimumVersion: resolvedProfile.profile.minMacOSVersion,
+          expertOnly: false
+        )
+      }
+
+      var mergedIPSWs = ipswVersions
+      for ipsw in resolvedProfile.ipsws {
+        guard CompiledHardwareCapabilityCeiling.isAllowedIPSWURL(ipsw.url) else {
+          continue
+        }
+        if let declaredDevices = ipsw.deviceIdentifiers,
+          !declaredDevices.contains(resolvedProfile.deviceIdentifier)
+        {
+          continue
+        }
+        let urlString = ipsw.url.absoluteString
+        if let index = mergedIPSWs.firstIndex(where: { existing in
+          existing.version == ipsw.version
+            && existing.minimumMacOS == ipsw.minMacOSVersion
+            && existing.minimumIBoot == ipsw.minIBootVersion
+            && existing.minimumSFR == ipsw.minSFRVersion
+            && existing.url == urlString
+            && existing.expertOnly == (existing.expertOnly || ipsw.expertOnly)
+        }) {
+          let existing = mergedIPSWs[index]
+          if var existingDevices = existing.devices, !existingDevices.contains(deviceClass) {
+            existingDevices.append(deviceClass)
+            mergedIPSWs[index] = FirmwareIPSWEntry(
+              version: existing.version,
+              minimumMacOS: existing.minimumMacOS,
+              minimumIBoot: existing.minimumIBoot,
+              minimumSFR: existing.minimumSFR,
+              expertOnly: existing.expertOnly,
+              devices: existingDevices,
+              url: existing.url
+            )
+          }
+        } else {
+          mergedIPSWs.append(
+            FirmwareIPSWEntry(
+              version: ipsw.version,
+              minimumMacOS: ipsw.minMacOSVersion,
+              minimumIBoot: ipsw.minIBootVersion,
+              minimumSFR: ipsw.minSFRVersion,
+              expertOnly: ipsw.expertOnly,
+              devices: [deviceClass],
+              url: urlString
+            )
+          )
+        }
+      }
+
+      return FirmwareCatalog(
+        chipMinimumVersions: mergedChips,
+        devices: mergedDevices,
+        ipswVersions: mergedIPSWs,
+        defaultStubSizeBytes: defaultStubSizeBytes,
+        macOS26StubSizeBytes: macOS26StubSizeBytes
+      )
+    }
+
+    private static func higherVersion(_ lhs: String, _ rhs: String) -> String {
+      guard let left = try? FirmwareVersionKey(lhs),
+        let right = try? FirmwareVersionKey(rhs),
+        let comparison = try? FirmwareVersionKey.compare(left, right)
+      else {
+        return lhs
+      }
+      return comparison == .orderedAscending ? rhs : lhs
+    }
   }
 
   /// Parsed `installer_data.json` / staged catalog `metadata.json` for the

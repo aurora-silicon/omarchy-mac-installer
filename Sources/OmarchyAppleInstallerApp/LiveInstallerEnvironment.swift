@@ -484,6 +484,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         try IOKitHostFirmwareReader().read()
       }.value
       let metadata = try InstallerPayloadMetadata.load(from: release.assets.metadata.fileURL)
+      let firmwareCatalog = FirmwareCatalog.current.applying(release.assets.resolvedHardwareProfile)
       let topologyRecognition = freshTopology.recognizeForInstall(osLabel: metadata.defaultOSName)
       let refusalTargets = Self.existingInstalls(
         in: nil,
@@ -498,9 +499,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           topology: freshTopology,
           firmware: firmware,
           metadata: metadata,
+          firmwareCatalog: firmwareCatalog,
           requireFirmwareEligibility: true
         )
-        planCoordinator = InstallerPlanPreparationCoordinator()
+        planCoordinator = InstallerPlanPreparationCoordinator(
+          nativePlanner: NativeInstallPlanner(firmwareCatalog: firmwareCatalog)
+        )
         effectiveRecognition = signedInspection.recognition ?? topologyRecognition
         activeTopology = freshTopology
       } catch NativePlanningError.unverifiedUnmountedOSContainer {
@@ -512,7 +516,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         do {
           try Self.validatePythonFallbackMetadataParity(
             firmware: firmware,
-            stagedMetadata: metadata
+            stagedMetadata: metadata,
+            firmwareCatalog: firmwareCatalog
           )
           let stagedEngine = release.assets.engine
           let archive = try PinnedAsahiEngineArchive(
@@ -623,7 +628,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     lock.withLock {
-      storageTopology = freshTopology
+      storageTopology = activeTopology
       storageInstallRecognition = effectiveRecognition
       preparedPlan = prepared
       planReview = prepared.review
@@ -1053,11 +1058,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       host: firmware,
       supportedFirmware: stagedMetadata.supportedFirmware
     )
-    let bundledStubSize = firmwareCatalog.stubSizeBytes(
+    let bundledStubSize = FirmwareCatalog.current.stubSizeBytes(
       host: firmware,
       supportedFirmware: bundled.supportedFirmware
     )
     var drifts = [String]()
+    if !FirmwareCatalog.current.isSupported(host: firmware) {
+      drifts.append("deviceClass \(firmware.deviceClass) requires signed hardwareProfile")
+    }
     if stagedStubSize != bundledStubSize {
       drifts.append("stubSize \(stagedStubSize)B != \(bundledStubSize)B")
     }

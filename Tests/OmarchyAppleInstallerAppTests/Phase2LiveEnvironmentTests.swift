@@ -785,6 +785,41 @@
         XCTAssertTrue(error is InstallerPreSubmissionFailure)
       }
     }
+
+    func testPythonFallbackRefusesBoardAdmittedOnlyViaSignedHardwareProfile() throws {
+      let j575dHost = HostFirmwareProfile(
+        deviceClass: "j575dap",
+        chipID: 0x6041,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
+      )
+      let profile = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j575d",
+        profile: BoardHardwareProfile(
+          deviceIdentifier: "apple,j575d",
+          displayName: "Mac Studio (M3 Ultra, 2025)",
+          chipIdentifier: "0x6041",
+          minMacOSVersion: "26.6.2"
+        ),
+        chip: ChipHardwareProfile(chipIdentifier: "0x6041", minMacOSVersion: "26.6"),
+        ipsws: [],
+        allowsCustomBootArguments: false
+      )
+      let enrichedCatalog = FirmwareCatalog.current.applying(profile)
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
+          firmware: j575dHost,
+          stagedMetadata: .bundledDefault,
+          firmwareCatalog: enrichedCatalog
+        )
+      ) { error in
+        guard case NativePlanningError.metadataDriftOnFallback(let detail) = error else {
+          return XCTFail("Expected metadataDriftOnFallback, got \(error)")
+        }
+        XCTAssertTrue(detail.contains("j575dap"))
+      }
+    }
   }
 
   private struct AppStubCredentialValidator: MachineOwnerCredentialValidating {
