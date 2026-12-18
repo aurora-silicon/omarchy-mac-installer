@@ -694,6 +694,59 @@ def _check_tombstone_installer(installer: object, source: dict | None = None) ->
     return installer
 
 
+def _check_optional_repair_manifest(model: dict, identifier: str, context: str) -> None:
+    has_digest = "repairManifestDigest" in model and model["repairManifestDigest"] is not None
+    has_artifact = "repairManifestArtifact" in model and model["repairManifestArtifact"] is not None
+    if has_digest:
+        digest = model["repairManifestDigest"]
+        if not isinstance(digest, str) or not ENGINE_DIGEST.fullmatch(digest):
+            raise Refusal(f"{context} model {identifier} has invalid repairManifestDigest")
+    if has_artifact:
+        if not has_digest:
+            raise Refusal(
+                f"{context} model {identifier} carries repairManifestArtifact without repairManifestDigest"
+            )
+        check_artifact(
+            from_catalog(
+                f"{context} model {identifier} repairManifestArtifact",
+                model["repairManifestArtifact"],
+                model["repairManifestDigest"],
+            ),
+            f"{context} model {identifier} repairManifestArtifact",
+        )
+
+
+def check_catalog_models(
+    models: list[dict],
+    *,
+    context: str,
+    allow_minimum_installer_version: bool,
+) -> None:
+    """Validate every required Schema 4/5 model field (operation, tags,
+    revisions, engineVersion, evidenceRevision) plus optional
+    repairManifestDigest/repairManifestArtifact."""
+    for model in models:
+        identifier = model["deviceIdentifier"]
+        operation = model.get("operation")
+        if operation is not None and (not isinstance(operation, str) or operation != "install"):
+            raise Refusal(f"{context} model {identifier} has unsupported operation {operation!r}")
+        if not isinstance(model.get("asahiInstallerTag"), str) or not ASAHI_TAG.fullmatch(model["asahiInstallerTag"]):
+            raise Refusal(f"{context} model {identifier} has missing or invalid asahiInstallerTag")
+        for revision_field in ("asahiInstallerRevision", "asahiInstallerDataRevision", "downstreamRevision"):
+            value = model.get(revision_field)
+            if not isinstance(value, str) or not REVISION.fullmatch(value):
+                raise Refusal(f"{context} model {identifier} has missing or invalid {revision_field}")
+        engine_version = model.get("engineVersion")
+        if not isinstance(engine_version, str) or not ENGINE_VERSION.fullmatch(engine_version):
+            raise Refusal(f"{context} model {identifier} has missing or invalid engineVersion")
+        evidence_revision = model.get("evidenceRevision")
+        if not isinstance(evidence_revision, str) or not EVIDENCE_REVISION.fullmatch(evidence_revision):
+            raise Refusal(f"{context} model {identifier} has missing or invalid evidenceRevision")
+        if not allow_minimum_installer_version and "minimumInstallerVersion" in model:
+            raise Refusal(f"{context} model {identifier} must not carry Schema-5 minimumInstallerVersion")
+        _check_optional_repair_manifest(model, identifier, context)
+
+
 def check_tombstone_models(catalog: dict) -> None:
     """Validate that a Schema-4 tombstone carries every required model field
     that Swift `SignedSupportCatalogVerifier.verify` requires on Schema 4, so
@@ -719,25 +772,7 @@ def check_tombstone_models(catalog: dict) -> None:
     if not models:
         raise Refusal("a tombstone must preserve the last valid model list, never models: []")
     promotion_artifacts(catalog)
-    for model in models:
-        identifier = model["deviceIdentifier"]
-        operation = model.get("operation")
-        if operation is not None and (not isinstance(operation, str) or operation != "install"):
-            raise Refusal(f"tombstone model {identifier} has unsupported operation {operation!r}")
-        if not isinstance(model.get("asahiInstallerTag"), str) or not ASAHI_TAG.fullmatch(model["asahiInstallerTag"]):
-            raise Refusal(f"tombstone model {identifier} has missing or invalid asahiInstallerTag")
-        for revision_field in ("asahiInstallerRevision", "asahiInstallerDataRevision", "downstreamRevision"):
-            value = model.get(revision_field)
-            if not isinstance(value, str) or not REVISION.fullmatch(value):
-                raise Refusal(f"tombstone model {identifier} has missing or invalid {revision_field}")
-        engine_version = model.get("engineVersion")
-        if not isinstance(engine_version, str) or not ENGINE_VERSION.fullmatch(engine_version):
-            raise Refusal(f"tombstone model {identifier} has missing or invalid engineVersion")
-        evidence_revision = model.get("evidenceRevision")
-        if not isinstance(evidence_revision, str) or not EVIDENCE_REVISION.fullmatch(evidence_revision):
-            raise Refusal(f"tombstone model {identifier} has missing or invalid evidenceRevision")
-        if "minimumInstallerVersion" in model:
-            raise Refusal(f"tombstone model {identifier} must not carry Schema-5 minimumInstallerVersion")
+    check_catalog_models(models, context="tombstone", allow_minimum_installer_version=False)
 
 
 def validate_tombstone_catalog(catalog: object, channel: str) -> None:
@@ -786,6 +821,11 @@ def build_tombstone_catalog(
     if not source_models:
         raise Refusal("a tombstone must preserve the last valid model list, never models: []")
     promotion_artifacts(source)
+    check_catalog_models(
+        source_models,
+        context="source",
+        allow_minimum_installer_version=(source["schemaVersion"] >= SCHEMA_5),
+    )
     installer = _check_tombstone_installer(installer, source=source)
     source_sequence = source.get("sequence")
     if not _is_uint64_positive(source_sequence):
@@ -979,6 +1019,11 @@ def promote_catalog(source: dict, now: datetime.datetime, channel: str,
         raise Refusal("the source catalog is not a schema 4 or 5 catalog")
     check_promotion_source(source)
     promotion_artifacts(source)
+    check_catalog_models(
+        source["models"],
+        context="source",
+        allow_minimum_installer_version=(source["schemaVersion"] >= SCHEMA_5),
+    )
     _check_source_channel(source, source_channel)
     source_sequence = source.get("sequence")
     if not _is_uint64_positive(source_sequence):
@@ -1028,6 +1073,13 @@ def check_same_pins(source: dict, promoted: dict, channel: str) -> None:
     if not _is_uint64_positive(promoted_sequence) or promoted_sequence <= source_sequence:
         raise Refusal("the promoted catalog's sequence does not follow its source's")
     check_promoted_models(source, promoted, channel)
+    check_catalog_models(
+        promoted["models"],
+        context="promoted",
+        allow_minimum_installer_version=(
+            type(promoted.get("schemaVersion")) is int and promoted["schemaVersion"] >= SCHEMA_5
+        ),
+    )
     if promoted.get("channel") != channel:
         raise Refusal(f"the promoted catalog is for {promoted.get('channel')!r}, not the {channel} it is published to")
 

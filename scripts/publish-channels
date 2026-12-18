@@ -108,22 +108,75 @@ bucket_key() {
   printf '%s/%s\n' "$STREAM_PATH" "$1"
 }
 
+assert_sequence_exceeds() {
+  local candidate=$1 floor=$2 label=$3
+  python3 - "$candidate" "$floor" "$label" <<'PY' || exit 1
+import sys
+
+raw_candidate, raw_floor, label = sys.argv[1:4]
+UINT64_MAX = (1 << 64) - 1
+
+
+def parse_u64(raw: str, allow_zero: bool) -> int:
+    if not raw or len(raw) > 20 or not raw.isascii() or not raw.isdigit():
+        raise ValueError
+    if len(raw) > 1 and raw.startswith("0"):
+        raise ValueError
+    value = int(raw)
+    if value > UINT64_MAX or (not allow_zero and value < 1):
+        raise ValueError
+    return value
+
+
+try:
+    candidate = parse_u64(raw_candidate, allow_zero=False)
+    floor = parse_u64(raw_floor, allow_zero=True)
+except ValueError:
+    print(f"publish-channels: invalid sequence for {label}: {raw_candidate} vs {raw_floor}", file=sys.stderr)
+    sys.exit(1)
+if candidate <= floor:
+    print(f"publish-channels: {label} ({candidate} <= {floor})", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
 # A channel with no Mac release yet still serves a signed catalog, so the app
 # can tell "nothing here yet" from a channel it cannot reach or verify.
 write_empty_catalog() {
   local sequence=$1 output=$2 now
   now=$(date +%s)
   [[ -n $sequence ]] || sequence=$now
-  [[ $sequence =~ ^[1-9][0-9]*$ ]] || die "the sequence must be a positive integer: $sequence"
-  (( sequence <= now )) ||
-    die "the sequence $sequence is later than now ($now); real catalogs could not follow it"
   [[ ! -e $output ]] || die "refusing to overwrite $output"
-  python3 - "$sequence" "$output" <<'PY'
+  python3 - "$sequence" "$now" "$output" <<'PY' || exit 1
 import datetime
 import json
 import sys
 
-sequence, output = int(sys.argv[1]), sys.argv[2]
+raw_sequence, raw_now, output = sys.argv[1:4]
+UINT64_MAX = (1 << 64) - 1
+if (
+    not raw_sequence
+    or len(raw_sequence) > 20
+    or not raw_sequence.isascii()
+    or not raw_sequence.isdigit()
+    or raw_sequence.startswith("0")
+):
+    print(f"publish-channels: the sequence must be a positive integer: {raw_sequence}", file=sys.stderr)
+    sys.exit(1)
+sequence = int(raw_sequence)
+if not (1 <= sequence <= UINT64_MAX):
+    print(
+        f"publish-channels: the sequence must be a positive integer within uint64 range: {raw_sequence}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+now = int(raw_now)
+if sequence > now:
+    print(
+        f"publish-channels: the sequence {sequence} is later than now ({now}); real catalogs could not follow it",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 catalog = {
     "schemaVersion": 4,
     "sequence": sequence,
@@ -361,9 +414,7 @@ os_promote() {
 
   local sequence
   sequence=$(catalog_field "$work/catalog" sequence)
-  [[ $sequence =~ ^[0-9]+$ ]] || die "catalog sequence is not a number"
-  (( sequence > minimum_sequence )) ||
-    die "catalog sequence $sequence is not above the required floor $minimum_sequence"
+  assert_sequence_exceeds "$sequence" "$minimum_sequence" "catalog sequence is not above the required floor"
 
   echo "Checking every artifact the catalog names"
   assert_catalog_artifacts_published "$work/catalog" "$tag"
@@ -377,8 +428,7 @@ os_promote() {
     decode_envelope "$work/live.json" "$work/live-catalog" "$work/live-signature"
     verify_catalog "$work/live-catalog" "$work/live-signature"
     live_sequence=$(catalog_field "$work/live-catalog" sequence)
-    (( sequence > live_sequence )) ||
-      die "candidate sequence $sequence does not exceed the live $channel sequence $live_sequence"
+    assert_sequence_exceeds "$sequence" "$live_sequence" "candidate sequence does not exceed the live $channel sequence"
     # The live pointer names the set it serves, even an empty catalog's that
     # names no artifact; the catalog's own artifacts are the fallback.
     if fetch_public "channels/$channel/channel.json" "$work/live-channel.json"; then

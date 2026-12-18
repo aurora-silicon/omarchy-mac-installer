@@ -659,6 +659,65 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
             self.assertTrue(any("schemaVersion" in e for e in supported_models.catalog_errors(bad_schema_catalog, path=self.path)))
             self.assertTrue(any("schemaVersion" in e for e in supported_models.destination_errors(bad_schema_catalog, "edge", path=self.path)))
 
+        # Present model digests, artifact sizeBytes (incl. parts), and revision/version fields reject \n and uint64 overflow.
+        valid_hex64 = "a" * 64
+        valid_hex40 = "b" * 40
+        rich_models = self._edge_models()
+        rich_models[0].update({
+            "engineDigest": f"sha256:{valid_hex64}",
+            "metadataDigest": f"sha256:{valid_hex64}",
+            "payloadDigest": f"sha256:{valid_hex64}",
+            "repairManifestDigest": f"sha256:{valid_hex64}",
+            "engineArtifact": {"sourceURL": "https://mac.omarchy.org/v1/engine/e.tar.gz", "fileName": "e.tar.gz", "sizeBytes": 100},
+            "metadataArtifact": {"sourceURL": "https://mac.omarchy.org/v1/releases/m.json", "fileName": "m.json", "sizeBytes": 100},
+            "payloadArtifact": {
+                "sourceURL": "https://mac.omarchy.org/v1/releases/p.zip",
+                "fileName": "p.zip",
+                "sizeBytes": 200,
+                "parts": [
+                    {"sourceURL": "https://mac.omarchy.org/v1/releases/p.part0", "fileName": "p.part0", "sizeBytes": 100, "sha256": f"sha256:{valid_hex64}"},
+                    {"sourceURL": "https://mac.omarchy.org/v1/releases/p.part1", "fileName": "p.part1", "sizeBytes": 100, "sha256": f"sha256:{valid_hex64}"},
+                ],
+            },
+            "repairManifestArtifact": {"sourceURL": "https://mac.omarchy.org/v1/releases/r.json", "fileName": "r.json", "sizeBytes": 50},
+            "asahiInstallerTag": "v0.7.8",
+            "asahiInstallerRevision": valid_hex40,
+            "asahiInstallerDataRevision": valid_hex40,
+            "downstreamRevision": valid_hex40,
+            "engineVersion": "v0.9.2-omarchy.28",
+            "evidenceRevision": "omarchy-mac-edge-2026.10.14-0123456789ab",
+        })
+        self.assertEqual(supported_models.catalog_errors(dict(base, installer=self._installer(), models=rich_models), path=self.path), [])
+        self.assertEqual(supported_models.destination_errors(dict(base, installer=self._installer(), models=rich_models), "edge", path=self.path), [])
+
+        for digest_key in ("engineDigest", "metadataDigest", "payloadDigest", "repairManifestDigest"):
+            mutated = json.loads(json.dumps(rich_models))
+            mutated[0][digest_key] = f"sha256:{valid_hex64}\n"
+            self.assertTrue(supported_models.catalog_errors(dict(base, installer=self._installer(), models=mutated), path=self.path), digest_key)
+            self.assertTrue(supported_models.destination_errors(dict(base, installer=self._installer(), models=mutated), "edge", path=self.path), digest_key)
+
+        for artifact_key in ("engineArtifact", "metadataArtifact", "payloadArtifact", "repairManifestArtifact"):
+            for bad_size in (1 << 64, True, 5.0, 0):
+                mutated = json.loads(json.dumps(rich_models))
+                mutated[0][artifact_key]["sizeBytes"] = bad_size
+                self.assertTrue(supported_models.catalog_errors(dict(base, installer=self._installer(), models=mutated), path=self.path), (artifact_key, bad_size))
+        bad_part_size = json.loads(json.dumps(rich_models))
+        bad_part_size[0]["payloadArtifact"]["parts"][0]["sizeBytes"] = 1 << 64
+        self.assertTrue(supported_models.catalog_errors(dict(base, installer=self._installer(), models=bad_part_size), path=self.path))
+
+        for str_key in (
+            "asahiInstallerTag",
+            "asahiInstallerRevision",
+            "asahiInstallerDataRevision",
+            "downstreamRevision",
+            "engineVersion",
+            "evidenceRevision",
+        ):
+            mutated = json.loads(json.dumps(rich_models))
+            mutated[0][str_key] = mutated[0][str_key] + "\n"
+            self.assertTrue(supported_models.catalog_errors(dict(base, installer=self._installer(), models=mutated), path=self.path), str_key)
+            self.assertTrue(supported_models.destination_errors(dict(base, installer=self._installer(), models=mutated), "edge", path=self.path), str_key)
+
 
 if __name__ == "__main__":
     unittest.main()

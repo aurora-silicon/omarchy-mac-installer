@@ -2075,8 +2075,12 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
 
         bad_evidence = json.loads(json.dumps(source))
         bad_evidence["models"][0]["evidenceRevision"] = "BAD UPPERCASE!"
-        with self.assertRaisesRegex(release.Refusal, "missing or invalid evidenceRevision"):
+        with self.assertRaisesRegex(release.Refusal, "evidenceRevision is invalid"):
             release.build_tombstone_catalog(bad_evidence, "edge", tombstone_installer, now)
+        missing_evidence = json.loads(json.dumps(source))
+        del missing_evidence["models"][0]["evidenceRevision"]
+        with self.assertRaisesRegex(release.Refusal, "missing or invalid evidenceRevision"):
+            release.build_tombstone_catalog(missing_evidence, "edge", tombstone_installer, now)
 
         bad_operation = json.loads(json.dumps(source))
         bad_operation["models"][0]["operation"] = "repair-installed-system"
@@ -2224,6 +2228,79 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
             release.check_evidence(bad_ev, bad_ev["image_sha256"])
         with self.assertRaisesRegex(release.Refusal, "invalid catalog base"):
             release.R2CatalogHost(None, "https://[::1/mac")
+
+        # Round 4 edge cases: optional repairManifestArtifact/repairManifestDigest, promote_catalog string fields, and publish-channels empty-catalog uint64 wrap.
+        valid_repair_digest = f"sha256:{sha(METADATA)}"
+        valid_repair_artifact = {
+            "sourceURL": f"{release_base(IMAGE)}/repair.json",
+            "fileName": "repair.json",
+            "sizeBytes": len(METADATA),
+        }
+        repair_ok = json.loads(json.dumps(source))
+        for model in repair_ok["models"]:
+            model["repairManifestDigest"] = valid_repair_digest
+            model["repairManifestArtifact"] = dict(valid_repair_artifact)
+        tomb_with_repair = release.build_tombstone_catalog(repair_ok, "edge", tombstone_installer, now)
+        self.assertEqual(tomb_with_repair["models"][0]["repairManifestDigest"], valid_repair_digest)
+        promo_with_repair = release.promote_catalog(repair_ok, now, "rc", source_channel="edge")
+        self.assertEqual(promo_with_repair["models"][0]["repairManifestDigest"], valid_repair_digest)
+
+        for bad_size in (overflow_u64, True, 5.0, 0):
+            bad_repair = json.loads(json.dumps(repair_ok))
+            bad_repair["models"][0]["repairManifestArtifact"]["sizeBytes"] = bad_size
+            with self.assertRaises(release.Refusal, msg=("tombstone-repair-size", bad_size)):
+                release.build_tombstone_catalog(bad_repair, "edge", tombstone_installer, now)
+            with self.assertRaises(release.Refusal, msg=("promote-repair-size", bad_size)):
+                release.promote_catalog(bad_repair, now, "rc", source_channel="edge")
+            with self.assertRaises(release.Refusal, msg=("check_tombstone_models-repair-size", bad_size)):
+                release.check_tombstone_models(bad_repair)
+
+        nl_repair_digest = json.loads(json.dumps(repair_ok))
+        nl_repair_digest["models"][0]["repairManifestDigest"] = valid_repair_digest + "\n"
+        with self.assertRaises(release.Refusal):
+            release.build_tombstone_catalog(nl_repair_digest, "edge", tombstone_installer, now)
+        with self.assertRaises(release.Refusal):
+            release.promote_catalog(nl_repair_digest, now, "rc", source_channel="edge")
+
+        orphan_repair = json.loads(json.dumps(repair_ok))
+        del orphan_repair["models"][0]["repairManifestDigest"]
+        with self.assertRaises(release.Refusal):
+            release.build_tombstone_catalog(orphan_repair, "edge", tombstone_installer, now)
+        with self.assertRaises(release.Refusal):
+            release.promote_catalog(orphan_repair, now, "rc", source_channel="edge")
+
+        # promote_catalog rejects trailing newline in revisions, tags, engineVersion, and evidenceRevision.
+        for field in (
+            "asahiInstallerTag",
+            "asahiInstallerRevision",
+            "asahiInstallerDataRevision",
+            "downstreamRevision",
+            "engineVersion",
+            "evidenceRevision",
+        ):
+            nl_promo = json.loads(json.dumps(source))
+            nl_promo["models"][0][field] = nl_promo["models"][0][field] + "\n"
+            with self.assertRaises(release.Refusal, msg=("promote-nl", field)):
+                release.promote_catalog(nl_promo, now, "rc", source_channel="edge")
+
+        # publish-channels empty-catalog rejects 2**64 wrap, 5000-digit, 0, negative, and future sequences without writing output.
+        for bad_seq in (str(overflow_u64), str(1 << 63), "9" * 5000, "0", "-1", "abc"):
+            out_path = self.directory / f"empty-bad-{abs(hash(bad_seq))}.json"
+            proc = subprocess.run(
+                [str(release.PUBLISH_CHANNELS), "empty-catalog", "--output", str(out_path), "--sequence", bad_seq],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, (bad_seq, proc.stdout, proc.stderr))
+            self.assertFalse(out_path.exists(), bad_seq)
+        good_empty = self.directory / "empty-good.json"
+        proc_ok = subprocess.run(
+            [str(release.PUBLISH_CHANNELS), "empty-catalog", "--output", str(good_empty), "--sequence", "1700000000"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        self.assertEqual(json.loads(good_empty.read_text())["sequence"], 1700000000)
 
 
 if __name__ == "__main__":

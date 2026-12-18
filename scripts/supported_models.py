@@ -45,6 +45,12 @@ CHANNELS = ("edge", "rc", "stable")
 NOTED = ("developer", "edge")
 DEVICE_IDENTIFIER = re.compile(r"^apple,[0-9a-z]+\Z")
 INSTALLER_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
+SHA256_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+GIT_REVISION = re.compile(r"^[0-9a-f]{40}\Z")
+ASAHI_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
+ENGINE_VERSION = re.compile(r"^v[0-9A-Za-z+._-]{1,127}\Z")
+EVIDENCE_REVISION = re.compile(r"^[0-9a-z.-]{1,128}\Z")
+ARTIFACT_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z")
 SWIFT_INT_MAX = (1 << 63) - 1
 SWIFT_UINT64_MAX = (1 << 64) - 1
 RECORD_KEYS = {"qualified", "refused", "note", "app_minimum"}
@@ -401,6 +407,66 @@ def app_minimum_errors(
     ]
 
 
+def _is_valid_https_url(value: object) -> bool:
+    if (
+        not isinstance(value, str)
+        or not value
+        or "#" in value
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value)
+    ):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(value)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.fragment
+    )
+
+
+def _model_artifact_errors(identifier: str, field: str, artifact: object) -> list[str]:
+    if not isinstance(artifact, dict):
+        return [f"{identifier} {field} must be a JSON object"]
+    errors: list[str] = []
+    if not is_valid_uint64_positive(artifact.get("sizeBytes")):
+        errors.append(f"{identifier} {field}.sizeBytes must be a positive integer within uint64 range")
+    if "fileName" in artifact:
+        file_name = artifact["fileName"]
+        if not isinstance(file_name, str) or not ARTIFACT_FILE_NAME.fullmatch(file_name):
+            errors.append(f"{identifier} {field}.fileName is invalid")
+    if "sourceURL" in artifact and not _is_valid_https_url(artifact["sourceURL"]):
+        errors.append(f"{identifier} {field}.sourceURL is not a valid https URL")
+    if "parts" in artifact and artifact["parts"] is not None:
+        parts = artifact["parts"]
+        if not isinstance(parts, list):
+            errors.append(f"{identifier} {field}.parts must be a list")
+        else:
+            for index, part in enumerate(parts):
+                if not isinstance(part, dict):
+                    errors.append(f"{identifier} {field}.parts[{index}] must be a JSON object")
+                    continue
+                if not is_valid_uint64_positive(part.get("sizeBytes")):
+                    errors.append(
+                        f"{identifier} {field}.parts[{index}].sizeBytes must be a positive integer within uint64 range"
+                    )
+                if "sha256" in part:
+                    part_digest = part["sha256"]
+                    if not isinstance(part_digest, str) or not SHA256_DIGEST.fullmatch(part_digest):
+                        errors.append(f"{identifier} {field}.parts[{index}].sha256 must be sha256:<64 lowercase hex>")
+                if "fileName" in part:
+                    part_name = part["fileName"]
+                    if not isinstance(part_name, str) or not ARTIFACT_FILE_NAME.fullmatch(part_name):
+                        errors.append(f"{identifier} {field}.parts[{index}].fileName is invalid")
+                if "sourceURL" in part and not _is_valid_https_url(part["sourceURL"]):
+                    errors.append(f"{identifier} {field}.parts[{index}].sourceURL is not a valid https URL")
+    return errors
+
+
 def model_errors(models: object) -> list[str]:
     """Why MODELS is not a list of distinct enabled Macs, in the only form the
     app reads: one malformed or repeated row refuses its whole catalog."""
@@ -418,6 +484,41 @@ def model_errors(models: object) -> list[str]:
         seen.add(identifier)
         if model.get("status") != "enabled":
             errors.append(f"{identifier} is listed but {model.get('status')}")
+        for digest_field in ("engineDigest", "metadataDigest", "payloadDigest"):
+            if digest_field in model:
+                digest = model[digest_field]
+                if not isinstance(digest, str) or not SHA256_DIGEST.fullmatch(digest):
+                    errors.append(f"{identifier} {digest_field} must be sha256:<64 lowercase hex>")
+        if "repairManifestDigest" in model and model["repairManifestDigest"] is not None:
+            digest = model["repairManifestDigest"]
+            if not isinstance(digest, str) or not SHA256_DIGEST.fullmatch(digest):
+                errors.append(f"{identifier} repairManifestDigest must be sha256:<64 lowercase hex>")
+        for artifact_field in ("engineArtifact", "metadataArtifact", "payloadArtifact"):
+            if artifact_field in model:
+                errors.extend(_model_artifact_errors(identifier, artifact_field, model[artifact_field]))
+        if "repairManifestArtifact" in model and model["repairManifestArtifact"] is not None:
+            errors.extend(_model_artifact_errors(identifier, "repairManifestArtifact", model["repairManifestArtifact"]))
+        if "asahiInstallerTag" in model:
+            tag = model["asahiInstallerTag"]
+            if not isinstance(tag, str) or not ASAHI_TAG.fullmatch(tag):
+                errors.append(f"{identifier} asahiInstallerTag is invalid")
+        for rev_field in ("asahiInstallerRevision", "asahiInstallerDataRevision", "downstreamRevision"):
+            if rev_field in model:
+                rev = model[rev_field]
+                if not isinstance(rev, str) or not GIT_REVISION.fullmatch(rev):
+                    errors.append(f"{identifier} {rev_field} must be a 40-character lowercase hex revision")
+        if "engineVersion" in model:
+            engine_version = model["engineVersion"]
+            if not isinstance(engine_version, str) or not ENGINE_VERSION.fullmatch(engine_version):
+                errors.append(f"{identifier} engineVersion is invalid")
+        if "evidenceRevision" in model:
+            evidence_revision = model["evidenceRevision"]
+            if not isinstance(evidence_revision, str) or not EVIDENCE_REVISION.fullmatch(evidence_revision):
+                errors.append(f"{identifier} evidenceRevision is invalid")
+        if "operation" in model and model["operation"] is not None:
+            operation = model["operation"]
+            if not isinstance(operation, str) or operation not in ("install", "repair-installed-system"):
+                errors.append(f"{identifier} operation is invalid")
     return errors
 
 
