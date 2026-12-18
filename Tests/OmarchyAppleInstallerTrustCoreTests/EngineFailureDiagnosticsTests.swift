@@ -148,6 +148,16 @@
       XCTAssertNil(EngineStandardErrorRedactor.finalException(in: "Note: not an exception\n"))
     }
 
+    func testFinalDiagnosticLineReturnsLastNonEmptyLineAndIgnoresBlankLines() {
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.finalDiagnosticLine(
+          in: "line one\n  Your login user bob is not a machine admin.  \n\n  \t \n"),
+        "Your login user bob is not a machine admin."
+      )
+      XCTAssertNil(EngineStandardErrorRedactor.finalDiagnosticLine(in: ""))
+      XCTAssertNil(EngineStandardErrorRedactor.finalDiagnosticLine(in: "   \n\t\n"))
+    }
+
     func testClassificationNeedsAKnownExceptionAndAnExactMessage() {
       XCTAssertEqual(
         EngineFailureReason.classify(
@@ -262,9 +272,30 @@
       XCTAssertTrue(body.contains("reason: approvedSpaceChanged"))
       XCTAssertTrue(body.contains("disk unchanged (journal has no mutation record): true"))
       XCTAssertTrue(body.contains("tail line"))
+      XCTAssertFalse(body.contains("--- engine stdout (redacted tail) ---"))
       XCTAssertEqual(
         try FileManager.default.contentsOfDirectory(atPath: directory.path).count,
         EngineFailureDiagnosticsStore.maximumRetainedReports)
+    }
+
+    func testDiagnosticsStoreWritesRedactedStandardOutputTailWhenPresent() throws {
+      let root = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let report = EngineFailureReport(
+        notice: EngineFailureNotice(
+          reason: .unclassified, exitStatus: 1, diskUnchanged: false,
+          summary: "You have to be a machine admin to install Omarchy."),
+        redactedStandardErrorTail: "",
+        redactedStandardOutputTail:
+          "Your login user bob is not a machine admin.\nYou have to be a machine admin to install Omarchy.\n"
+      )
+      let url = try XCTUnwrap(
+        EngineFailureDiagnosticsStore.write(report, operation: "install", in: root))
+      XCTAssertEqual(try mode(of: url), 0o600)
+      let body = try String(contentsOf: url, encoding: .utf8)
+      XCTAssertTrue(body.contains("--- engine stderr (redacted tail) ---"))
+      XCTAssertTrue(body.contains("--- engine stdout (redacted tail) ---"))
+      XCTAssertTrue(body.contains("Your login user bob is not a machine admin."))
     }
 
     func testDiagnosticsStoreRefusesAnOpenDirectory() throws {

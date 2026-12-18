@@ -103,8 +103,9 @@
     /// or completion record, i.e. no disk mutation began. Every engine
     /// mutation stage journals its start event before it touches the disk.
     public let diskUnchanged: Bool
-    /// The engine's final exception line after redaction, printable ASCII,
-    /// display and diagnostics only.
+    /// The engine's final exception line (or fallback diagnostic line when
+    /// stderr carries no structured exception) after redaction, printable
+    /// ASCII, display and diagnostics only.
     public let summary: String
 
     public init(
@@ -147,15 +148,21 @@
   }
 
   /// A failed engine run as the privileged helper sees it: the notice that may
-  /// cross XPC plus the redacted stderr tail, which stays in the helper's
-  /// root-only diagnostics directory.
+  /// cross XPC plus the redacted stderr and stdout tails, which stay in the
+  /// helper's root-only diagnostics directory.
   public struct EngineFailureReport: Equatable, Sendable {
     public let notice: EngineFailureNotice
     public let redactedStandardErrorTail: String
+    public let redactedStandardOutputTail: String
 
-    public init(notice: EngineFailureNotice, redactedStandardErrorTail: String) {
+    public init(
+      notice: EngineFailureNotice,
+      redactedStandardErrorTail: String,
+      redactedStandardOutputTail: String = ""
+    ) {
       self.notice = notice
       self.redactedStandardErrorTail = redactedStandardErrorTail
+      self.redactedStandardOutputTail = redactedStandardOutputTail
     }
   }
 
@@ -283,6 +290,20 @@
       return nil
     }
 
+    /// The last non-empty trimmed line of an already redacted output tail,
+    /// used as a fallback summary when stderr carries no structured Python
+    /// exception (for example, upstream `p_error()` written to stdout before
+    /// `sys.exit(1)`).
+    public static func finalDiagnosticLine(in redacted: String) -> String? {
+      for rawLine in redacted.split(separator: "\n").reversed() {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        if !line.isEmpty {
+          return line
+        }
+      }
+      return nil
+    }
+
     static func removingTerminalEscapes(_ text: String) -> String {
       let withoutEscapes = text.replacingOccurrences(
         of: #"\x1B\[[0-9;?]*[ -/]*[@-~]"#,
@@ -344,11 +365,14 @@
     private var truncated = false
     private var source: (any DispatchSourceRead)?
     private let drained = DispatchSemaphore(value: 0)
-    private let queue = DispatchQueue(
-      label: InstallerProductIdentity.appIdentifier + ".engine-stderr")
+    private let queue: DispatchQueue
 
-    init(limit: Int = BoundedStandardErrorCollector.defaultLimit) {
+    init(
+      limit: Int = BoundedStandardErrorCollector.defaultLimit,
+      label: String = InstallerProductIdentity.appIdentifier + ".engine-stderr"
+    ) {
       self.limit = limit
+      self.queue = DispatchQueue(label: label)
     }
 
     deinit {
@@ -460,7 +484,7 @@
       guard descriptor >= 0 else { return nil }
       let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
       let notice = report.notice
-      let body = """
+      var body = """
         Omarchy installer engine failure
         time: \(timestamp(now))
         operation: \(operation)
@@ -472,6 +496,13 @@
         \(report.redactedStandardErrorTail)
 
         """
+      if !report.redactedStandardOutputTail.isEmpty {
+        body += """
+          --- engine stdout (redacted tail) ---
+          \(report.redactedStandardOutputTail)
+
+          """
+      }
       do {
         try handle.write(contentsOf: Data(body.utf8))
         try handle.synchronize()

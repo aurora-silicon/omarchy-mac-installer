@@ -711,6 +711,17 @@ class EngineRuntimeTests(unittest.TestCase):
             )
             path.chmod(0o400)
 
+    def test_from_environment_hardens_system_info_login_user(self):
+        with patch("omarchy_runtime.omarchy_asahi.harden_system_info_login_user") as harden:
+            runtime = EngineRuntime.from_environment(
+                {
+                    "OMARCHY_ENGINE_MODE": "inspect",
+                    "OMARCHY_ENGINE_JOURNAL": str(self.journal_path),
+                }
+            )
+        self.assertIsNotNone(runtime)
+        harden.assert_called_once_with()
+
     def _seed_plan(self, path, inventory, plan):
         journal = Journal(str(path))
         journal.inspection(plan.device_identifier, "supported")

@@ -16,8 +16,8 @@
     case invalidBundle
     case launchFailed
     /// The engine exited non-zero. The report's notice is the only part that
-    /// may leave the privileged helper; the redacted stderr tail stays in its
-    /// root-only diagnostics.
+    /// may leave the privileged helper; the redacted stderr and stdout tails
+    /// stay in its root-only diagnostics.
     case engineFailed(EngineFailureReport)
     case recoveryAuthorizationFailed
     case unsafeTranscript
@@ -291,21 +291,34 @@
       process.currentDirectoryURL = bundle
       let inputPipe = standardInput == nil ? nil : Pipe()
       process.standardInput = inputPipe ?? FileHandle.nullDevice
-      process.standardOutput = FileHandle.nullDevice
-      // stderr is drained concurrently into a bounded tail so a chatty engine
-      // can neither block on a full pipe nor grow the helper's memory.
+      // Both stdout and stderr are drained concurrently into bounded tails so
+      // a chatty engine can neither block on a full pipe nor grow the helper's
+      // memory, and upstream `p_error()` messages on stdout are never lost.
+      let outputPipe = Pipe()
       let errorPipe = Pipe()
+      process.standardOutput = outputPipe
       process.standardError = errorPipe
+      let outputCollector = BoundedStandardErrorCollector(
+        label: InstallerProductIdentity.appIdentifier + ".engine-stdout"
+      )
       let errorCollector = BoundedStandardErrorCollector()
       do {
+        try outputCollector.start(reading: outputPipe.fileHandleForReading)
         try errorCollector.start(reading: errorPipe.fileHandleForReading)
       } catch {
+        outputCollector.cancel()
+        errorCollector.cancel()
         throw PinnedAsahiEngineExecutionError.launchFailed
       }
-      // Every exit from here, including a failed stdin write, stops the reader.
-      defer { errorCollector.cancel() }
+      // Every exit from here, including a failed stdin write, stops both readers.
+      defer {
+        outputCollector.cancel()
+        errorCollector.cancel()
+      }
       do {
         try process.run()
+        try? outputPipe.fileHandleForWriting.close()
+        try? errorPipe.fileHandleForWriting.close()
         if let standardInput, let inputPipe {
           try inputPipe.fileHandleForWriting.write(contentsOf: standardInput)
           try inputPipe.fileHandleForWriting.close()
@@ -314,7 +327,9 @@
       } catch {
         throw PinnedAsahiEngineExecutionError.launchFailed
       }
-      let capturedError = errorCollector.finish()
+      let drainDeadline = DispatchTime.now() + 5
+      let capturedOutput = outputCollector.finish(timeout: drainDeadline)
+      let capturedError = errorCollector.finish(timeout: drainDeadline)
       guard process.terminationReason == .exit,
         process.terminationStatus == 0
       else {
@@ -330,6 +345,7 @@
         throw PinnedAsahiEngineExecutionError.engineFailed(
           failureReport(
             standardError: capturedError,
+            standardOutput: capturedOutput,
             secrets: secrets,
             exitStatus: process.terminationStatus,
             journal: journal
@@ -341,30 +357,41 @@
 
     private func failureReport(
       standardError: (data: Data, truncated: Bool),
+      standardOutput: (data: Data, truncated: Bool),
       secrets: [Data],
       exitStatus: Int32,
       journal: URL?
     ) -> EngineFailureReport {
-      let redacted = EngineStandardErrorRedactor.redact(
+      let redactedStderr = EngineStandardErrorRedactor.redact(
         standardError.data,
         truncated: standardError.truncated,
         secrets: secrets
       )
-      let final = EngineStandardErrorRedactor.finalException(in: redacted)
+      let redactedStdout = EngineStandardErrorRedactor.redact(
+        standardOutput.data,
+        truncated: standardOutput.truncated,
+        secrets: secrets
+      )
+      let final = EngineStandardErrorRedactor.finalException(in: redactedStderr)
       let reason =
         final.map {
           EngineFailureReason.classify(exception: $0.exception, message: $0.message)
         } ?? .unclassified
+      let summaryLine =
+        final?.line
+        ?? EngineStandardErrorRedactor.finalDiagnosticLine(in: redactedStderr)
+        ?? EngineStandardErrorRedactor.finalDiagnosticLine(in: redactedStdout)
       return EngineFailureReport(
         notice: EngineFailureNotice(
           reason: reason,
           exitStatus: exitStatus,
           diskUnchanged: journal.map(journalProvesNoMutation) ?? false,
-          summary: final.map {
-            EngineStandardErrorRedactor.summary(from: $0.line, secrets: secrets)
+          summary: summaryLine.map {
+            EngineStandardErrorRedactor.summary(from: $0, secrets: secrets)
           } ?? ""
         ),
-        redactedStandardErrorTail: redacted
+        redactedStandardErrorTail: redactedStderr,
+        redactedStandardOutputTail: redactedStdout
       )
     }
 

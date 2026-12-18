@@ -4012,5 +4012,569 @@ class DiskUtilPartitionLookupHardeningTests(unittest.TestCase):
         self.assertEqual(none_value.action_calls, 0)
 
 
+class FastUserSwitchingAndSystemExitTests(unittest.TestCase):
+    """Issue #319: FUS session discovery, OMARCHY_MACHINE_OWNER, and SystemExit safety."""
+
+    def test_parse_console_user_prefers_top_level_name_over_fus_sessions(self):
+        import omarchy_asahi
+
+        scutil_fus = b"""<dictionary> {
+  GID : 20
+  Name : alice
+  SessionInfo : <array> {
+    0 : <dictionary> {
+      kCGSSessionOnConsoleKey : TRUE
+      kCGSSessionUserNameKey : alice
+    }
+    1 : <dictionary> {
+      kCGSSessionOnConsoleKey : FALSE
+      kCGSSessionUserNameKey : bob
+    }
+  }
+  UID : 501
+}
+"""
+        self.assertEqual(omarchy_asahi.parse_console_user(scutil_fus), "alice")
+
+        # When Name is loginwindow, prefer the on-console session over an earlier background one.
+        scutil_loginwindow = b"""<dictionary> {
+  Name : loginwindow
+  SessionInfo : <array> {
+    0 : <dictionary> {
+      Name : nested-decoy
+      kCGSSessionOnConsoleKey : FALSE
+      kCGSSessionUserNameKey : bob
+    }
+    1 : <dictionary> {
+      kCGSSessionUserNameKey : alice
+      kCGSSessionOnConsoleKey : TRUE
+    }
+  }
+}
+"""
+        self.assertEqual(omarchy_asahi.parse_console_user(scutil_loginwindow), "alice")
+
+        # Without Name or OnConsole, take the first valid session (never overwrite with later FUS).
+        scutil_no_name = b"""<dictionary> {
+  SessionInfo : <array> {
+    0 : <dictionary> {
+      kCGSSessionUserNameKey : _mbsetupuser
+    }
+    1 : <dictionary> {
+      kCGSSessionUserNameKey : alice
+    }
+    2 : <dictionary> {
+      kCGSSessionUserNameKey : bob
+    }
+  }
+}
+"""
+        self.assertEqual(omarchy_asahi.parse_console_user(scutil_no_name), "alice")
+        self.assertIsNone(omarchy_asahi.parse_console_user(b"No such key\n"))
+        self.assertIsNone(omarchy_asahi.parse_console_user(b"  Name : loginwindow\n"))
+
+    def test_harden_system_info_login_user_fixes_fus_overwrite_and_handles_fallback(self):
+        import omarchy_asahi
+
+        class FakeSystemInfo:
+            def __init__(self):
+                self.boot_mode = "macOS"
+                self.login_user = None
+                self.fetch()
+
+            def fetch(self):
+                # Upstream bug: secondary FUS session overwrote login_user.
+                self.login_user = "bob"
+
+        fake_module = SimpleNamespace(SystemInfo=FakeSystemInfo)
+        omarchy_asahi.harden_system_info_login_user(
+            fake_module,
+            read_user=lambda: "alice",
+        )
+        # Idempotent second call must not double-wrap.
+        omarchy_asahi.harden_system_info_login_user(
+            fake_module,
+            read_user=lambda: "should-not-replace",
+        )
+        self.assertEqual(FakeSystemInfo().login_user, "alice")
+
+        class EmptyConsoleSystemInfo:
+            def __init__(self):
+                self.boot_mode = "macOS"
+                self.login_user = None
+                self.fetch()
+
+            def fetch(self):
+                self.login_user = "loginwindow"
+
+        fallback_module = SimpleNamespace(SystemInfo=EmptyConsoleSystemInfo)
+        omarchy_asahi.harden_system_info_login_user(
+            fallback_module,
+            read_user=lambda: None,
+            environment={"OMARCHY_MACHINE_OWNER": "alice"},
+        )
+        self.assertEqual(EmptyConsoleSystemInfo().login_user, "alice")
+
+    def _make_stage1_fixture(self, *, dutil, admin_users, login_user, authorized_owner):
+        import omarchy_asahi
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        metadata = root / "installer_data.json"
+        payload = root / "payload.zip"
+        metadata.write_text(
+            json.dumps(
+                {
+                    "os_list": [
+                        {
+                            "omarchy_target": omarchy_asahi.TARGET,
+                            "package": payload.name,
+                            "boot_object": "m1n1.bin",
+                            "next_object": "m1n1/boot.bin",
+                            "icon": "omarchy-volume.icns",
+                            "default_os_name": "Omarchy",
+                            "partitions": [
+                                {
+                                    "name": "EFI",
+                                    "type": "EFI",
+                                    "source": "esp",
+                                    "size": "500MB",
+                                    "format": "fat",
+                                    "copy_firmware": True,
+                                    "copy_installer_data": True,
+                                },
+                                {
+                                    "name": "Boot",
+                                    "type": "Linux",
+                                    "image": "boot.img",
+                                    "size": "2GB",
+                                },
+                                {
+                                    "name": "Root",
+                                    "type": "Linux",
+                                    "image": "root.img",
+                                    "size": "32GB",
+                                    "expand": True,
+                                },
+                            ],
+                        }
+                    ]
+                }
+            )
+        )
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("omarchy-volume.icns", b"omarchy-icon")
+            archive.writestr("esp/m1n1/boot.bin", "m1n1")
+            archive.writestr("esp/EFI/BOOT/BOOTAA64.EFI", "grub")
+            archive.writestr("boot.img", b"b" * 4096)
+            archive.writestr("root.img", b"r" * 4096)
+
+        dutil.stub_icon_path = str(root / ".VolumeIcon.icns")
+        installer = FakeInstaller(dutil)
+        installer.cur_os = SimpleNamespace(admin_users=list(admin_users))
+        installer.sysinfo = SimpleNamespace(
+            device_class="j613ap",
+            boot_mode="macOS",
+            login_user=login_user,
+        )
+        adapter = AsahiStage1Adapter(
+            installer=installer,
+            metadata_path=str(metadata),
+            payload_path=str(payload),
+            stub_size=2 * GIB,
+            authorized_owner=authorized_owner,
+        )
+        return root, installer, adapter
+
+    def test_prepare_target_aligns_authorized_owner_and_preserves_preboot_safety(self):
+        from omarchy_contract import Journal
+        from omarchy_stage1 import run_stage1
+
+        source = FakePart(
+            "disk0s2",
+            offset=1 * GIB,
+            size=500 * GIB,
+            free=False,
+            uuid="11111111-1111-4111-8111-111111111111",
+            container={
+                "APFSContainerUUID": "22222222-2222-4222-8222-222222222222",
+                "CapacityCeiling": 500 * GIB,
+            },
+        )
+        resized_free = FakePart(
+            "disk0s3",
+            offset=421 * GIB,
+            size=80 * GIB,
+            free=True,
+            part_type="Free space",
+        )
+        plan = SimpleNamespace(
+            plan_digest="a" * 64,
+            candidate_kind="resize",
+            source_identifier="disk0s2",
+            offset_bytes=421 * GIB,
+            length_bytes=80 * GIB,
+            minimum_container_bytes=320 * GIB,
+        )
+
+        # 1. FUS poisoned login_user="bob", but helper-authenticated owner "alice"
+        #    is an admin in cur_os.admin_users: check_cur_os observes "alice",
+        #    does not mutate Preboot, succeeds, and restores sysinfo.login_user.
+        observed_users = []
+        dutil_ok = FakeDiskUtil([[source], [source], [resized_free]])
+        _, installer_ok, adapter_ok = self._make_stage1_fixture(
+            dutil=dutil_ok,
+            admin_users=("alice",),
+            login_user="bob",
+            authorized_owner="alice",
+        )
+
+        def check_ok():
+            observed_users.append(installer_ok.sysinfo.login_user)
+            if installer_ok.sysinfo.login_user not in installer_ok.cur_os.admin_users:
+                raise SystemExit(1)
+
+        installer_ok.check_cur_os = check_ok
+        adapter_ok.preflight(plan)
+        adapter_ok.preflight_stage("prepare_target", plan)
+        evidence = json.loads(adapter_ok.prepare_target(plan))
+        self.assertEqual(observed_users, ["alice"])
+        self.assertEqual(installer_ok.sysinfo.login_user, "bob")
+        self.assertEqual(evidence["partition_identifier"], "disk0s4")
+
+        # 2. Authorized owner "charlie" is NOT in cur_os.admin_users even though
+        #    console user is "alice": check_cur_os sees "charlie", may mutate
+        #    Preboot (preboot_may_mutate=True), and SystemExit(1) MUST fail
+        #    closed without triggering clean abort!
+        dutil_preboot = FakeDiskUtil([[source], [source], [source]])
+        _, installer_preboot, adapter_preboot = self._make_stage1_fixture(
+            dutil=dutil_preboot,
+            admin_users=("alice",),
+            login_user="alice",
+            authorized_owner="charlie",
+        )
+        observed_preboot = []
+
+        def check_preboot_exit():
+            observed_preboot.append(installer_preboot.sysinfo.login_user)
+            raise SystemExit(1)
+
+        installer_preboot.check_cur_os = check_preboot_exit
+        adapter_preboot.preflight(plan)
+        adapter_preboot.preflight_stage("prepare_target", plan)
+        with self.assertRaises(SystemExit):
+            adapter_preboot.prepare_target(plan)
+        self.assertEqual(observed_preboot, ["charlie"])
+        self.assertEqual(installer_preboot.sysinfo.login_user, "alice")
+        self.assertFalse(adapter_preboot.consume_clean_abort("prepare_target", plan))
+
+        # 3. SystemExit when NOT preboot_may_mutate and NOT mutation_attempted
+        #    and live snapshot matches preflight triggers clean abort AND rolls
+        #    back apfs_preparation_started cleanly in run_stage1.
+        dutil_clean_exit = FakeDiskUtil([[source], [source], [source]])
+        root, installer_clean, adapter_clean = self._make_stage1_fixture(
+            dutil=dutil_clean_exit,
+            admin_users=("alice",),
+            login_user="bob",
+            authorized_owner="alice",
+        )
+        installer_clean.check_cur_os = lambda: (_ for _ in ()).throw(SystemExit(1))
+
+        journal_path = root / "stage1.jsonl"
+        journal = Journal(str(journal_path))
+        journal.inspection("apple,j613", "supported")
+        layout = journal.inventory(
+            "disk0",
+            [
+                {
+                    "kind": "resize",
+                    "source_identifier": "disk0s2",
+                    "offset_bytes": 1 * GIB,
+                    "length_bytes": 500 * GIB,
+                    "minimum_install_bytes": 64 * GIB,
+                    "minimum_container_bytes": 320 * GIB,
+                }
+            ],
+        )
+        digest = journal.plan(
+            device_identifier="apple,j613",
+            layout_digest=layout,
+            candidate_kind="resize",
+            source_identifier="disk0s2",
+            requested_length_bytes=80 * GIB,
+            engine_version="v0.9.2-omarchy.test",
+            engine_digest="sha256:" + "d" * 64,
+            metadata_digest="sha256:" + "e" * 64,
+            payload_digest="sha256:" + "f" * 64,
+            required_human_steps=["enterOneTrueRecovery", "authenticateMachineOwner"],
+        )
+        journal_plan = SimpleNamespace(**{**plan.__dict__, "plan_digest": digest})
+        adapter_clean.preflight(journal_plan)
+        with self.assertRaises(SystemExit):
+            run_stage1(journal_plan, journal, adapter_clean)
+        self.assertEqual(journal.events, set())
+        self.assertEqual(len(journal.records), 3)
+        self.assertEqual(
+            len(journal_path.read_text(encoding="utf-8").splitlines()),
+            3,
+        )
+
+        # 4. SystemExit AFTER mutation_attempted (during resizeContainer) MUST
+        #    never trigger clean abort.
+        class ExitOnResizeDiskUtil(FakeDiskUtil):
+            def resizeContainer(self, name, size):
+                self.resize_calls.append((name, size))
+                raise SystemExit(1)
+
+        dutil_post_mutation = ExitOnResizeDiskUtil([[source], [source], [source]])
+        _, _, adapter_post = self._make_stage1_fixture(
+            dutil=dutil_post_mutation,
+            admin_users=("alice",),
+            login_user="alice",
+            authorized_owner="alice",
+        )
+        adapter_post.preflight(plan)
+        adapter_post.preflight_stage("prepare_target", plan)
+        with self.assertRaises(SystemExit):
+            adapter_post.prepare_target(plan)
+        self.assertEqual(len(dutil_post_mutation.resize_calls), 1)
+        self.assertFalse(adapter_post.consume_clean_abort("prepare_target", plan))
+
+
+class DecoupledCameraCollectionTests(unittest.TestCase):
+    """Issue #321: extended ISP + appleh16camerad decoupled from j700ap gate."""
+
+    def _isp_blob(self, entry, fill):
+        import struct
+
+        data = bytearray([fill] * ((entry.size + 63) & ~63))
+        struct.pack_into(
+            ">8I", data, 0, entry.magic, 1, 0, 0, 0x1000000, 0x10000, 0, 0x3C00000
+        )
+        pad = (-len(data)) % 0x1000
+        return bytes(data) + bytes(pad)
+
+    def test_j715_extracts_imx958_from_libexec_and_archives_h16_without_neo_als(self):
+        import omarchy_isp
+
+        legacy = omarchy_isp.SetFile(0x248, 0x18200103, "1820_01XX", 0x442C)
+        commands = []
+        collected = []
+
+        class FWFile:
+            def __init__(self, name, data):
+                self.name, self.data = name, data
+
+        class UpstreamISP:
+            def __init__(self, source):
+                self.fwfiles = []
+                self.load(source)
+
+            def files(self):
+                return self.fwfiles
+
+        original_als = object()
+
+        with tempfile.TemporaryDirectory() as work:
+            old_cwd = os.getcwd()
+            os.chdir(work)
+            try:
+                (Path("recovery/usr/sbin")).mkdir(parents=True)
+                (Path("recovery/usr/libexec")).mkdir(parents=True)
+                (Path("recovery/usr/sbin/appleh13camerad")).write_bytes(
+                    self._isp_blob(legacy, 0x10)
+                )
+                (Path("recovery/usr/libexec/appleh16camerad")).write_bytes(
+                    self._isp_blob(omarchy_isp.IMX958_2224, 0x24)
+                    + self._isp_blob(omarchy_isp.IMX958_2226, 0x26)
+                )
+                recovery_dmg = Path("stub-recovery/vg-1/usr/standalone/firmware/arm64eBaseSystem.dmg")
+                recovery_dmg.parent.mkdir(parents=True)
+                recovery_dmg.write_bytes(b"plain")
+
+                class Stub:
+                    def __init__(self, *args):
+                        self.sysinfo = SimpleNamespace(device_class="j715ap")
+                        self.osi = SimpleNamespace(recovery="stub-recovery", vgid="vg-1")
+
+                    def load_identity(self):
+                        pass
+
+                    def install_files(self, cur_os):
+                        pass
+
+                    def collect_firmware(self, pkg):
+                        # Non-Neo boards must never replace AlsFWCollection.
+                        assert fake_stub.AlsFWCollection is original_als
+                        collected.extend(fake_stub.ISPFWCollection("recovery/usr/sbin/").files())
+                        fake_stub.subprocess.run(
+                            ["tar", "czf", "all_firmware.tar.gz", "fud_firmware"],
+                            check=True,
+                        )
+
+                fake_process = SimpleNamespace(
+                    run=lambda command, **kwargs: commands.append(command)
+                )
+                fake_stub = SimpleNamespace(
+                    StubInstaller=Stub,
+                    AlsFWCollection=original_als,
+                    ISPFWCollection=UpstreamISP,
+                    subprocess=fake_process,
+                )
+                fake_firmware = SimpleNamespace(
+                    core=SimpleNamespace(FWFile=FWFile),
+                    isp=SimpleNamespace(
+                        ISP_SETFILES=[legacy],
+                        FWFile=FWFile,
+                        ISPFWCollection=UpstreamISP,
+                    ),
+                )
+                with patch("omarchy_asahi.stub", fake_stub), patch(
+                    "omarchy_asahi.asahi_firmware", fake_firmware
+                ), patch(
+                    "omarchy_asahi.omarchy_als.read_lsci",
+                    side_effect=AssertionError("j715ap must never read Neo LSCI"),
+                ):
+                    installer = stub_installer("sysinfo", "dutil", "osinfo")
+                    installer.collect_firmware(SimpleNamespace(manifest=[]))
+
+                self.assertEqual(
+                    {name for name, _ in collected},
+                    {
+                        "apple/isp_1820_01XX.dat",
+                        "apple/isp_2224_01XX.dat",
+                        "apple/isp_2226_02XX.dat",
+                    },
+                )
+                self.assertEqual(len(commands), 1)
+                tar_cmd = commands[0]
+                self.assertEqual(
+                    tar_cmd,
+                    [
+                        "tar",
+                        "czf",
+                        "all_firmware.tar.gz",
+                        "fud_firmware",
+                        "-C",
+                        str(Path("recovery/usr/libexec").resolve()),
+                        "appleh16camerad",
+                    ],
+                )
+                self.assertNotIn("j700-exbright-LSCI.bin", tar_cmd)
+                self.assertIs(fake_stub.ISPFWCollection, UpstreamISP)
+                self.assertIs(fake_stub.subprocess, fake_process)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_neo_full_collect_archives_h16_once_and_keeps_als_and_required_sensors(self):
+        import omarchy_isp
+
+        s1921 = omarchy_isp.SetFile(0x558, 0x19210106, "1921_01XX", 0xAD40)
+        s1922 = omarchy_isp.SetFile(0x558, 0x19220201, "1922_02XX", 0xAD40)
+        commands = []
+
+        class FWFile:
+            def __init__(self, name, data):
+                self.name, self.data = name, data
+
+        class UpstreamISP:
+            def __init__(self, source):
+                self.fwfiles = []
+                self.load(source)
+
+            def files(self):
+                return self.fwfiles
+
+        original_als = object()
+
+        with tempfile.TemporaryDirectory() as work:
+            old_cwd = os.getcwd()
+            os.chdir(work)
+            try:
+                Path("recovery/usr/libexec").mkdir(parents=True)
+                Path("recovery/usr/libexec/appleh16camerad").write_bytes(
+                    self._isp_blob(s1921, 1)
+                    + self._isp_blob(s1922, 2)
+                    + self._isp_blob(omarchy_isp.IMX558_1925, 3)
+                )
+                recovery_dmg = Path("stub-recovery/vg-1/usr/standalone/firmware/arm64eBaseSystem.dmg")
+                recovery_dmg.parent.mkdir(parents=True)
+                recovery_dmg.write_bytes(b"plain")
+
+                class Stub:
+                    def __init__(self, *args):
+                        self.sysinfo = SimpleNamespace(device_class="j700ap")
+                        self.osi = SimpleNamespace(recovery="stub-recovery", vgid="vg-1")
+
+                    def load_identity(self):
+                        pass
+
+                    def install_files(self, cur_os):
+                        pass
+
+                    def collect_firmware(self, pkg):
+                        assert fake_stub.AlsFWCollection is not original_als
+                        fake_stub.ISPFWCollection("recovery/usr/sbin/")
+                        fake_stub.subprocess.run(
+                            ["tar", "czf", "all_firmware.tar.gz", "fud_firmware"],
+                            check=True,
+                        )
+
+                fake_process = SimpleNamespace(
+                    run=lambda command, **kwargs: commands.append(command)
+                )
+                fake_stub = SimpleNamespace(
+                    StubInstaller=Stub,
+                    AlsFWCollection=original_als,
+                    ISPFWCollection=UpstreamISP,
+                    subprocess=fake_process,
+                )
+                fake_firmware = SimpleNamespace(
+                    core=SimpleNamespace(FWFile=FWFile),
+                    isp=SimpleNamespace(
+                        ISP_SETFILES=[s1921, s1922],
+                        FWFile=FWFile,
+                        ISPFWCollection=UpstreamISP,
+                    ),
+                )
+                pkg = SimpleNamespace(
+                    manifest=[
+                        "FILE apple/tpmtfw-j700.bin SHA256 x",
+                        "FILE apple/j700-aop-als-cal.bin SHA256 x",
+                        "FILE apple/isp_1921_01XX.dat SHA256 x",
+                        "FILE apple/isp_1922_02XX.dat SHA256 x",
+                        "FILE apple/isp_1925_03XX.dat SHA256 x",
+                    ]
+                )
+                with patch("omarchy_asahi.stub", fake_stub), patch(
+                    "omarchy_asahi.asahi_firmware", fake_firmware
+                ), patch(
+                    "omarchy_asahi.omarchy_als.read_lsci", return_value=b"raw-lsci"
+                ), patch(
+                    "omarchy_asahi.omarchy_als.calibration", return_value=b"cal-als"
+                ), patch("omarchy_asahi._collect_neo_radios"), patch(
+                    "omarchy_asahi._collect_neo_touch_id"
+                ):
+                    installer = stub_installer("sysinfo", "dutil", "osinfo")
+                    installer.collect_firmware(pkg)
+
+                self.assertEqual(len(commands), 1)
+                tar_cmd = commands[0]
+                self.assertEqual(tar_cmd.count("appleh16camerad"), 1)
+                self.assertEqual(tar_cmd.count("j700-exbright-LSCI.bin"), 1)
+                self.assertIs(fake_stub.AlsFWCollection, original_als)
+                self.assertIs(fake_stub.ISPFWCollection, UpstreamISP)
+                self.assertIs(fake_stub.subprocess, fake_process)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_confirmed_dead_code_removed(self):
+        import omarchy_asahi
+
+        self.assertFalse(hasattr(omarchy_asahi, "_WithoutRecoveryMount"))
+        self.assertFalse(hasattr(AsahiStage1Adapter, "_verify_raw_image"))
+
+
 if __name__ == "__main__":
     unittest.main()
