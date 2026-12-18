@@ -441,6 +441,81 @@
       self.inspectEngine = inspectEngine
     }
 
+    /// Constructs a `HostInspectionGate` backed by a single native
+    /// `StorageTopology` probe and `NativeInstallPlanner`, eliminating the
+    /// bundled-engine tarball unpack and duplicate `diskutil` probes on Welcome.
+    public static func native(
+      observeHelperWork: @escaping @Sendable () async -> InstallerHelperWorkObservation,
+      detectActiveResize: @escaping @Sendable () async -> ActiveAPFSResizeDetectionResult,
+      probeTopology: @escaping @Sendable () async throws -> StorageTopology = {
+        try await Task.detached(priority: .userInitiated) {
+          try StorageTopologyProbe().probe()
+        }.value
+      },
+      inspectHost:
+        @escaping @Sendable (StorageTopology) async throws -> AppleSiliconHostInspection =
+        { topology in
+          try await Task.detached(priority: .userInitiated) {
+            try AppleSiliconHostInspector().inspect(using: topology)
+          }.value
+        },
+      readFirmware: @escaping @Sendable () async throws -> HostFirmwareProfile = {
+        try await Task.detached(priority: .userInitiated) {
+          try IOKitHostFirmwareReader().read()
+        }.value
+      },
+      planner: NativeInstallPlanner = NativeInstallPlanner(),
+      metadata: InstallerPayloadMetadata = .bundledDefault,
+      onTopologyCaptured: (@Sendable (StorageTopology) -> Void)? = nil
+    ) -> HostInspectionGate {
+      final class CapturedTopologyBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var topology: StorageTopology?
+
+        func store(_ value: StorageTopology) {
+          lock.withLock { topology = value }
+        }
+
+        func load() -> StorageTopology? {
+          lock.withLock { topology }
+        }
+      }
+
+      let box = CapturedTopologyBox()
+      return HostInspectionGate(
+        observeHelperWork: observeHelperWork,
+        detectActiveResize: detectActiveResize,
+        inspectHost: {
+          let topology = try await probeTopology()
+          box.store(topology)
+          onTopologyCaptured?(topology)
+          return try await inspectHost(topology)
+        },
+        inspectTrappedTopology: { host in
+          if let topology = box.load() {
+            return topology.trappedTopology
+          }
+          return await Task.detached(priority: .userInitiated) {
+            AppleSiliconHostInspector().trappedTopology(
+              physicalStoreIdentifier: host.storage.physicalStoreIdentifier
+            )
+          }.value
+        },
+        inspectEngine: { _ in
+          let firmware = try await readFirmware()
+          let result = try planner.inspect(
+            topology: box.load(),
+            firmware: firmware,
+            metadata: metadata
+          )
+          return EngineInspectionOutput(
+            validated: result.validated,
+            transcript: result.transcript
+          )
+        }
+      )
+    }
+
     public static func trappedNotchBlockedByLowFreeSpace(
       partitionSize: UInt64,
       containerCeiling: UInt64,

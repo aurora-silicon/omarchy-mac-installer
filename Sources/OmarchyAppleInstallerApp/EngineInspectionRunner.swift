@@ -2,6 +2,26 @@ import Foundation
 import OmarchyAppleInstallerTrustCore
 
 struct EngineInspectionRunner: Sendable {
+  /// Native Swift inspection using an already-probed `StorageTopology` and
+  /// `HostFirmwareProfile` (zero engine archive unpack, zero Python subprocess).
+  func inspectNative(
+    topology: StorageTopology,
+    firmware: HostFirmwareProfile,
+    metadata: InstallerPayloadMetadata
+  ) throws -> EngineInspectionResult {
+    let output = try NativeInstallPlanner().inspect(
+      topology: topology,
+      firmware: firmware,
+      metadata: metadata
+    )
+    return EngineInspectionResult(
+      transcript: output.transcript,
+      validated: output.validated
+    )
+  }
+
+  /// Explicit Python engine archive inspection adapter retained for fallback,
+  /// repair manifests, and canary verification.
   func inspect() async throws -> EngineInspectionResult {
     let scratch = try scratchDirectory()
     let archive = try ValidationEngineArtifactLocator().locate()

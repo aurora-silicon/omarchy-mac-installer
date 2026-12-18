@@ -1,0 +1,1356 @@
+#if os(macOS)
+  import CoreFoundation
+  import Foundation
+
+  /// Read-only APFS container resize limits reported by
+  /// `diskutil apfs resizeContainer <container> limits -plist`.
+  ///
+  /// Preserves both `MinimumSizePreferred` (used for planning and admission)
+  /// and `MinimumSizeNoGuard` (used for live pre-mutation diagnostics).
+  public struct APFSResizeLimits: Equatable, Sendable {
+    public let minimumPreferredSizeBytes: UInt64
+    public let minimumNoGuardSizeBytes: UInt64?
+    public let currentSizeBytes: UInt64?
+    public let maximumSizeBytes: UInt64?
+
+    public init(
+      minimumPreferredSizeBytes: UInt64,
+      minimumNoGuardSizeBytes: UInt64? = nil,
+      currentSizeBytes: UInt64? = nil,
+      maximumSizeBytes: UInt64? = nil
+    ) {
+      self.minimumPreferredSizeBytes = minimumPreferredSizeBytes
+      self.minimumNoGuardSizeBytes = minimumNoGuardSizeBytes
+      self.currentSizeBytes = currentSizeBytes
+      self.maximumSizeBytes = maximumSizeBytes
+    }
+  }
+
+  /// One GPT partition on the target physical disk.
+  public struct StoragePartition: Equatable, Sendable {
+    public let identifier: String
+    public let uuid: String
+    public let contentType: String
+    public let offsetBytes: UInt64
+    public let sizeBytes: UInt64
+    public let volumeName: String
+
+    public init(
+      identifier: String,
+      uuid: String,
+      contentType: String,
+      offsetBytes: UInt64,
+      sizeBytes: UInt64,
+      volumeName: String = ""
+    ) {
+      self.identifier = identifier
+      self.uuid = uuid
+      self.contentType = contentType
+      self.offsetBytes = offsetBytes
+      self.sizeBytes = sizeBytes
+      self.volumeName = volumeName
+    }
+
+    public var endBytes: UInt64 {
+      offsetBytes + sizeBytes
+    }
+  }
+
+  /// Ordered GPT segments including synthesized unallocated gaps larger than
+  /// upstream `DiskUtil.FREE_THRESHOLD` (16 MiB).
+  public enum StorageDiskSegment: Equatable, Sendable {
+    case partition(StoragePartition)
+    case freeSpace(afterIdentifier: String, offsetBytes: UInt64, sizeBytes: UInt64)
+
+    public var offsetBytes: UInt64 {
+      switch self {
+      case .partition(let partition):
+        partition.offsetBytes
+      case .freeSpace(_, let offsetBytes, _):
+        offsetBytes
+      }
+    }
+
+    public var sizeBytes: UInt64 {
+      switch self {
+      case .partition(let partition):
+        partition.sizeBytes
+      case .freeSpace(_, _, let sizeBytes):
+        sizeBytes
+      }
+    }
+
+    public var endBytes: UInt64 {
+      offsetBytes + sizeBytes
+    }
+
+    public var isFreeSpace: Bool {
+      if case .freeSpace = self { true } else { false }
+    }
+  }
+
+  /// One APFS volume inside a container.
+  public struct StorageAPFSVolume: Equatable, Sendable {
+    public let identifier: String
+    public let uuid: String
+    public let name: String
+    public let roles: [String]
+    public let capacityInUseBytes: UInt64?
+    public let mountPoint: String?
+    public let volumeGroupUUID: String?
+
+    public init(
+      identifier: String,
+      uuid: String,
+      name: String,
+      roles: [String],
+      capacityInUseBytes: UInt64? = nil,
+      mountPoint: String? = nil,
+      volumeGroupUUID: String? = nil
+    ) {
+      self.identifier = identifier
+      self.uuid = uuid
+      self.name = name
+      self.roles = roles.sorted()
+      self.capacityInUseBytes = capacityInUseBytes
+      self.mountPoint = mountPoint
+      self.volumeGroupUUID = volumeGroupUUID
+    }
+  }
+
+  /// One APFS volume group linking a System and Data volume.
+  public struct StorageAPFSVolumeGroup: Equatable, Sendable {
+    public let uuid: String
+    public let systemVolumeIdentifier: String?
+    public let dataVolumeIdentifier: String?
+
+    public init(
+      uuid: String,
+      systemVolumeIdentifier: String?,
+      dataVolumeIdentifier: String?
+    ) {
+      self.uuid = uuid
+      self.systemVolumeIdentifier = systemVolumeIdentifier
+      self.dataVolumeIdentifier = dataVolumeIdentifier
+    }
+  }
+
+  /// One OS or macOS stub discovered inside an APFS container.
+  public struct StorageAPFSOSInstallation: Equatable, Sendable {
+    public let volumeGroupUUID: String
+    public let label: String
+    public let isStub: Bool
+    public let version: String?
+    public let systemVolumeIdentifier: String
+    public let dataVolumeIdentifier: String
+
+    public init(
+      volumeGroupUUID: String,
+      label: String,
+      isStub: Bool,
+      version: String?,
+      systemVolumeIdentifier: String,
+      dataVolumeIdentifier: String
+    ) {
+      self.volumeGroupUUID = volumeGroupUUID
+      self.label = label
+      self.isStub = isStub
+      self.version = version
+      self.systemVolumeIdentifier = systemVolumeIdentifier
+      self.dataVolumeIdentifier = dataVolumeIdentifier
+    }
+  }
+
+  /// One single-store APFS container backed by a partition on the target disk.
+  public struct StorageAPFSContainer: Equatable, Sendable {
+    public let containerReference: String
+    public let containerUUID: String
+    public let physicalStoreIdentifier: String
+    public let physicalStoreUUID: String
+    public let capacityCeilingBytes: UInt64
+    public let capacityFreeBytes: UInt64
+    public let volumes: [StorageAPFSVolume]
+    public let volumeGroups: [StorageAPFSVolumeGroup]
+    public let osInstallations: [StorageAPFSOSInstallation]
+    public let resizeLimits: APFSResizeLimits?
+
+    public init(
+      containerReference: String,
+      containerUUID: String,
+      physicalStoreIdentifier: String,
+      physicalStoreUUID: String,
+      capacityCeilingBytes: UInt64,
+      capacityFreeBytes: UInt64,
+      volumes: [StorageAPFSVolume],
+      volumeGroups: [StorageAPFSVolumeGroup] = [],
+      osInstallations: [StorageAPFSOSInstallation] = [],
+      resizeLimits: APFSResizeLimits? = nil
+    ) {
+      self.containerReference = containerReference
+      self.containerUUID = containerUUID
+      self.physicalStoreIdentifier = physicalStoreIdentifier
+      self.physicalStoreUUID = physicalStoreUUID
+      self.capacityCeilingBytes = capacityCeilingBytes
+      self.capacityFreeBytes = capacityFreeBytes
+      self.volumes = volumes
+      self.volumeGroups = volumeGroups
+      self.osInstallations = osInstallations
+      self.resizeLimits = resizeLimits
+    }
+  }
+
+  /// One complete 4-partition Omarchy installation recognized for install
+  /// planning (`replace` candidate parity with `omarchy_planner.py`).
+  public struct RecognizedExistingInstall: Equatable, Sendable {
+    public let stubPartition: StoragePartition
+    public let espPartition: StoragePartition
+    public let bootPartition: StoragePartition
+    public let rootPartition: StoragePartition
+    public let volumeGroupUUID: String
+    public let label: String
+    public let absorbedStartOffsetBytes: UInt64
+    public let absorbedEndOffsetBytes: UInt64
+
+    public var members: [StoragePartition] {
+      [stubPartition, espPartition, bootPartition, rootPartition]
+    }
+  }
+
+  /// Install-time recognition view derived from `StorageTopology`.
+  ///
+  /// Distinct from `RemovalLayout.recognize(...)`: install planning recognizes
+  /// complete 4-partition installs for `replace` candidates and surfaces
+  /// trapped containers, bare stubs, or partial remnants without assuming
+  /// removal's stricter proof and journal policies.
+  public enum StorageInstallRecognition: Equatable, Sendable {
+    case clean
+    case trappedContainer(trappedBytes: UInt64, topology: MacOSTrappedTopology)
+    case completeInstalls([RecognizedExistingInstall])
+    case bareStub(partition: StoragePartition, volumeName: String)
+    case partialInstall(partitions: [StoragePartition])
+  }
+
+  /// Unified read-only snapshot of the internal disk, GPT partitions, APFS
+  /// containers, resize limits, and optional snapshot constraints captured in a
+  /// single probe pass.
+  public struct StorageTopology: Equatable, Sendable {
+    public static let freeSpaceThresholdBytes: UInt64 = 16 * 1024 * 1024
+    public static let gptHeaderReserveBytes: UInt64 = 40 * 512
+    public static let gptBackupReserveBytes: UInt64 = 34 * 512
+    public static let gptUsableEndAlignmentBytes: UInt64 = 4_096
+    public static let replaceESPLabel = "EFI - OMARC"
+    public static let linuxFilesystemType = "Linux Filesystem"
+    public static let stubSizeRanges: [ClosedRange<UInt64>] = [
+      2_300_000_000...2_700_000_000,
+      5_800_000_000...6_200_000_000,
+    ]
+    public static let stubMaximumSystemUsageBytes: UInt64 = 1_000_000_000
+
+    public let diskIdentifier: String
+    public let deviceTreePath: String
+    public let diskSizeBytes: UInt64
+    public let contentScheme: String
+    public let isInternal: Bool
+    public let isPhysical: Bool
+    public let fileVaultEnabled: Bool
+    public let macOSContainerIdentifier: String
+    public let macOSContainerUUID: String
+    public let macOSPhysicalStoreIdentifier: String
+    public let macOSPhysicalStoreUUID: String
+    public let macOSContainerSizeBytes: UInt64
+    public let macOSContainerCeilingBytes: UInt64
+    public let macOSContainerFreeBytes: UInt64
+    public let macOSPhysicalStoreSizeBytes: UInt64
+    public let macOSResizeLimits: APFSResizeLimits
+    public let partitions: [StoragePartition]
+    public let containers: [StorageAPFSContainer]
+    public let snapshotConstraint: APFSSnapshotConstraint?
+
+    public init(
+      diskIdentifier: String,
+      deviceTreePath: String = "",
+      diskSizeBytes: UInt64,
+      contentScheme: String = "GUID_partition_scheme",
+      isInternal: Bool,
+      isPhysical: Bool = true,
+      fileVaultEnabled: Bool,
+      macOSContainerIdentifier: String,
+      macOSContainerUUID: String,
+      macOSPhysicalStoreIdentifier: String,
+      macOSPhysicalStoreUUID: String,
+      macOSContainerSizeBytes: UInt64,
+      macOSContainerCeilingBytes: UInt64,
+      macOSContainerFreeBytes: UInt64,
+      macOSPhysicalStoreSizeBytes: UInt64,
+      macOSResizeLimits: APFSResizeLimits,
+      partitions: [StoragePartition],
+      containers: [StorageAPFSContainer],
+      snapshotConstraint: APFSSnapshotConstraint? = nil
+    ) {
+      self.diskIdentifier = diskIdentifier
+      self.deviceTreePath = deviceTreePath
+      self.diskSizeBytes = diskSizeBytes
+      self.contentScheme = contentScheme
+      self.isInternal = isInternal
+      self.isPhysical = isPhysical
+      self.fileVaultEnabled = fileVaultEnabled
+      self.macOSContainerIdentifier = macOSContainerIdentifier
+      self.macOSContainerUUID = macOSContainerUUID
+      self.macOSPhysicalStoreIdentifier = macOSPhysicalStoreIdentifier
+      self.macOSPhysicalStoreUUID = macOSPhysicalStoreUUID
+      self.macOSContainerSizeBytes = macOSContainerSizeBytes
+      self.macOSContainerCeilingBytes = macOSContainerCeilingBytes
+      self.macOSContainerFreeBytes = macOSContainerFreeBytes
+      self.macOSPhysicalStoreSizeBytes = macOSPhysicalStoreSizeBytes
+      self.macOSResizeLimits = macOSResizeLimits
+      self.partitions = partitions.sorted { $0.offsetBytes < $1.offsetBytes }
+      self.containers = containers
+      self.snapshotConstraint = snapshotConstraint
+    }
+
+    public var isGPT: Bool {
+      contentScheme == "GUID_partition_scheme"
+    }
+
+    public var trappedContainerBytes: UInt64 {
+      macOSPhysicalStoreSizeBytes > macOSContainerCeilingBytes
+        ? macOSPhysicalStoreSizeBytes - macOSContainerCeilingBytes : 0
+    }
+
+    public var macOSContainer: StorageAPFSContainer? {
+      containers.first { $0.physicalStoreIdentifier == macOSPhysicalStoreIdentifier }
+    }
+
+    public func container(forPhysicalStore identifier: String) -> StorageAPFSContainer? {
+      containers.first { $0.physicalStoreIdentifier == identifier }
+    }
+
+    /// Projection to the existing `APFSStorageInspection` value type without
+    /// running any additional `diskutil` calls.
+    public var apfsStorageInspection: APFSStorageInspection {
+      APFSStorageInspection(
+        containerIdentifier: macOSContainerIdentifier,
+        physicalStoreIdentifier: macOSPhysicalStoreIdentifier,
+        isInternal: isInternal,
+        containerSizeBytes: macOSContainerSizeBytes,
+        containerFreeBytes: macOSContainerFreeBytes,
+        minimumPreferredSizeBytes: macOSResizeLimits.minimumPreferredSizeBytes,
+        physicalStoreSizeBytes: macOSPhysicalStoreSizeBytes,
+        containerCeilingBytes: macOSContainerCeilingBytes
+      )
+    }
+
+    /// Computes the trapped-container partition topology directly from the
+    /// already-captured GPT layout, matching `AppleSiliconHostInspector.trappedTopology`.
+    public var trappedTopology: MacOSTrappedTopology {
+      guard isInternal, isPhysical, isGPT, !partitions.isEmpty else {
+        return .unreadable
+      }
+      guard
+        let macOSIndex = partitions.firstIndex(where: {
+          $0.identifier == macOSPhysicalStoreIdentifier && $0.contentType == "Apple_APFS"
+        }),
+        let recoveryIndex = partitions.lastIndex(where: {
+          $0.contentType == "Apple_APFS_Recovery"
+        })
+      else {
+        return .unexpectedLayout
+      }
+      if recoveryIndex > macOSIndex + 1 {
+        return .middlePartitionsPresent
+      }
+      guard partitions.count == 3,
+        macOSIndex == 1,
+        recoveryIndex == 2,
+        partitions[0].contentType == "Apple_APFS_ISC"
+      else {
+        return .unexpectedLayout
+      }
+      let macOS = partitions[1]
+      let recovery = partitions[2]
+      guard !macOS.offsetBytes.addingReportingOverflow(macOS.sizeBytes).overflow,
+        recovery.offsetBytes >= macOS.endBytes
+      else {
+        return .unreadable
+      }
+      return .directToRecovery(trailingFreeBytes: recovery.offsetBytes - macOS.endBytes)
+    }
+
+    /// Usable GPT byte range matching upstream `DiskUtil.get_disk_usable_range`.
+    public var usableGPTRange: (start: UInt64, end: UInt64)? {
+      guard diskSizeBytes > Self.gptHeaderReserveBytes + Self.gptBackupReserveBytes else {
+        return nil
+      }
+      let rawEnd = diskSizeBytes - Self.gptBackupReserveBytes
+      let alignedEnd = rawEnd - (rawEnd % Self.gptUsableEndAlignmentBytes)
+      guard alignedEnd > Self.gptHeaderReserveBytes else {
+        return nil
+      }
+      return (Self.gptHeaderReserveBytes, alignedEnd)
+    }
+
+    /// Ordered partitions interleaved with synthesized free-space gaps strictly
+    /// greater than `freeSpaceThresholdBytes` (16 MiB), matching
+    /// upstream `DiskUtil.get_partitions`.
+    public var diskSegments: [StorageDiskSegment] {
+      guard let range = usableGPTRange else {
+        return partitions.map { .partition($0) }
+      }
+      var segments = [StorageDiskSegment]()
+      var cursor = range.start
+      var previousIdentifier = diskIdentifier
+      for partition in partitions {
+        if partition.offsetBytes > cursor,
+          partition.offsetBytes - cursor > Self.freeSpaceThresholdBytes
+        {
+          segments.append(
+            .freeSpace(
+              afterIdentifier: previousIdentifier,
+              offsetBytes: cursor,
+              sizeBytes: partition.offsetBytes - cursor
+            )
+          )
+        }
+        segments.append(.partition(partition))
+        previousIdentifier = partition.identifier
+        cursor = partition.endBytes
+      }
+      if range.end > cursor,
+        range.end - cursor > Self.freeSpaceThresholdBytes
+      {
+        segments.append(
+          .freeSpace(
+            afterIdentifier: previousIdentifier,
+            offsetBytes: cursor,
+            sizeBytes: range.end - cursor
+          )
+        )
+      }
+      return segments
+    }
+
+    /// Recognizes complete 4-partition installs matching
+    /// `omarchy_planner.py:collect_existing_installs`.
+    public func completeExistingInstalls(
+      osLabel: String = "Omarchy"
+    ) -> [RecognizedExistingInstall] {
+      guard !osLabel.isEmpty else {
+        return []
+      }
+      let segments = diskSegments
+      var installs = [RecognizedExistingInstall]()
+      for index in segments.indices {
+        guard case .partition(let part) = segments[index],
+          part.contentType.hasPrefix("Apple_APFS"),
+          part.contentType != "Apple_APFS_Recovery",
+          part.contentType != "Apple_APFS_ISC",
+          let container = container(forPhysicalStore: part.identifier)
+        else {
+          continue
+        }
+        let matchingStubs = container.osInstallations.filter {
+          $0.isStub && $0.label == osLabel
+        }
+        guard matchingStubs.count == 1 else {
+          continue
+        }
+        guard index + 4 <= segments.count else {
+          continue
+        }
+        guard case .partition(let esp) = segments[index + 1],
+          case .partition(let boot) = segments[index + 2],
+          case .partition(let root) = segments[index + 3]
+        else {
+          continue
+        }
+        guard esp.volumeName == Self.replaceESPLabel,
+          boot.contentType == Self.linuxFilesystemType,
+          root.contentType == Self.linuxFilesystemType,
+          !part.uuid.isEmpty, !esp.uuid.isEmpty, !boot.uuid.isEmpty, !root.uuid.isEmpty
+        else {
+          continue
+        }
+        var start = part.offsetBytes
+        if index > 0, case .freeSpace(_, let prevOffset, _) = segments[index - 1] {
+          start = prevOffset
+        }
+        var end = root.endBytes
+        if index + 4 < segments.count,
+          case .freeSpace(_, let nextOffset, let nextSize) = segments[index + 4]
+        {
+          end = nextOffset + nextSize
+        }
+        installs.append(
+          RecognizedExistingInstall(
+            stubPartition: part,
+            espPartition: esp,
+            bootPartition: boot,
+            rootPartition: root,
+            volumeGroupUUID: matchingStubs[0].volumeGroupUUID,
+            label: osLabel,
+            absorbedStartOffsetBytes: start,
+            absorbedEndOffsetBytes: end
+          )
+        )
+      }
+      return installs
+    }
+
+    /// Install-policy recognition distinguishing clean disks, trapped
+    /// containers, complete installs, bare stubs, and partial remnants.
+    public func recognizeForInstall(
+      osLabel: String = "Omarchy"
+    ) -> StorageInstallRecognition {
+      if trappedContainerBytes > 0 {
+        return .trappedContainer(
+          trappedBytes: trappedContainerBytes,
+          topology: trappedTopology
+        )
+      }
+      let complete = completeExistingInstalls(osLabel: osLabel)
+      if !complete.isEmpty {
+        return .completeInstalls(complete)
+      }
+      guard partitions.count >= 3,
+        partitions[0].contentType == "Apple_APFS_ISC",
+        partitions[1].identifier == macOSPhysicalStoreIdentifier,
+        partitions[1].contentType == "Apple_APFS",
+        partitions[partitions.count - 1].contentType == "Apple_APFS_Recovery"
+      else {
+        return .clean
+      }
+      let middle = Array(partitions[2..<(partitions.count - 1)])
+      guard !middle.isEmpty else {
+        return .clean
+      }
+      if middle.count == 1,
+        let bareVolumeName = bareStubVolumeName(for: middle[0], expectedLabel: osLabel)
+      {
+        return .bareStub(partition: middle[0], volumeName: bareVolumeName)
+      }
+      let hasPartialMarkers = middle.contains { partition in
+        if partition.contentType == "EFI" || partition.contentType == Self.linuxFilesystemType {
+          return true
+        }
+        if let container = container(forPhysicalStore: partition.identifier) {
+          if container.osInstallations.contains(where: { $0.isStub }) {
+            return true
+          }
+          if bareStubVolumeName(for: partition, expectedLabel: osLabel) != nil {
+            return true
+          }
+        }
+        return false
+      }
+      if hasPartialMarkers {
+        return .partialInstall(partitions: middle)
+      }
+      return .clean
+    }
+
+    /// Lossless bridge into `OmarchyRemovalRecognition`'s strict removal policy
+    /// (`RemovalLayout.recognize(...)`), keeping removal proof and journal
+    /// requirements cleanly separated from install planning.
+    func removalSnapshot() -> RemovalSnapshot? {
+      guard isInternal, isPhysical, isGPT, !partitions.isEmpty,
+        !macOSPhysicalStoreUUID.isEmpty, !macOSContainerUUID.isEmpty
+      else {
+        return nil
+      }
+      let removalPartitions = partitions.map {
+        RemovalPartition(
+          identifier: $0.identifier,
+          uuid: $0.uuid,
+          type: $0.contentType,
+          offset: $0.offsetBytes,
+          size: $0.sizeBytes,
+          name: $0.volumeName
+        )
+      }
+      let removalContainers = containers.map { container in
+        RemovalContainer(
+          uuid: container.containerUUID,
+          storeUUID: container.physicalStoreUUID,
+          volumes: container.volumes.map { volume in
+            RemovalVolume(
+              uuid: volume.uuid,
+              name: volume.name,
+              roles: volume.roles,
+              group: volume.volumeGroupUUID,
+              identifier: volume.identifier
+            )
+          }.sorted { $0.uuid < $1.uuid }
+        )
+      }.sorted { $0.uuid < $1.uuid }
+      return RemovalSnapshot(
+        disk: diskIdentifier,
+        devicePath: deviceTreePath,
+        diskSize: diskSizeBytes,
+        macOSStoreUUID: macOSPhysicalStoreUUID,
+        macOSContainerUUID: macOSContainerUUID,
+        partitions: removalPartitions,
+        containers: removalContainers,
+        macOSContainerCeiling: macOSContainerCeilingBytes,
+        macOSContainerFree: macOSContainerFreeBytes
+      )
+    }
+
+    private func bareStubVolumeName(
+      for partition: StoragePartition,
+      expectedLabel: String
+    ) -> String? {
+      guard partition.contentType == "Apple_APFS",
+        Self.stubSizeRanges.contains(where: { $0.contains(partition.sizeBytes) }),
+        let container = container(forPhysicalStore: partition.identifier),
+        container.volumes.count == 1
+      else {
+        return nil
+      }
+      let volume = container.volumes[0]
+      guard volume.roles.isEmpty,
+        volume.volumeGroupUUID == nil,
+        volume.name == expectedLabel
+      else {
+        return nil
+      }
+      return volume.name
+    }
+  }
+
+  /// Fixed read-only `diskutil` commands allowed for `StorageTopologyProbe`.
+  enum StorageTopologyCommand: Equatable, Sendable {
+    case rootDiskInfo
+    case internalPhysicalDisks
+    case diskInfo(APFSContainerIdentifier)
+    case partitionInfo(APFSVolumeIdentifier)
+    case apfsListAll
+    case apfsListVolumeGroupsAll
+    case apfsResizeLimits(APFSContainerIdentifier)
+    case apfsListSnapshots(APFSVolumeIdentifier)
+
+    var arguments: [String] {
+      switch self {
+      case .rootDiskInfo:
+        ["info", "-plist", "/"]
+      case .internalPhysicalDisks:
+        ["list", "-plist", "internal", "physical"]
+      case .diskInfo(let disk):
+        ["info", "-plist", disk.rawValue]
+      case .partitionInfo(let partition):
+        ["info", "-plist", partition.rawValue]
+      case .apfsListAll:
+        ["apfs", "list", "-plist"]
+      case .apfsListVolumeGroupsAll:
+        ["apfs", "listVolumeGroups", "-plist"]
+      case .apfsResizeLimits(let container):
+        ["apfs", "resizeContainer", container.rawValue, "limits", "-plist"]
+      case .apfsListSnapshots(let volume):
+        ["apfs", "listSnapshots", volume.rawValue, "-plist"]
+      }
+    }
+
+    var auditName: String {
+      switch self {
+      case .rootDiskInfo:
+        "diskutil-info-root"
+      case .internalPhysicalDisks:
+        "diskutil-list-internal-physical"
+      case .diskInfo:
+        "diskutil-info-disk"
+      case .partitionInfo:
+        "diskutil-info-partition"
+      case .apfsListAll:
+        "diskutil-apfs-list-all"
+      case .apfsListVolumeGroupsAll:
+        "diskutil-apfs-list-volume-groups"
+      case .apfsResizeLimits:
+        "diskutil-apfs-resize-limits"
+      case .apfsListSnapshots:
+        "diskutil-apfs-list-snapshots"
+      }
+    }
+  }
+
+  protocol StorageTopologyCommandRunning: Sendable {
+    func run(_ command: StorageTopologyCommand) throws -> Data
+  }
+
+  struct FoundationStorageTopologyCommandRunner: StorageTopologyCommandRunning {
+    let timeout: TimeInterval
+
+    init(timeout: TimeInterval = FoundationReadOnlyMacCommandRunner.defaultTimeout) {
+      self.timeout = timeout
+    }
+
+    func run(_ command: StorageTopologyCommand) throws -> Data {
+      do {
+        return try BoundedProcessRunner.run(
+          executable: "/usr/sbin/diskutil",
+          arguments: command.arguments,
+          timeout: timeout
+        )
+      } catch BoundedProcessError.timedOut(let limit) {
+        throw AppleSiliconHostInspectionError.commandTimedOut(command.auditName, limit)
+      } catch BoundedProcessError.nonZeroExit(let status, _) {
+        throw AppleSiliconHostInspectionError.commandFailed(command.auditName, status)
+      } catch {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(command.auditName)
+      }
+    }
+  }
+
+  /// Optional read-only check on already-mounted APFS System volumes so live
+  /// probing can verify `/Library` and `SystemVersion.plist` without ever
+  /// mounting unmounted volumes.
+  protocol MountedSystemVolumeInspecting: Sendable {
+    func hasLibraryDirectory(atMountPoint mountPoint: String) -> Bool
+    func productVersion(atMountPoint mountPoint: String) -> String?
+  }
+
+  struct FoundationMountedSystemVolumeInspector: MountedSystemVolumeInspecting {
+    func hasLibraryDirectory(atMountPoint mountPoint: String) -> Bool {
+      let path = URL(fileURLWithPath: mountPoint, isDirectory: true)
+        .appendingPathComponent("Library", isDirectory: true).path
+      return FileManager.default.fileExists(atPath: path)
+    }
+
+    func productVersion(atMountPoint mountPoint: String) -> String? {
+      let base = URL(fileURLWithPath: mountPoint, isDirectory: true)
+        .appendingPathComponent("System/Library/CoreServices", isDirectory: true)
+      for name in ["SystemVersion.plist", "SystemVersion-disabled.plist"] {
+        let url = base.appendingPathComponent(name, isDirectory: false)
+        if let data = try? Data(contentsOf: url),
+          let plist = try? PropertyListSerialization.propertyList(from: data, format: nil)
+            as? [String: Any],
+          let version = plist["ProductVersion"] as? String,
+          !version.isEmpty
+        {
+          return version
+        }
+      }
+      return nil
+    }
+  }
+
+  /// Captures the complete internal disk, GPT partition map, APFS containers,
+  /// volume groups, resize limits (`MinimumSizePreferred` + `MinimumSizeNoGuard`),
+  /// and optional APFS snapshot constraints in a single read-only pass.
+  public struct StorageTopologyProbe: Sendable {
+    private let commands: any StorageTopologyCommandRunning
+    private let mountedVolumes: any MountedSystemVolumeInspecting
+    private let operatingSystemVersion: @Sendable () -> String
+
+    public init() {
+      commands = FoundationStorageTopologyCommandRunner()
+      mountedVolumes = FoundationMountedSystemVolumeInspector()
+      operatingSystemVersion = {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        if version.patchVersion > 0 {
+          return "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+        }
+        return "\(version.majorVersion).\(version.minorVersion)"
+      }
+    }
+
+    init(
+      commands: any StorageTopologyCommandRunning,
+      mountedVolumes: any MountedSystemVolumeInspecting = FoundationMountedSystemVolumeInspector(),
+      operatingSystemVersion: @escaping @Sendable () -> String = { "15.6" }
+    ) {
+      self.commands = commands
+      self.mountedVolumes = mountedVolumes
+      self.operatingSystemVersion = operatingSystemVersion
+    }
+
+    public func probe(includeSnapshots: Bool = false) throws -> StorageTopology {
+      let root = try propertyList(
+        try commands.run(.rootDiskInfo),
+        command: "diskutil-info-root"
+      )
+      let containerName = try string("APFSContainerReference", in: root)
+      guard let rootContainerID = APFSContainerIdentifier(containerName) else {
+        throw AppleSiliconHostInspectionError.unsafeContainerIdentifier(containerName)
+      }
+      guard let stores = root["APFSPhysicalStores"] as? [[String: Any]],
+        stores.count == 1,
+        let physicalStoreName = stores[0]["APFSPhysicalStore"] as? String,
+        let physicalStoreID = APFSVolumeIdentifier(physicalStoreName)
+      else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(
+          "diskutil-info-root.APFSPhysicalStores"
+        )
+      }
+
+      let isInternal = try boolean("Internal", in: root)
+      let fileVault = try boolean("FileVault", in: root)
+      let rootContainerSize = try unsignedInteger("APFSContainerSize", in: root)
+      let rootContainerFree = try unsignedInteger("APFSContainerFree", in: root)
+
+      let rootLimitsPlist = try propertyList(
+        try commands.run(.apfsResizeLimits(rootContainerID)),
+        command: "diskutil-apfs-resize-limits"
+      )
+      let rootLimits = try parseResizeLimits(rootLimitsPlist)
+
+      let apfsListPlist = try propertyList(
+        try commands.run(.apfsListAll),
+        command: "diskutil-apfs-list-all"
+      )
+      guard let rawContainers = apfsListPlist["Containers"] as? [[String: Any]] else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(
+          "diskutil-apfs-list-all.Containers"
+        )
+      }
+      guard
+        let rawRootContainer = rawContainers.first(where: {
+          ($0["ContainerReference"] as? String) == rootContainerID.rawValue
+        })
+      else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(
+          "diskutil-apfs-list-all.RootContainer"
+        )
+      }
+      let rootContainerUUID = try string("APFSContainerUUID", in: rawRootContainer)
+      let rootContainerCeiling = try unsignedInteger("CapacityCeiling", in: rawRootContainer)
+
+      let physicalStoreInfo = try propertyList(
+        try commands.run(.partitionInfo(physicalStoreID)),
+        command: "diskutil-info-partition"
+      )
+      let physicalStoreSize = try unsignedInteger("Size", in: physicalStoreInfo)
+      let physicalStoreUUID = (physicalStoreInfo["DiskUUID"] as? String) ?? ""
+      let parentWholeDisk = try string("ParentWholeDisk", in: physicalStoreInfo)
+      guard let parentDiskID = APFSContainerIdentifier(parentWholeDisk) else {
+        throw AppleSiliconHostInspectionError.unsafeContainerIdentifier(parentWholeDisk)
+      }
+
+      let isTrapped = physicalStoreSize > rootContainerCeiling
+      let maxAllowedMinimum =
+        isTrapped ? max(rootContainerSize, physicalStoreSize) : rootContainerSize
+      guard rootContainerSize > 0, rootContainerCeiling > 0, physicalStoreSize > 0,
+        physicalStoreSize >= rootContainerCeiling,
+        rootContainerFree <= rootContainerSize,
+        rootLimits.minimumPreferredSizeBytes <= maxAllowedMinimum
+      else {
+        throw AppleSiliconHostInspectionError.unsupportedStorage(
+          "invalid-apfs-size-relationship"
+        )
+      }
+
+      let volumeGroupsPlist = try propertyList(
+        try commands.run(.apfsListVolumeGroupsAll),
+        command: "diskutil-apfs-list-volume-groups"
+      )
+      let volumeGroupMap = parseVolumeGroups(volumeGroupsPlist)
+
+      if !isInternal {
+        let rootContainer = try buildContainer(
+          from: rawRootContainer,
+          storeIdentifier: physicalStoreName,
+          storeUUID: physicalStoreUUID,
+          partitionSize: physicalStoreSize,
+          isBootedMacOS: true,
+          volumeGroupsByContainer: volumeGroupMap,
+          resizeLimits: rootLimits
+        )
+        return StorageTopology(
+          diskIdentifier: parentWholeDisk,
+          deviceTreePath: (physicalStoreInfo["DeviceTreePath"] as? String) ?? "",
+          diskSizeBytes: physicalStoreSize,
+          contentScheme: "GUID_partition_scheme",
+          isInternal: false,
+          isPhysical: false,
+          fileVaultEnabled: fileVault,
+          macOSContainerIdentifier: rootContainerID.rawValue,
+          macOSContainerUUID: rootContainerUUID,
+          macOSPhysicalStoreIdentifier: physicalStoreName,
+          macOSPhysicalStoreUUID: physicalStoreUUID,
+          macOSContainerSizeBytes: rootContainerSize,
+          macOSContainerCeilingBytes: rootContainerCeiling,
+          macOSContainerFreeBytes: rootContainerFree,
+          macOSPhysicalStoreSizeBytes: physicalStoreSize,
+          macOSResizeLimits: rootLimits,
+          partitions: [],
+          containers: [rootContainer],
+          snapshotConstraint: nil
+        )
+      }
+
+      let internalList = try propertyList(
+        try commands.run(.internalPhysicalDisks),
+        command: "diskutil-list-internal-physical"
+      )
+      guard let allDisks = internalList["AllDisksAndPartitions"] as? [[String: Any]] else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(
+          "diskutil-list-internal-physical.AllDisksAndPartitions"
+        )
+      }
+      let matchingDisks = allDisks.filter {
+        ($0["DeviceIdentifier"] as? String) == parentWholeDisk
+      }
+      guard matchingDisks.count == 1 else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(
+          "diskutil-list-internal-physical.Disk"
+        )
+      }
+      let diskEntry = matchingDisks[0]
+      let diskInfo = try propertyList(
+        try commands.run(.diskInfo(parentDiskID)),
+        command: "diskutil-info-disk"
+      )
+      let diskInternal = try boolean("Internal", in: diskInfo)
+      let wholeDisk = try boolean("WholeDisk", in: diskInfo)
+      let virtualOrPhysical = (diskInfo["VirtualOrPhysical"] as? String) ?? ""
+      guard diskInternal, wholeDisk, ["Physical", "Unknown"].contains(virtualOrPhysical) else {
+        throw AppleSiliconHostInspectionError.unsupportedStorage("non-physical-system-disk")
+      }
+      let contentScheme = try string("Content", in: diskEntry)
+      let diskSizeBytes = try unsignedInteger("Size", in: diskEntry)
+      let deviceTreePath = (diskInfo["DeviceTreePath"] as? String) ?? ""
+      let rawPartitions = (diskEntry["Partitions"] as? [[String: Any]]) ?? []
+      guard rawPartitions.count <= 32 else {
+        throw AppleSiliconHostInspectionError.unsupportedStorage("too-many-partitions")
+      }
+
+      var partitions = [StoragePartition]()
+      for rawPartition in rawPartitions {
+        let partName = try string("DeviceIdentifier", in: rawPartition)
+        guard let partID = APFSVolumeIdentifier(partName) else {
+          throw AppleSiliconHostInspectionError.invalidCommandResponse(
+            "diskutil-partition-identifier"
+          )
+        }
+        let info: [String: Any]
+        if partName == physicalStoreName {
+          info = physicalStoreInfo
+        } else {
+          info = try propertyList(
+            try commands.run(.partitionInfo(partID)),
+            command: "diskutil-info-partition"
+          )
+        }
+        guard (info["ParentWholeDisk"] as? String) == parentWholeDisk else {
+          throw AppleSiliconHostInspectionError.invalidCommandResponse(
+            "diskutil-partition-parent"
+          )
+        }
+        let offset = try unsignedInteger("PartitionMapPartitionOffset", in: info)
+        let size = try unsignedInteger("Size", in: info)
+        guard size > 0, !offset.addingReportingOverflow(size).overflow else {
+          throw AppleSiliconHostInspectionError.unsupportedStorage("invalid-partition-extent")
+        }
+        partitions.append(
+          StoragePartition(
+            identifier: partName,
+            uuid: (info["DiskUUID"] as? String) ?? "",
+            contentType: try string("Content", in: info),
+            offsetBytes: offset,
+            sizeBytes: size,
+            volumeName: (info["VolumeName"] as? String) ?? ""
+          )
+        )
+      }
+      partitions.sort { $0.offsetBytes < $1.offsetBytes }
+      guard zip(partitions, partitions.dropFirst()).allSatisfy({ $0.endBytes <= $1.offsetBytes }),
+        partitions.last.map({ $0.endBytes <= diskSizeBytes }) ?? true
+      else {
+        throw AppleSiliconHostInspectionError.unsupportedStorage("overlapping-partitions")
+      }
+
+      let isEdu128GB = diskSizeBytes < 150 * 1024 * 1024 * 1024
+      var containers = [StorageAPFSContainer]()
+      for raw in rawContainers {
+        guard let physicalStores = raw["PhysicalStores"] as? [[String: Any]] else {
+          continue
+        }
+        let matched = physicalStores.compactMap { entry in
+          partitions.first { $0.identifier == (entry["DeviceIdentifier"] as? String) }
+        }
+        guard matched.count == 1, physicalStores.count == 1 else {
+          continue
+        }
+        let partition = matched[0]
+        let isBootedMacOS = partition.identifier == physicalStoreName
+        var container = try buildContainer(
+          from: raw,
+          storeIdentifier: partition.identifier,
+          storeUUID: partition.uuid,
+          partitionSize: partition.sizeBytes,
+          isBootedMacOS: isBootedMacOS,
+          volumeGroupsByContainer: volumeGroupMap,
+          resizeLimits: isBootedMacOS ? rootLimits : nil
+        )
+        // Probe resize limits for additional resizable APFS containers once
+        // (matching `main.py:can_resize` + `omarchy_runtime.py:182-190`), while
+        // reusing `rootLimits` for the booted macOS container without re-probing.
+        if !isBootedMacOS,
+          partition.contentType == "Apple_APFS",
+          contentScheme == "GUID_partition_scheme",
+          Self.needsResizeLimitsProbe(container: container, isEdu128GB: isEdu128GB)
+        {
+          guard let containerID = APFSContainerIdentifier(container.containerReference) else {
+            throw AppleSiliconHostInspectionError.unsafeContainerIdentifier(
+              container.containerReference
+            )
+          }
+          let limitsData = try commands.run(.apfsResizeLimits(containerID))
+          let limitsPlist = try propertyList(
+            limitsData,
+            command: "diskutil-apfs-resize-limits"
+          )
+          let limits = try parseResizeLimits(limitsPlist)
+          container = StorageAPFSContainer(
+            containerReference: container.containerReference,
+            containerUUID: container.containerUUID,
+            physicalStoreIdentifier: container.physicalStoreIdentifier,
+            physicalStoreUUID: container.physicalStoreUUID,
+            capacityCeilingBytes: container.capacityCeilingBytes,
+            capacityFreeBytes: container.capacityFreeBytes,
+            volumes: container.volumes,
+            volumeGroups: container.volumeGroups,
+            osInstallations: container.osInstallations,
+            resizeLimits: limits
+          )
+        }
+        containers.append(container)
+      }
+
+      let snapshotConstraint: APFSSnapshotConstraint?
+      if includeSnapshots,
+        let macOSContainer = containers.first(where: {
+          $0.physicalStoreIdentifier == physicalStoreName
+        })
+      {
+        snapshotConstraint = probeSnapshotConstraint(volumes: macOSContainer.volumes)
+      } else {
+        snapshotConstraint = nil
+      }
+
+      return StorageTopology(
+        diskIdentifier: parentWholeDisk,
+        deviceTreePath: deviceTreePath,
+        diskSizeBytes: diskSizeBytes,
+        contentScheme: contentScheme,
+        isInternal: true,
+        isPhysical: true,
+        fileVaultEnabled: fileVault,
+        macOSContainerIdentifier: rootContainerID.rawValue,
+        macOSContainerUUID: rootContainerUUID,
+        macOSPhysicalStoreIdentifier: physicalStoreName,
+        macOSPhysicalStoreUUID: physicalStoreUUID,
+        macOSContainerSizeBytes: rootContainerSize,
+        macOSContainerCeilingBytes: rootContainerCeiling,
+        macOSContainerFreeBytes: rootContainerFree,
+        macOSPhysicalStoreSizeBytes: physicalStoreSize,
+        macOSResizeLimits: rootLimits,
+        partitions: partitions,
+        containers: containers,
+        snapshotConstraint: snapshotConstraint
+      )
+    }
+
+    /// Probes APFS shrink-limiting snapshots using the already-discovered
+    /// volume list on `topology`, avoiding a redundant `diskutil apfs list`.
+    public func snapshotConstraint(in topology: StorageTopology) -> APFSSnapshotConstraint? {
+      if let cached = topology.snapshotConstraint {
+        return cached
+      }
+      guard topology.isInternal, let container = topology.macOSContainer else {
+        return nil
+      }
+      return probeSnapshotConstraint(volumes: container.volumes)
+    }
+
+    static func needsResizeLimitsProbe(
+      container: StorageAPFSContainer,
+      isEdu128GB: Bool
+    ) -> Bool {
+      let hasNonStubOS = container.osInstallations.contains { $0.version != nil && !$0.isStub }
+      if hasNonStubOS {
+        return true
+      }
+      let hasAnyOS = container.osInstallations.contains { $0.version != nil }
+      let minFree: UInt64 = (hasAnyOS && !isEdu128GB) ? 38_000_000_000 : 1_000_000_000
+      return container.capacityFreeBytes > minFree + 500_000_000
+    }
+
+    private func probeSnapshotConstraint(
+      volumes: [StorageAPFSVolume]
+    ) -> APFSSnapshotConstraint? {
+      var constraint: APFSSnapshotConstraint?
+      for volume in volumes {
+        guard let identifier = APFSVolumeIdentifier(volume.identifier),
+          let data = try? commands.run(.apfsListSnapshots(identifier)),
+          let listing = try? PropertyListSerialization.propertyList(
+            from: data, options: [], format: nil
+          ) as? [String: Any],
+          let snapshots = listing["Snapshots"] as? [[String: Any]]
+        else {
+          continue
+        }
+        for snapshot in snapshots {
+          guard let limiting = snapshot["LimitingContainerShrink"] as? NSNumber,
+            CFGetTypeID(limiting) == CFBooleanGetTypeID(),
+            limiting.boolValue
+          else {
+            continue
+          }
+          if let name = snapshot["SnapshotName"] as? String,
+            name.hasPrefix("com.apple.TimeMachine."),
+            name.hasSuffix(".local")
+          {
+            return .timeMachine
+          }
+          constraint = .other
+        }
+      }
+      return constraint
+    }
+
+    private func buildContainer(
+      from raw: [String: Any],
+      storeIdentifier: String,
+      storeUUID: String,
+      partitionSize: UInt64,
+      isBootedMacOS: Bool,
+      volumeGroupsByContainer: [String: [ParsedVolumeGroup]],
+      resizeLimits: APFSResizeLimits?
+    ) throws -> StorageAPFSContainer {
+      let containerRef = try string("ContainerReference", in: raw)
+      let containerUUID = try string("APFSContainerUUID", in: raw)
+      let ceiling = try unsignedInteger("CapacityCeiling", in: raw)
+      let free = try unsignedInteger("CapacityFree", in: raw)
+      let rawVolumes = (raw["Volumes"] as? [[String: Any]]) ?? []
+      let parsedGroups =
+        volumeGroupsByContainer[containerRef] ?? volumeGroupsByContainer[containerUUID] ?? []
+
+      var groupByVolumeUUID = [String: String]()
+      var groupByVolumeDevice = [String: String]()
+      for group in parsedGroups {
+        for member in group.members {
+          if let uuid = member.uuid {
+            groupByVolumeUUID[uuid] = group.uuid
+          }
+          if let device = member.deviceIdentifier {
+            groupByVolumeDevice[device] = group.uuid
+          }
+        }
+      }
+
+      let volumes: [StorageAPFSVolume] = try rawVolumes.map { item in
+        let devID = try string("DeviceIdentifier", in: item)
+        let volUUID = try string("APFSVolumeUUID", in: item)
+        let name = (item["Name"] as? String) ?? ""
+        let roles = (item["Roles"] as? [String]) ?? []
+        let inUse = optionalUnsignedInteger("CapacityInUse", in: item)
+        let rawMount = item["MountPoint"] as? String
+        let mountPoint = (rawMount?.isEmpty == false) ? rawMount : nil
+        let groupUUID = groupByVolumeUUID[volUUID] ?? groupByVolumeDevice[devID]
+        return StorageAPFSVolume(
+          identifier: devID,
+          uuid: volUUID,
+          name: name,
+          roles: roles,
+          capacityInUseBytes: inUse,
+          mountPoint: mountPoint,
+          volumeGroupUUID: groupUUID
+        )
+      }
+
+      let volumeGroups = parsedGroups.map { group -> StorageAPFSVolumeGroup in
+        let systems = group.members.filter { $0.role == "System" }
+        let datas = group.members.filter { $0.role == "Data" }
+        return StorageAPFSVolumeGroup(
+          uuid: group.uuid,
+          systemVolumeIdentifier: systems.count == 1 ? systems[0].deviceIdentifier : nil,
+          dataVolumeIdentifier: datas.count == 1 ? datas[0].deviceIdentifier : nil
+        )
+      }
+
+      let osInstallations = synthesizeOSInstallations(
+        volumes: volumes,
+        volumeGroups: volumeGroups,
+        partitionSize: partitionSize,
+        isBootedMacOS: isBootedMacOS
+      )
+
+      return StorageAPFSContainer(
+        containerReference: containerRef,
+        containerUUID: containerUUID,
+        physicalStoreIdentifier: storeIdentifier,
+        physicalStoreUUID: storeUUID,
+        capacityCeilingBytes: ceiling,
+        capacityFreeBytes: free,
+        volumes: volumes,
+        volumeGroups: volumeGroups,
+        osInstallations: osInstallations,
+        resizeLimits: resizeLimits
+      )
+    }
+
+    private func synthesizeOSInstallations(
+      volumes: [StorageAPFSVolume],
+      volumeGroups: [StorageAPFSVolumeGroup],
+      partitionSize: UInt64,
+      isBootedMacOS: Bool
+    ) -> [StorageAPFSOSInstallation] {
+      let preboots = volumes.filter { $0.roles == ["Preboot"] }
+      let recoveries = volumes.filter { $0.roles == ["Recovery"] }
+      guard preboots.count == 1, recoveries.count == 1 else {
+        return []
+      }
+      let volumeByIdentifier = Dictionary(uniqueKeysWithValues: volumes.map { ($0.identifier, $0) })
+      var installations = [StorageAPFSOSInstallation]()
+      for group in volumeGroups {
+        guard let sysID = group.systemVolumeIdentifier,
+          let dataID = group.dataVolumeIdentifier,
+          let system = volumeByIdentifier[sysID],
+          volumeByIdentifier[dataID] != nil
+        else {
+          continue
+        }
+        let isStub: Bool
+        let version: String?
+        if isBootedMacOS {
+          isStub = false
+          version = operatingSystemVersion()
+        } else if let mountPoint = system.mountPoint {
+          isStub = !mountedVolumes.hasLibraryDirectory(atMountPoint: mountPoint)
+          version =
+            mountedVolumes.productVersion(atMountPoint: mountPoint) ?? (isStub ? "stub" : "macos")
+        } else {
+          let matchesStubSize = StorageTopology.stubSizeRanges.contains {
+            $0.contains(partitionSize)
+          }
+          let tinySystem = system.capacityInUseBytes.map {
+            $0 < StorageTopology.stubMaximumSystemUsageBytes
+          }
+          isStub = matchesStubSize || (tinySystem == true)
+          version = isStub ? "stub" : "macos"
+        }
+        installations.append(
+          StorageAPFSOSInstallation(
+            volumeGroupUUID: group.uuid,
+            label: system.name,
+            isStub: isStub,
+            version: version,
+            systemVolumeIdentifier: sysID,
+            dataVolumeIdentifier: dataID
+          )
+        )
+      }
+      return installations
+    }
+
+    private struct ParsedVolumeGroupMember {
+      let role: String
+      let deviceIdentifier: String?
+      let uuid: String?
+    }
+
+    private struct ParsedVolumeGroup {
+      let uuid: String
+      let members: [ParsedVolumeGroupMember]
+    }
+
+    private func parseVolumeGroups(
+      _ plist: [String: Any]?
+    ) -> [String: [ParsedVolumeGroup]] {
+      guard let containers = plist?["Containers"] as? [[String: Any]] else {
+        return [:]
+      }
+      var result = [String: [ParsedVolumeGroup]]()
+      for container in containers {
+        let ref = container["ContainerReference"] as? String
+        let uuid = container["APFSContainerUUID"] as? String
+        let rawGroups = (container["VolumeGroups"] as? [[String: Any]]) ?? []
+        var groups = [ParsedVolumeGroup]()
+        for rawGroup in rawGroups {
+          guard let groupUUID = rawGroup["APFSVolumeGroupUUID"] as? String,
+            let rawMembers = rawGroup["Volumes"] as? [[String: Any]]
+          else {
+            continue
+          }
+          let members = rawMembers.compactMap { member -> ParsedVolumeGroupMember? in
+            guard let role = member["Role"] as? String else { return nil }
+            return ParsedVolumeGroupMember(
+              role: role,
+              deviceIdentifier: member["DeviceIdentifier"] as? String,
+              uuid: member["DiskUUID"] as? String
+            )
+          }
+          groups.append(ParsedVolumeGroup(uuid: groupUUID, members: members))
+        }
+        if let ref {
+          result[ref] = groups
+        }
+        if let uuid {
+          result[uuid] = groups
+        }
+      }
+      return result
+    }
+
+    private func parseResizeLimits(_ plist: [String: Any]) throws -> APFSResizeLimits {
+      let preferred = try unsignedInteger("MinimumSizePreferred", in: plist)
+      let noGuard = optionalUnsignedInteger("MinimumSizeNoGuard", in: plist)
+      let current =
+        optionalUnsignedInteger("CurrentSize", in: plist)
+        ?? optionalUnsignedInteger("ContainerCurrentSize", in: plist)
+      let maximum = optionalUnsignedInteger("MaximumSize", in: plist)
+      return APFSResizeLimits(
+        minimumPreferredSizeBytes: preferred,
+        minimumNoGuardSizeBytes: noGuard,
+        currentSizeBytes: current,
+        maximumSizeBytes: maximum
+      )
+    }
+
+    private func propertyList(
+      _ data: Data,
+      command: String
+    ) throws -> [String: Any] {
+      guard
+        let value = try? PropertyListSerialization.propertyList(
+          from: data,
+          options: [],
+          format: nil
+        ) as? [String: Any]
+      else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(command)
+      }
+      return value
+    }
+
+    private func string(_ key: String, in values: [String: Any]) throws -> String {
+      guard let value = values[key] as? String else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil.\(key)")
+      }
+      return value
+    }
+
+    private func unsignedInteger(_ key: String, in values: [String: Any]) throws -> UInt64 {
+      guard let value = optionalUnsignedInteger(key, in: values) else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil.\(key)")
+      }
+      return value
+    }
+
+    private func optionalUnsignedInteger(_ key: String, in values: [String: Any]) -> UInt64? {
+      guard let value = values[key] as? NSNumber,
+        CFGetTypeID(value) != CFBooleanGetTypeID(),
+        value.int64Value >= 0
+      else {
+        return nil
+      }
+      return value.uint64Value
+    }
+
+    private func boolean(_ key: String, in values: [String: Any]) throws -> Bool {
+      guard let value = values[key] as? NSNumber else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil.\(key)")
+      }
+      return value.boolValue
+    }
+  }
+#endif

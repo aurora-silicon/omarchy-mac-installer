@@ -141,6 +141,31 @@
       )
     }
 
+    /// Builds an `AppleSiliconHostInspection` from an already-captured
+    /// `StorageTopology` without invoking `diskutil` a second time.
+    public func inspect(using topology: StorageTopology) throws -> AppleSiliconHostInspection {
+      let identity = try inspectIdentity()
+      let powerSource = try readPowerSource()
+      let eligibility: AppleSiliconInstallEligibility
+
+      if !topology.isInternal {
+        eligibility = .blocked(
+          reason: "Start this installer from macOS on your Mac’s internal storage."
+        )
+      } else {
+        eligibility = .requiresSignedCatalog
+      }
+
+      return AppleSiliconHostInspection(
+        identity: identity,
+        eligibility: eligibility,
+        macOSVersion: operatingSystem.versionString(),
+        powerSource: powerSource,
+        fileVaultEnabled: topology.fileVaultEnabled,
+        storage: topology.apfsStorageInspection
+      )
+    }
+
     /// Inspects the partition topology between the macOS physical store and
     /// Apple Recovery on the internal physical disk, including any unallocated
     /// trailing gap directly after macOS when the three-partition
@@ -330,10 +355,29 @@
         return nil
       }
 
+      let volumeIdentifiers = volumes.compactMap { $0["DeviceIdentifier"] as? String }
+      return constraint(forVolumeIdentifiers: volumeIdentifiers)
+    }
+
+    /// Checks shrink-limiting APFS snapshots using the volumes already captured
+    /// on `topology`, avoiding a redundant `diskutil apfs list`.
+    public func constraint(in topology: StorageTopology) -> APFSSnapshotConstraint? {
+      if let cached = topology.snapshotConstraint {
+        return cached
+      }
+      guard topology.isInternal else {
+        return nil
+      }
+      if let container = topology.macOSContainer {
+        return constraint(forVolumeIdentifiers: container.volumes.map(\.identifier))
+      }
+      return constraint(in: topology.apfsStorageInspection)
+    }
+
+    private func constraint(forVolumeIdentifiers identifiers: [String]) -> APFSSnapshotConstraint? {
       var constraint: APFSSnapshotConstraint?
-      for volume in volumes {
-        guard let name = volume["DeviceIdentifier"] as? String,
-          let identifier = APFSVolumeIdentifier(name),
+      for name in identifiers {
+        guard let identifier = APFSVolumeIdentifier(name),
           let listing = dictionary(for: .apfsSnapshots(identifier)),
           let snapshots = listing["Snapshots"] as? [[String: Any]]
         else {

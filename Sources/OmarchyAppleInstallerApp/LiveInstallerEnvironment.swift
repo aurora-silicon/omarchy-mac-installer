@@ -13,6 +13,7 @@ import OmarchyInstallerUXCore
 final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
   private let lock = NSLock()
   private var hostInspection: AppleSiliconHostInspection?
+  private var storageTopology: StorageTopology?
   private var engineInspection: ValidatedEngineTranscript?
   private var engineInspectionTranscript: Data?
   private var engineInspectionFailure: String?
@@ -96,7 +97,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   // MARK: Inspection
 
   func inspect() async throws -> HostDisplay {
-    let gate = HostInspectionGate(
+    final class CapturedTopology: @unchecked Sendable {
+      private let lock = NSLock()
+      private var value: StorageTopology?
+      func store(_ topology: StorageTopology) { lock.withLock { value = topology } }
+      func load() -> StorageTopology? { lock.withLock { value } }
+    }
+    let capturedTopology = CapturedTopology()
+    let gate = HostInspectionGate.native(
       observeHelperWork: {
         await StartupHelperWorkProbe(submitter: InstallerHelperSetup.submitter).observeWork()
       },
@@ -105,24 +113,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           ActiveAPFSResizeDetector().detect()
         }.value
       },
-      inspectHost: {
-        try await Task.detached(priority: .userInitiated) {
-          try AppleSiliconHostInspector().inspect()
-        }.value
-      },
-      inspectTrappedTopology: { host in
-        await Task.detached(priority: .userInitiated) {
-          AppleSiliconHostInspector().trappedTopology(
-            physicalStoreIdentifier: host.storage.physicalStoreIdentifier
-          )
-        }.value
-      },
-      inspectEngine: { _ in
-        let inspection = try await EngineInspectionRunner().inspect()
-        return HostInspectionGate.EngineInspectionOutput(
-          validated: inspection.validated,
-          transcript: inspection.transcript
-        )
+      onTopologyCaptured: { topology in
+        capturedTopology.store(topology)
       }
     )
 
@@ -164,7 +156,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     case .trappedContainer(let host, let topology, _, let canRecoverViaRemoval):
-      resetInspectionState(host: host)
+      resetInspectionState(host: host, topology: capturedTopology.load())
       let chipAndFreeSpace =
         "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
       let displayTopology: TrappedContainerTopology
@@ -204,8 +196,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     case .inspected(let host, let engine, let transcript, let engineFailure):
+      let probedTopology = capturedTopology.load()
       resetInspectionState(
         host: host,
+        topology: probedTopology,
         engine: engine,
         transcript: transcript,
         engineFailure: engineFailure
@@ -222,19 +216,21 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }
 
       return display(
-        host: host, engine: engine, engineFailure: engineFailure,
+        host: host, topology: probedTopology, engine: engine, engineFailure: engineFailure,
         unsupportedModel: unsupportedModel)
     }
   }
 
   private func resetInspectionState(
     host: AppleSiliconHostInspection? = nil,
+    topology: StorageTopology? = nil,
     engine: ValidatedEngineTranscript? = nil,
     transcript: Data? = nil,
     engineFailure: String? = nil
   ) {
     lock.withLock {
       hostInspection = host
+      storageTopology = topology
       engineInspection = engine
       engineInspectionTranscript = transcript
       engineInspectionFailure = engineFailure
@@ -400,13 +396,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       AssetProgressUpdate(stage: .inspectingEngine, rows: collector.rows())
     )
 
-    // Sampled before the engine reads free space, so a download that moves on
-    // during inspection only makes the reserve more cautious.
+    // Sampled before native storage inspection reads free space, so a download
+    // that moves on during inspection only makes the reserve more cautious.
     let payloadBytesOnDisk = prefetch.bytesOnDisk(for: release.assets.payload)
     let planningReserve = release.assets.planningReserveBytes(
       payloadBytesOnDisk: payloadBytesOnDisk)
+    let freshTopology = try await Task.detached(priority: .userInitiated) {
+      try StorageTopologyProbe().probe()
+    }.value
     let freshHost = try await Task.detached(priority: .userInitiated) {
-      try AppleSiliconHostInspector().inspect()
+      try AppleSiliconHostInspector().inspect(using: freshTopology)
     }.value
     guard freshHost.identity == host.identity else { throw InstallerAppError.hostChanged }
     if freshHost.storage.trappedContainerBytes > 0 {
@@ -415,13 +414,31 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         containerCeilingBytes: freshHost.storage.containerCeilingBytes
       )
     }
-    let stagedEngine = release.assets.engine
-    let archive = try PinnedAsahiEngineArchive(
-      fileURL: stagedEngine.fileURL,
-      expectedDigest: stagedEngine.artifact.expectedDigest,
-      expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
-    )
-    let signedInspection = try await EngineInspectionRunner().inspect(archive)
+    let signedInspection: EngineInspectionResult
+    let planCoordinator: InstallerPlanPreparationCoordinator
+    if release.assets.repairManifest != nil {
+      let stagedEngine = release.assets.engine
+      let archive = try PinnedAsahiEngineArchive(
+        fileURL: stagedEngine.fileURL,
+        expectedDigest: stagedEngine.artifact.expectedDigest,
+        expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
+      )
+      signedInspection = try await EngineInspectionRunner().inspect(archive)
+      planCoordinator = InstallerPlanPreparationCoordinator(
+        planner: PinnedAsahiEngineExecutor()
+      )
+    } else {
+      let firmware = try await Task.detached(priority: .userInitiated) {
+        try IOKitHostFirmwareReader().read()
+      }.value
+      let metadata = try InstallerPayloadMetadata.load(from: release.assets.metadata.fileURL)
+      signedInspection = try EngineInspectionRunner().inspectNative(
+        topology: freshTopology,
+        firmware: firmware,
+        metadata: metadata
+      )
+      planCoordinator = InstallerPlanPreparationCoordinator()
+    }
     guard
       signedInspection.validated.deviceIdentifier
         == host.identity.deviceIdentifier,
@@ -446,16 +463,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       targetBytes: omarchyBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
       reservedBytes: planningReserve,
       snapshotConstraint: {
-        APFSSnapshotInspector().constraint(in: host.storage)
+        APFSSnapshotInspector().constraint(in: freshTopology)
       }
     )
     let candidate = recommendation.candidate
     let requestedLengthBytes = recommendation.requestedLengthBytes
 
-    let prepared = try await InstallerPlanPreparationCoordinator()
+    let prepared =
+      try await planCoordinator
       .prepareExecution(
         InstallerPlanPreparationRequest(
-          host: host,
+          host: freshHost,
           release: release,
           configuration: configuration,
           inspectionTranscript: signedInspection.transcript,
@@ -468,6 +486,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     lock.withLock {
+      storageTopology = freshTopology
       preparedPlan = prepared
       planReview = prepared.review
       releaseConfiguration = configuration
@@ -717,6 +736,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   private func display(
     host: AppleSiliconHostInspection,
+    topology: StorageTopology?,
     engine: ValidatedEngineTranscript?,
     engineFailure: String?,
     unsupportedModel: UnsupportedModelDisplay?
@@ -729,7 +749,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let existing = Self.existingInstalls(in: engine)
-    let space = existing.isEmpty ? Self.spaceCheck(engine: engine, host: host) : nil
+    let space =
+      existing.isEmpty ? Self.spaceCheck(engine: engine, host: host, topology: topology) : nil
     let chipAndFreeSpace =
       "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
     var chipAndSpace = chipAndFreeSpace
@@ -765,7 +786,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   /// can only be more generous than the check after the download.
   private static func spaceCheck(
     engine: ValidatedEngineTranscript?,
-    host: AppleSiliconHostInspection
+    host: AppleSiliconHostInspection,
+    topology: StorageTopology?
   ) -> SpaceCheck? {
     guard engine?.support == .supported, let inventory = engine?.inventory else {
       return nil
@@ -773,7 +795,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     do {
       let recommendation = try InstallerAllocationRecommendation(
         inventory: inventory,
-        snapshotConstraint: { APFSSnapshotInspector().constraint(in: host.storage) }
+        snapshotConstraint: {
+          if let topology {
+            return APFSSnapshotInspector().constraint(in: topology)
+          }
+          return APFSSnapshotInspector().constraint(in: host.storage)
+        }
       )
       return .fits(maximumBytes: recommendation.maximumBytes)
     } catch let error as InstallerAllocationRecommendationError {
