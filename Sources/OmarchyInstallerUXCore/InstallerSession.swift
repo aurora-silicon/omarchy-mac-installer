@@ -655,8 +655,8 @@
           operation: context.kind,
           authorization: authorization,
           encryptLinuxDisk: allowsEncryption,
-          journal: { [weak self] chunk in
-            receivedJournal.append(chunk)
+          journalUpdate: { [weak self] update in
+            receivedJournal.append(update)
             Task { @MainActor in
               guard let self, self.operationID == currentOperation else { return }
               self.drainJournal(receivedJournal)
@@ -893,10 +893,8 @@
     }
 
     private func drainJournal(_ buffer: SessionJournalBuffer) {
-      for chunk in buffer.takeAll() { consumeJournal(chunk) }
-    }
-
-    private func consumeJournal(_ chunk: Data) {
+      let updates = buffer.takeAll()
+      guard !updates.isEmpty else { return }
       if credentialSheet.context?.isVerifying == true {
         // The helper accepted the credentials and the engine has started.
         beginInstallingIfNeeded()
@@ -904,7 +902,9 @@
       guard case .installing = phase else {
         return
       }
-      journal.consume(chunk)
+      for update in updates {
+        journal.apply(update)
+      }
       phase = .installing(installProgressDisplay())
     }
 
@@ -1055,12 +1055,12 @@
   /// Draining at completion preserves the final checkpoint before the reply.
   private final class SessionJournalBuffer: @unchecked Sendable {
     private let lock = NSLock()
-    private var chunks: [Data] = []
-    func append(_ chunk: Data) { lock.withLock { chunks.append(chunk) } }
-    func takeAll() -> [Data] {
+    private var updates: [LiveInstallJournalUpdate] = []
+    func append(_ update: LiveInstallJournalUpdate) { lock.withLock { updates.append(update) } }
+    func takeAll() -> [LiveInstallJournalUpdate] {
       lock.withLock {
-        defer { chunks.removeAll(keepingCapacity: true) }
-        return chunks
+        defer { updates.removeAll(keepingCapacity: true) }
+        return updates
       }
     }
   }

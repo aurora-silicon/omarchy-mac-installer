@@ -728,6 +728,15 @@
       encryptLinuxDisk: Bool,
       journal: @escaping @Sendable (Data) -> Void
     ) async throws -> CompletionDisplay
+    /// Executes the approved plan while delivering incrementally parsed journal
+    /// snapshots so the environment and `InstallerSession` share a single parse
+    /// pass per chunk.
+    func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journalUpdate: @escaping @Sendable (LiveInstallJournalUpdate) -> Void
+    ) async throws -> CompletionDisplay
 
     /// Fail-closed gates preserved verbatim from the previous view model.
     var installationBlocked: Bool { get }
@@ -754,6 +763,23 @@
   }
 
   extension InstallerEnvironment {
+    public func execute(
+      operation: InstallOperationKind,
+      authorization: MachineOwnerAuthorization,
+      encryptLinuxDisk: Bool,
+      journalUpdate: @escaping @Sendable (LiveInstallJournalUpdate) -> Void
+    ) async throws -> CompletionDisplay {
+      let stream = LiveInstallJournalStream()
+      return try await execute(
+        operation: operation,
+        authorization: authorization,
+        encryptLinuxDisk: encryptLinuxDisk,
+        journal: { chunk in
+          journalUpdate(stream.consume(chunk))
+        }
+      )
+    }
+
     public func inspectRecoveryAccount() async throws -> RecoveryAccountReply? { nil }
     public func prepareRecoveryHandoff(ticket: String) async throws -> RecoveryAccountReply {
       throw AccountSetupFailure("Recovery handoff is unavailable in this environment.")

@@ -1946,7 +1946,11 @@
     private func temporaryDirectory() throws -> URL {
       let root = FileManager.default.temporaryDirectory.appendingPathComponent(
         "removal-tests-\(UUID())")
-      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(
+        at: root,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
       return root
     }
 
