@@ -4613,16 +4613,25 @@ class DecoupledCameraCollectionTests(unittest.TestCase):
                             installer.collect_firmware(SimpleNamespace(manifest=[]))
 
                         with tarfile.open("all_firmware.tar.gz", "r:gz") as archive:
-                            members = set(archive.getnames())
-                        self.assertIn("appleh16camerad", members)
+                            names = archive.getnames()
+                        self.assertEqual(names.count("appleh16camerad"), 1)
+                        self.assertEqual(
+                            names.count("appleh13camerad"),
+                            1 if include_h13_in_libexec else 0,
+                        )
+                        for expected_member in (
+                            "fud_firmware/fud.bin",
+                            "firmware/wifi.bin",
+                            "com.apple.factorydata/f",
+                            "apple/als",
+                        ):
+                            self.assertIn(expected_member, names)
                         if include_h13_in_libexec:
-                            self.assertIn("appleh13camerad", members)
                             self.assertEqual(
                                 {name for name, _ in extracted},
                                 {"apple/isp_1820_01XX.dat", "apple/isp_2224_01XX.dat"},
                             )
                         else:
-                            self.assertNotIn("appleh13camerad", members)
                             self.assertEqual(
                                 {name for name, _ in extracted},
                                 {"apple/isp_2224_01XX.dat"},

@@ -224,7 +224,7 @@
       // (`Authorization: Bearer x`) and escaped quotes cannot leave a tail.
       text = text.replacingOccurrences(
         of:
-          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(["'`]?\s*[=:]).*$"#,
+          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(["'`]?\s*[=:][ \t]*(?:\n[ \t]*)?).*$"#,
         with: "$1$2 \(redaction)",
         options: .regularExpression
       )
@@ -332,7 +332,9 @@
       where scalar == "\n" || scalar == "\t"
         || (scalar.value >= 0x20 && scalar.value != 0x7F
           && !(0x80...0x9F).contains(scalar.value)
-          && scalar.properties.generalCategory != .format)
+          && scalar.properties.generalCategory != .format
+          && scalar.properties.generalCategory != .lineSeparator
+          && scalar.properties.generalCategory != .paragraphSeparator)
       {
         result.append(scalar)
       }

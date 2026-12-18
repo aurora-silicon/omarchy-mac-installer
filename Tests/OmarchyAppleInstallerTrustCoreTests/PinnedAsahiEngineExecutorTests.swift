@@ -474,7 +474,12 @@
       let stdout = """
         Using OS 'Macintosh HD' (disk3s1s1) for machine authentication.
         \u{1B}[31mYour login user bob is not a machine admin.\u{1B}[m
-        debug token=secret-value {"token":"json-secret"} owner-password
+        debug token=secret-value owner-password
+        {"token":"json-secret"}
+        {"secret":
+          "multiline-json-secret"
+        }
+        "api_key": "part1\u{2028}u2028-secret"
         \u{1B}[34mYou have to be a machine admin to install Omarchy.\u{1B}[m
 
         """
@@ -509,6 +514,8 @@
         XCTAssertFalse(outTail.contains("owner-password"))
         XCTAssertFalse(outTail.contains("secret-value"))
         XCTAssertFalse(outTail.contains("json-secret"))
+        XCTAssertFalse(outTail.contains("multiline-json-secret"))
+        XCTAssertFalse(outTail.contains("u2028-secret"))
         XCTAssertFalse(outTail.contains("\u{1B}"))
       }
     }

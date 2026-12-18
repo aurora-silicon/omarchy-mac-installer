@@ -261,6 +261,12 @@ class IspTests(unittest.TestCase):
             with self.assertRaisesRegex(isp.IspError, "escapes"):
                 isp.collect(escape_link, [LEGACY])
 
+            # Regular file passed with a trailing directory separator is refused.
+            plain_file = isolated / "regular_file"
+            plain_file.write_bytes(blob(isp.IMX958_2224, 0x99))
+            with self.assertRaisesRegex(isp.IspError, "not a directory"):
+                isp.collect(str(plain_file) + "/", [LEGACY])
+
 
 if __name__ == "__main__":
     unittest.main()

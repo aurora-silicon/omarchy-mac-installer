@@ -289,7 +289,7 @@ def collect(source_path, setfiles):
     source = Path(source_path)
     files = {}
     found_daemon = False
-    for path in _iter_daemon_paths(source):
+    for path in _iter_daemon_paths(source_path):
         found_daemon = True
         log.info("Extracting ISP firmware from %s", path)
         for name, data in extract(path.read_bytes(), setfiles).items():
