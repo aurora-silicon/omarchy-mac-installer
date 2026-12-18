@@ -303,8 +303,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       return everyChannelFailed(error)
     }
     let installerVersion = InstallerVersion.current()
-    let installerVersionPolicy: InstallerVersionPolicy =
-      buildProfile == .standard ? .failClosed : .skipWhenUnknown
+    let installerVersionPolicy = buildProfile.installerVersionPolicy()
     return await withTaskGroup(
       of: (ReleaseChannel, ReleaseChannelAvailability).self
     ) { group in
@@ -383,7 +382,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           validationTime: validationTime,
           previouslyAcceptedCatalog: previouslyAcceptedCatalog,
           installerVersion: InstallerVersion.current(),
-          installerVersionPolicy: buildProfile == .standard ? .failClosed : .skipWhenUnknown,
+          installerVersionPolicy: buildProfile.installerVersionPolicy(),
           stagingDirectory: workspace.staging
         ),
         progress: { event in

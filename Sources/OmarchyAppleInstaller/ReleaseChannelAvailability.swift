@@ -35,19 +35,27 @@
       installerVersion: InstallerVersion? = nil,
       installerVersionPolicy: InstallerVersionPolicy = .skipWhenUnknown
     ) {
-      if let compatibility = catalog.installerCompatibility {
+      if installerVersion == nil, installerVersionPolicy == .failClosed {
+        if let compatibility = catalog.installerCompatibility {
+          let effectiveMinimum =
+            catalog.effectiveMinimumInstallerVersion(for: deviceIdentifier)
+            ?? compatibility.minimumVersion
+          self = .installerOutdated(
+            minimumVersion: effectiveMinimum,
+            downloadURL: compatibility.downloadURL
+          )
+        } else {
+          self = .checkFailed(.verification)
+        }
+        return
+      }
+      if let compatibility = catalog.installerCompatibility,
+        let current = installerVersion
+      {
         let effectiveMinimum =
           catalog.effectiveMinimumInstallerVersion(for: deviceIdentifier)
           ?? compatibility.minimumVersion
-        if let current = installerVersion {
-          if current < effectiveMinimum {
-            self = .installerOutdated(
-              minimumVersion: effectiveMinimum,
-              downloadURL: compatibility.downloadURL
-            )
-            return
-          }
-        } else if installerVersionPolicy == .failClosed {
+        if current < effectiveMinimum {
           self = .installerOutdated(
             minimumVersion: effectiveMinimum,
             downloadURL: compatibility.downloadURL

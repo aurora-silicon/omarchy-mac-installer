@@ -197,6 +197,7 @@
           configuration: fixture.releaseConfiguration,
           channel: .stable,
           validationTime: now,
+          installerVersion: InstallerVersion("2.5.0"),
           stagingDirectory: directory
         )
       )
@@ -271,6 +272,7 @@
           validationTime: now,
           expectedChannel: "rc",
           previouslyAcceptedCatalog: try store.load(),
+          installerVersion: InstallerVersion("2.5.0"),
           stagingDirectory: staging
         ),
         includePayload: false,
@@ -289,6 +291,7 @@
             validationTime: now,
             expectedChannel: "rc",
             previouslyAcceptedCatalog: try store.load(),
+            installerVersion: InstallerVersion("2.5.0"),
             stagingDirectory: staging
           ),
           includePayload: false,
@@ -316,6 +319,7 @@
             validationTime: now,
             expectedChannel: "rc",
             previouslyAcceptedCatalog: try store.load(),
+            installerVersion: InstallerVersion("2.5.0"),
             stagingDirectory: staging
           ),
           includePayload: false,
@@ -464,6 +468,41 @@
       )
 
       XCTAssertEqual(result.catalogIdentity.sequence, 30)
+    }
+
+    func testUnknownInstallerVersionFailsClosedEvenWhenCatalogOmitsInstallerBlock()
+      async throws
+    {
+      let fixture = try makeFixture(schemaVersion: 2)
+      let directory = temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let coordinator = InstallerReleaseAssetCoordinator(
+        catalogFetcher: InstallerReleaseCatalogFetcher(
+          downloader: fixture.releaseDownloader
+        ),
+        assetPreparer: fixture.preparer
+      )
+
+      await assertAssetPreparationThrows(
+        try await coordinator.prepare(
+          InstallerReleasePreparationRequest(
+            host: fixture.host,
+            configuration: fixture.releaseConfiguration,
+            channel: .stable,
+            validationTime: now,
+            installerVersion: nil,
+            installerVersionPolicy: .failClosed,
+            stagingDirectory: directory
+          )
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? InstallerAssetPreparationError,
+          .installerVersionUnavailable(minimum: nil, downloadURL: nil)
+        )
+      }
+      let downloads = await fixture.downloader.downloadCount
+      XCTAssertEqual(downloads, 0)
     }
 
     func testPerBoardMinimumInstallerVersionAndPreviewNoteAreEnforcedDuringPrepare()
@@ -1084,6 +1123,7 @@
         trustRoot: trustRoot,
         validationTime: validationTime,
         expectedChannel: nil,
+        installerVersion: InstallerVersion("2.5.0"),
         stagingDirectory: stagingDirectory
       )
     }

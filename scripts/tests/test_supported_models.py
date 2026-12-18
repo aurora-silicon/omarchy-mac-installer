@@ -481,12 +481,20 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
             models.append(model)
         return models
 
+    def _installer(
+        self,
+        minimum: str = "2.5.0",
+        latest: str = "2.6.0",
+        download_url: str = "https://mac.omarchy.org/v1/installer/Omarchy-2.6.0.dmg",
+    ) -> dict:
+        return {"minimumVersion": minimum, "latestVersion": latest, "downloadURL": download_url}
+
     def test_schema_5_allows_lower_top_level_minimum_when_per_board_floor_covers_board(self) -> None:
         # Top-level minimum is 2.5.0 while j616s carries per-board 2.6.0 (and latestVersion is 2.6.0).
         catalog = {
             "schemaVersion": 5,
             "channel": "edge",
-            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.6.0"},
+            "installer": self._installer(),
             "models": self._edge_models(),
         }
         self.assertEqual(supported_models.catalog_errors(catalog, path=self.path), [])
@@ -496,7 +504,7 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
         catalog = {
             "schemaVersion": 5,
             "channel": "edge",
-            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.6.0"},
+            "installer": self._installer(),
             "models": self._edge_models({"apple,j700": "2.3.17", "apple,j616s": "2.5.9"}),
         }
         errors = supported_models.catalog_errors(catalog, path=self.path)
@@ -506,7 +514,7 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
         catalog = {
             "schemaVersion": 5,
             "channel": "edge",
-            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.5.5"},
+            "installer": self._installer(latest="2.5.5"),
             "models": self._edge_models(),
         }
         errors = supported_models.catalog_errors(catalog, path=self.path)
@@ -518,7 +526,7 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
         malformed = {
             "schemaVersion": 5,
             "channel": "edge",
-            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.6.0"},
+            "installer": self._installer(),
             "models": self._edge_models({"apple,j616s": "v2.6.0"}),
         }
         self.assertTrue(
@@ -536,7 +544,7 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
     def test_schema_5_requires_channel_on_destination_and_explicit_channel_checks(self) -> None:
         unnamed = {
             "schemaVersion": 5,
-            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.6.0"},
+            "installer": self._installer(),
             "models": self._edge_models(),
         }
         self.assertIn(
@@ -547,6 +555,44 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
             "a schema 5 catalog must declare channel edge",
             supported_models.catalog_errors(unnamed, channel="edge", path=self.path),
         )
+
+    def test_installer_block_validates_latest_version_and_download_url_with_swift_parity(self) -> None:
+        base = {"schemaVersion": 5, "channel": "edge", "models": self._edge_models()}
+
+        missing_latest = dict(
+            base,
+            installer={"minimumVersion": "2.5.0", "downloadURL": "https://mac.omarchy.org/v1/installer/app.dmg"},
+        )
+        self.assertTrue(
+            any("latest version" in e or "latestVersion" in e for e in supported_models.catalog_errors(missing_latest, path=self.path))
+        )
+
+        inverted = dict(base, installer=self._installer(minimum="2.7.0", latest="2.6.0"))
+        self.assertTrue(
+            any("newer than installer.latestVersion" in e for e in supported_models.catalog_errors(inverted, path=self.path))
+        )
+
+        for bad_url in (
+            "http://mac.omarchy.org/v1/installer/app.dmg",
+            "https://user:pass@mac.omarchy.org/v1/installer/app.dmg",
+            "https://mac.omarchy.org/v1/installer/app.dmg#frag",
+            "not-a-url",
+            "",
+        ):
+            bad = dict(base, installer=self._installer(download_url=bad_url))
+            errors = supported_models.catalog_errors(bad, path=self.path)
+            self.assertTrue(any("downloadURL" in e for e in errors), (bad_url, errors))
+            dest_errors = supported_models.destination_errors(bad, "edge", path=self.path)
+            self.assertTrue(any("downloadURL" in e for e in dest_errors), (bad_url, dest_errors))
+
+        # Missing downloadURL on explicit schema 4/5 catalog is rejected too, even on empty models.
+        empty_bad = {
+            "schemaVersion": 4,
+            "channel": "stable",
+            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.5.0"},
+            "models": [],
+        }
+        self.assertTrue(any("downloadURL" in e for e in supported_models.catalog_errors(empty_bad, path=self.path)))
 
 
 if __name__ == "__main__":

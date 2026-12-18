@@ -1086,15 +1086,19 @@
             actionTitle: downloadInstaller
           )
         case .installerVersionUnavailable(let minimum, let downloadURL):
+          let detail =
+            minimum.map {
+              "This release requires installer \($0) or later, and this build doesn’t report a valid release version. Installation cannot continue and no disk changes were made."
+            }
+            ?? "This build doesn’t report a valid release version, so the installer couldn’t verify release compatibility. Installation cannot continue and no disk changes were made."
           return FailureDisplay(
             headline: "This installer’s version couldn’t be verified",
-            plainDetail:
-              "This release requires installer \(minimum) or later, and this build doesn’t report a valid release version. Installation cannot continue and no disk changes were made.",
+            plainDetail: detail,
             technicalDetail: technical,
             remedy:
               "Download the latest \(windowTitle) and open it.",
             actionURL: downloadURL,
-            actionTitle: downloadInstaller
+            actionTitle: downloadURL == nil ? nil : downloadInstaller
           )
         case .hostBlocked(let reason):
           return FailureDisplay(

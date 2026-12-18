@@ -119,11 +119,11 @@
       minimum: InstallerVersion,
       downloadURL: URL
     )
-    /// The catalog requires an installer version check, but this production
-    /// build did not report a valid `X.Y.Z` bundle version (fail-closed).
+    /// The production build did not report a valid `X.Y.Z` bundle version
+    /// (fail-closed, whether or not the catalog carries an `installer` block).
     case installerVersionUnavailable(
-      minimum: InstallerVersion,
-      downloadURL: URL
+      minimum: InstallerVersion?,
+      downloadURL: URL?
     )
   }
 
@@ -180,20 +180,24 @@
         )
       }
       try onCatalogValidated?(catalog.acceptedIdentity)
-      if let compatibility = catalog.installerCompatibility {
+      if request.installerVersion == nil,
+        request.installerVersionPolicy == .failClosed
+      {
+        throw InstallerAssetPreparationError.installerVersionUnavailable(
+          minimum: catalog.effectiveMinimumInstallerVersion(for: deviceIdentifier)
+            ?? catalog.installerCompatibility?.minimumVersion,
+          downloadURL: catalog.installerCompatibility?.downloadURL
+        )
+      }
+      if let compatibility = catalog.installerCompatibility,
+        let current = request.installerVersion
+      {
         let effectiveMinimum =
           catalog.effectiveMinimumInstallerVersion(for: deviceIdentifier)
           ?? compatibility.minimumVersion
-        if let current = request.installerVersion {
-          if current < effectiveMinimum {
-            throw InstallerAssetPreparationError.installerOutdated(
-              current: current,
-              minimum: effectiveMinimum,
-              downloadURL: compatibility.downloadURL
-            )
-          }
-        } else if request.installerVersionPolicy == .failClosed {
-          throw InstallerAssetPreparationError.installerVersionUnavailable(
+        if current < effectiveMinimum {
+          throw InstallerAssetPreparationError.installerOutdated(
+            current: current,
             minimum: effectiveMinimum,
             downloadURL: compatibility.downloadURL
           )

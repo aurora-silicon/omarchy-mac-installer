@@ -10,6 +10,7 @@ public struct ClosedEngineCandidateRequest: Sendable {
   /// destination to check against.
   public let expectedChannel: String?
   public let previouslyAcceptedCatalog: AcceptedCatalogIdentity?
+  public let isSealedCatalog: Bool
 
   public init(
     planningTranscript: Data,
@@ -18,7 +19,8 @@ public struct ClosedEngineCandidateRequest: Sendable {
     trustRoot: AppOwnedTrustRoot,
     validationTime: Date,
     expectedChannel: String?,
-    previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil
+    previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
+    isSealedCatalog: Bool = false
   ) {
     self.planningTranscript = planningTranscript
     self.catalogPayload = catalogPayload
@@ -27,6 +29,7 @@ public struct ClosedEngineCandidateRequest: Sendable {
     self.validationTime = validationTime
     self.expectedChannel = expectedChannel
     self.previouslyAcceptedCatalog = previouslyAcceptedCatalog
+    self.isSealedCatalog = isSealedCatalog
   }
 }
 
@@ -125,7 +128,8 @@ public struct ClosedEngineProcessAdapter: Sendable {
       trustRoot: request.trustRoot,
       now: request.validationTime,
       expectedChannel: request.expectedChannel,
-      previouslyAccepted: request.previouslyAcceptedCatalog
+      previouslyAccepted: request.previouslyAcceptedCatalog,
+      isSealedCatalog: request.isSealedCatalog
     )
     let transcript = try trustCore.validateEngineTranscript(
       request.planningTranscript

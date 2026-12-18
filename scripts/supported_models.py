@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 
 MANIFEST = Path(__file__).resolve().with_name("supported-models.json")
@@ -222,6 +223,64 @@ def private_coverage_errors(identifiers: list[str], path: Path = MANIFEST) -> li
     return errors
 
 
+def _version_parts(version: str) -> tuple[int, ...]:
+    return tuple(int(piece) for piece in version.split("."))
+
+
+def installer_errors(installer: object, schema_version: int | None = None) -> list[str]:
+    """Validate the catalog's optional `installer` compatibility block with
+    parity to Swift `SignedSupportCatalogVerifier.installerCompatibility`.
+
+    Explicit schema-versioned catalogs (4, 5+) must supply all three fields
+    (`minimumVersion`, `latestVersion`, `downloadURL`); schema-less test
+    fragments validate whichever fields are present.
+    """
+    if installer is None:
+        return []
+    if not isinstance(installer, dict):
+        return ["the catalog's installer block must be a JSON object"]
+    require_full = isinstance(schema_version, int) and not isinstance(schema_version, bool)
+    errors: list[str] = []
+
+    minimum = installer.get("minimumVersion")
+    valid_minimum: str | None = None
+    if require_full or "minimumVersion" in installer:
+        if not isinstance(minimum, str) or not INSTALLER_VERSION.fullmatch(minimum):
+            errors.append(f"the catalog's minimum version {minimum} is not an X.Y.Z version")
+        else:
+            valid_minimum = minimum
+
+    latest = installer.get("latestVersion")
+    valid_latest: str | None = None
+    if require_full or "latestVersion" in installer:
+        if not isinstance(latest, str) or not INSTALLER_VERSION.fullmatch(latest):
+            errors.append(f"the catalog's latest version {latest} is not an X.Y.Z version")
+        else:
+            valid_latest = latest
+
+    if valid_minimum is not None and valid_latest is not None:
+        if _version_parts(valid_minimum) > _version_parts(valid_latest):
+            errors.append(
+                f"installer.minimumVersion {valid_minimum} is newer than installer.latestVersion {valid_latest}"
+            )
+
+    download_url = installer.get("downloadURL")
+    if require_full or "downloadURL" in installer:
+        if not isinstance(download_url, str) or not download_url:
+            errors.append("installer.downloadURL must be an https URL")
+        else:
+            parsed = urllib.parse.urlsplit(download_url)
+            if (
+                parsed.scheme != "https"
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.fragment
+            ):
+                errors.append(f"installer.downloadURL is not a valid https URL: {download_url}")
+    return errors
+
+
 def app_minimum_errors(
     channel_minimum: str | None,
     identifiers: list[str],
@@ -237,9 +296,6 @@ def app_minimum_errors(
     needed = {
         identifier: minimums[identifier] for identifier in identifiers if identifier in minimums
     }
-
-    def parts(version: str) -> tuple[int, ...]:
-        return tuple(int(piece) for piece in version.split("."))
 
     if schema_version is not None and not isinstance(schema_version, bool) and isinstance(schema_version, int) and schema_version >= 5:
         errors: list[str] = []
@@ -261,7 +317,11 @@ def app_minimum_errors(
                 errors.append(
                     f"{identifier} sets minimumInstallerVersion, so the catalog must name an installer block"
                 )
-            elif valid_latest is not None and parts(value) > parts(valid_latest):
+            elif valid_latest is None:
+                errors.append(
+                    f"{identifier} sets minimumInstallerVersion, so installer.latestVersion must be an X.Y.Z version"
+                )
+            elif _version_parts(value) > _version_parts(valid_latest):
                 errors.append(
                     f"{identifier} minimumInstallerVersion {value} is newer than installer.latestVersion {valid_latest}"
                 )
@@ -278,8 +338,8 @@ def app_minimum_errors(
                         f"{identifier} needs app {version} or newer, but the catalog names no minimum version"
                     )
                 continue
-            effective = max(candidates, key=parts)
-            if parts(effective) < parts(version):
+            effective = max(candidates, key=_version_parts)
+            if _version_parts(effective) < _version_parts(version):
                 errors.append(
                     f"{identifier} needs app {version} or newer, but the catalog admits {effective}"
                 )
@@ -298,7 +358,7 @@ def app_minimum_errors(
     return [
         f"{identifier} needs app {version} or newer, but the catalog admits {channel_minimum}"
         for identifier, version in sorted(needed.items())
-        if parts(channel_minimum) < parts(version)
+        if _version_parts(channel_minimum) < _version_parts(version)
     ]
 
 
@@ -383,20 +443,20 @@ def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> li
         f"{channel} does not offer {identifier}" for identifier in identifiers if identifier not in offered
     ]
     installer = catalog.get("installer")
+    block_errors = installer_errors(installer, schema_version=schema_version)
     minimum = installer.get("minimumVersion") if isinstance(installer, dict) else None
     latest = installer.get("latestVersion") if isinstance(installer, dict) else None
-    return (
-        errors
-        + note_errors(models, channel, path)
-        + app_minimum_errors(
-            minimum,
-            identifiers,
-            path,
-            model_minimums=_model_minimums(models),
-            schema_version=schema_version,
-            latest_version=latest,
-        )
+    minimum_errors = app_minimum_errors(
+        minimum,
+        identifiers,
+        path,
+        model_minimums=_model_minimums(models),
+        schema_version=schema_version,
+        latest_version=latest,
     )
+    return errors + block_errors + note_errors(models, channel, path) + [
+        error for error in minimum_errors if error not in block_errors
+    ]
 
 
 def catalog_errors(catalog: dict, channel: str | None = None,
@@ -422,14 +482,15 @@ def catalog_errors(catalog: dict, channel: str | None = None,
             channel_errors.append(f"a schema {schema_version} catalog must declare channel {explicit_channel}")
         else:
             channel_errors.append(f"the catalog is signed for {declared}, not {explicit_channel}")
+    installer = catalog.get("installer")
+    block_errors = installer_errors(installer, schema_version=schema_version)
     models = catalog.get("models")
     malformed = model_errors(models)
     if malformed:
-        return channel_errors + malformed
+        return channel_errors + block_errors + malformed
     if not models:
-        return channel_errors
+        return channel_errors + block_errors
     enabled = [model["deviceIdentifier"] for model in models]
-    installer = catalog.get("installer")
     minimum = installer.get("minimumVersion") if isinstance(installer, dict) else None
     latest = installer.get("latestVersion") if isinstance(installer, dict) else None
     # A catalog that names no channel is a private or developer one, not
@@ -440,18 +501,20 @@ def catalog_errors(catalog: dict, channel: str | None = None,
         else private_coverage_errors(enabled, path)
     )
     shown = note_errors(models, channel, path) if channel is not None else []
+    minimum_errors = app_minimum_errors(
+        minimum,
+        enabled,
+        path,
+        model_minimums=_model_minimums(models),
+        schema_version=schema_version,
+        latest_version=latest,
+    )
     return (
         channel_errors
+        + block_errors
         + coverage
         + shown
-        + app_minimum_errors(
-            minimum,
-            enabled,
-            path,
-            model_minimums=_model_minimums(models),
-            schema_version=schema_version,
-            latest_version=latest,
-        )
+        + [error for error in minimum_errors if error not in block_errors]
     )
 
 

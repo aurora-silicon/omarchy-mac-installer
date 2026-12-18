@@ -517,6 +517,16 @@
         XCTAssertEqual(display.actionURL, url)
         XCTAssertEqual(display.actionTitle, PlainLanguage.downloadInstaller)
       }
+
+      let withoutCatalogBlock = PlainLanguage.failure(
+        for: InstallerAssetPreparationError.installerVersionUnavailable(
+          minimum: nil,
+          downloadURL: nil
+        )
+      )
+      XCTAssertEqual(withoutCatalogBlock.headline, "This installer’s version couldn’t be verified")
+      XCTAssertNil(withoutCatalogBlock.actionURL)
+      XCTAssertNil(withoutCatalogBlock.actionTitle)
     }
 
     func testCatalogSequenceAndIdentityStoreErrorsHaveDedicatedPlainLanguageMessages() {

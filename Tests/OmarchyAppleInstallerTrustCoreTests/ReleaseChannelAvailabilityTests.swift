@@ -219,6 +219,19 @@
         unknownVersionOnStable,
         .installerOutdated(minimumVersion: InstallerVersion("2.5.0")!, downloadURL: downloadURL)
       )
+
+      // Nil version under .failClosed against a catalog omitting `installer`
+      // fails closed as verification failure rather than reporting `.available`.
+      let noInstallerCoordinator = self.coordinator(serving: [
+        configuration.catalogURL(for: .stable): try envelope(modelCatalog(devices: [thisMac]))
+      ])
+      let unknownWithoutBlock = await noInstallerCoordinator.availability(
+        configuration: configuration, channel: .stable, deviceIdentifier: thisMac,
+        validationTime: now, previouslyAcceptedCatalog: nil,
+        installerVersion: nil,
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertEqual(unknownWithoutBlock, .checkFailed(.verification))
     }
 
     // MARK: Preparation on a channel with no Mac release
@@ -232,6 +245,7 @@
         trustRoot: try trustRoot(),
         validationTime: now,
         expectedChannel: nil,
+        installerVersion: InstallerVersion("2.5.0"),
         stagingDirectory: FileManager.default.temporaryDirectory
           .appendingPathComponent("omarchy-no-release-\(UUID().uuidString.lowercased())")
       )
@@ -253,6 +267,7 @@
         trustRoot: try trustRoot(),
         validationTime: now,
         expectedChannel: nil,
+        installerVersion: InstallerVersion("2.5.0"),
         stagingDirectory: FileManager.default.temporaryDirectory
           .appendingPathComponent("omarchy-not-listed-\(UUID().uuidString.lowercased())")
       )

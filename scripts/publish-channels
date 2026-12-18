@@ -141,14 +141,38 @@ PY
 }
 
 build_envelope() {
-  local catalog=$1 signature=$2 output=$3
+  local catalog=$1 signature=$2 output=$3 tombstone=${4:-false}
   require_file "$catalog"
   require_file "$signature"
-  # A catalog offering any Mac enables exactly the Macs its own channel offers
-  # (scripts/supported-models.json); only an empty catalog lists none. The
-  # channel comes from the catalog itself, which says which one it is signed for.
-  python3 "$script_directory/supported_models.py" check-catalog "$catalog" ||
-    die "$catalog does not enable exactly the Macs its channel offers"
+  if [[ $tombstone == "true" ]]; then
+    python3 - "$catalog" "$script_directory" <<'PY' || die "$catalog is not a valid tombstone catalog"
+import sys
+from pathlib import Path
+
+catalog_path, scripts = sys.argv[1:3]
+sys.path.insert(0, scripts)
+import supported_models
+
+document = supported_models.read_json(Path(catalog_path).read_text(encoding="utf-8"))
+if not isinstance(document, dict) or document.get("schemaVersion") != 4:
+    raise SystemExit("tombstone envelope requires a schema 4 catalog")
+channel = document.get("channel")
+if channel not in supported_models.CHANNELS:
+    raise SystemExit(f"tombstone envelope requires a valid channel, got {channel!r}")
+models = document.get("models")
+if not isinstance(models, list) or not models:
+    raise SystemExit("tombstone envelope requires a non-empty models list")
+errors = supported_models.destination_errors(document, channel)
+if errors:
+    raise SystemExit("; ".join(errors))
+PY
+  else
+    # A catalog offering any Mac enables exactly the Macs its own channel offers
+    # (scripts/supported-models.json); only an empty catalog lists none. The
+    # channel comes from the catalog itself, which says which one it is signed for.
+    python3 "$script_directory/supported_models.py" check-catalog "$catalog" ||
+      die "$catalog does not enable exactly the Macs its channel offers"
+  fi
   (( $(file_size "$signature") == 64 )) || die "a catalog signature must be 64 bytes"
   python3 - "$catalog" "$signature" "$output" <<'PY'
 import base64
@@ -845,18 +869,19 @@ channels_main() {
   shift
   case $subcommand in
     envelope)
-      local catalog="" signature="" output=""
+      local catalog="" signature="" output="" tombstone="false"
       while (( $# > 0 )); do
         case $1 in
           --catalog) catalog=${2:-}; shift 2 ;;
           --signature) signature=${2:-}; shift 2 ;;
           --output) output=${2:-}; shift 2 ;;
+          --tombstone) tombstone="true"; shift ;;
           *) channels_usage ;;
         esac
       done
       [[ -n $catalog && -n $signature && -n $output ]] || channels_usage
       verify_catalog "$catalog" "$signature"
-      build_envelope "$catalog" "$signature" "$output"
+      build_envelope "$catalog" "$signature" "$output" "$tombstone"
       echo "envelope=$output"
       ;;
     empty-catalog)
