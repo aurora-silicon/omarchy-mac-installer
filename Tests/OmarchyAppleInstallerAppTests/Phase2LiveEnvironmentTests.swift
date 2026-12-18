@@ -161,8 +161,7 @@
       XCTAssertEqual(existing[0].sourceIdentifier, "disk0s3")
     }
 
-    func testBareStubAndPartialInstallProduceDedicatedBlockingGuidanceDistinctFromCompleteInstall()
-    {
+    func testBareStubAndPartialInstallProduceActionableRemovalRefusalOnWelcomeAndPreparePlan() {
       let stub = StoragePartition(
         identifier: "disk0s3",
         uuid: "33333333-3333-3333-3333-333333333333",
@@ -174,29 +173,90 @@
         partition: stub,
         volumeName: "Omarchy"
       )
+      // Welcome keeps complete-install refusal separate from bare stub's dedicated blocking card,
+      // while `preparePlan` (`includeIncompleteRemnants: true`) routes straight to Screen A2
+      // (`existingInstallChoice`) with actionable Remove Omarchy guidance (never `.unclassified`).
       XCTAssertTrue(
         LiveInstallerEnvironment.existingInstalls(in: nil, recognition: bareRecognition).isEmpty
       )
+      let barePrepareRefusal = LiveInstallerEnvironment.existingInstalls(
+        in: nil,
+        recognition: bareRecognition,
+        includeIncompleteRemnants: true
+      )
+      XCTAssertEqual(barePrepareRefusal.count, 1)
+      XCTAssertEqual(barePrepareRefusal[0].sourceIdentifier, "disk0s3")
       let bareReason = LiveInstallerEnvironment.incompleteInstallBlockingReason(
         for: bareRecognition)
       XCTAssertTrue(bareReason?.contains("Remove Omarchy") == true)
       XCTAssertTrue(bareReason?.contains("disk0s3") == true)
-      let bareSummary = LiveInstallerEnvironment.incompleteInstallEngineSummary(
-        for: bareRecognition)
-      XCTAssertTrue(bareSummary?.allSatisfy(\.isASCII) == true)
 
       let partialRecognition = StorageInstallRecognition.partialInstall(partitions: [stub])
       XCTAssertTrue(
         LiveInstallerEnvironment.existingInstalls(in: nil, recognition: partialRecognition).isEmpty
       )
+      let partialPrepareRefusal = LiveInstallerEnvironment.existingInstalls(
+        in: nil,
+        recognition: partialRecognition,
+        includeIncompleteRemnants: true
+      )
+      XCTAssertEqual(partialPrepareRefusal.count, 1)
+      XCTAssertEqual(partialPrepareRefusal[0].sourceIdentifier, "disk0s3")
       let partialReason = LiveInstallerEnvironment.incompleteInstallBlockingReason(
         for: partialRecognition
       )
       XCTAssertTrue(partialReason?.contains("Remove Omarchy") == true)
-      let partialSummary = LiveInstallerEnvironment.incompleteInstallEngineSummary(
-        for: partialRecognition
+    }
+
+    func testPythonFallbackRefusesWhenStagedStubSizeDriftsFromBundledMetadata() throws {
+      // M3 Air (`j613ap`): bundled `["13.5", "14.8.3"]` selects 2.5 GB stub while staged
+      // `["26.6.2"]` selects 6 GB stub -> fallback MUST refuse instead of risking layout drift!
+      let m3Air = HostFirmwareProfile(
+        deviceClass: "j613ap",
+        chipID: 0x8122,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
       )
-      XCTAssertTrue(partialSummary?.allSatisfy(\.isASCII) == true)
+      let macOS26OnlyMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.validatePythonFallbackStubSizeParity(
+          firmware: m3Air,
+          stagedMetadata: macOS26OnlyMeta
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? NativePlanningError,
+          .stubSizeDriftOnFallback(
+            stagedStubSizeBytes: FirmwareCatalog.macOS26StubSizeBytes,
+            bundledStubSizeBytes: FirmwareCatalog.defaultStubSizeBytes
+          )
+        )
+      }
+
+      // M1 Pro (`j314sap`): both bundled and staged edge select 2.5 GB stub -> allowed!
+      let m1Pro = HostFirmwareProfile(
+        deviceClass: "j314sap",
+        chipID: 0x6000,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
+      )
+      let edgeMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["13.5", "14.8.3", "26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      XCTAssertNoThrow(
+        try LiveInstallerEnvironment.validatePythonFallbackStubSizeParity(
+          firmware: m1Pro,
+          stagedMetadata: edgeMeta
+        )
+      )
     }
 
     // MARK: - B4: Native Firmware & Resize Diagnostics Map to Existing PlainLanguage Cards
@@ -213,17 +273,29 @@
       XCTAssertTrue(fwDisplay.plainDetail.contains("macOS 26.6.2"))
       XCTAssertTrue(fwDisplay.remedy?.contains("26.6.2") == true)
 
-      let resizeNotice = try XCTUnwrap(
+      for error in [
+        NativePlanningError.inconsistentResizeMetrics("mismatch") as any Error,
+        AppleSiliconHostInspectionError.inconsistentResizeMetrics("malformed") as any Error,
+      ] {
+        let resizeNotice = try XCTUnwrap(NativeInstallPlanner.engineFailureNotice(for: error))
+        XCTAssertEqual(resizeNotice.reason, .inconsistentMacOSResizeMetrics)
+        let resizeDisplay = PlainLanguage.failure(
+          for: EngineXPCSubmissionError.engineFailed(resizeNotice)
+        )
+        XCTAssertEqual(resizeDisplay.headline, "macOS storage resize metrics couldn’t be verified")
+        XCTAssertTrue(resizeDisplay.remedy?.contains("Remove Omarchy") == true)
+      }
+
+      let driftNotice = try XCTUnwrap(
         NativeInstallPlanner.engineFailureNotice(
-          for: NativePlanningError.inconsistentResizeMetrics("mismatch")
+          for: NativePlanningError.stubSizeDriftOnFallback(
+            stagedStubSizeBytes: FirmwareCatalog.macOS26StubSizeBytes,
+            bundledStubSizeBytes: FirmwareCatalog.defaultStubSizeBytes
+          )
         )
       )
-      XCTAssertEqual(resizeNotice.reason, .inconsistentMacOSResizeMetrics)
-      let resizeDisplay = PlainLanguage.failure(
-        for: EngineXPCSubmissionError.engineFailed(resizeNotice)
-      )
-      XCTAssertEqual(resizeDisplay.headline, "macOS storage resize metrics couldn’t be verified")
-      XCTAssertTrue(resizeDisplay.remedy?.contains("Remove Omarchy") == true)
+      XCTAssertTrue(driftNotice.diskUnchanged)
+      XCTAssertTrue(driftNotice.summary.contains("stub size"))
     }
 
     // MARK: - B5: LiveInstallerEnvironment Execution Authorization Wiring

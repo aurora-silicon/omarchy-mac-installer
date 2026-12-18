@@ -199,6 +199,26 @@
       ) {
         XCTAssertEqual($0 as? OwnerIdentityError, .absentFromPrebootAdminMetadata)
       }
+
+      // Malformed or all-zero APFSCryptoUserUUID marked `VolumeOwner = true` MUST throw
+      // (matching `omarchy_recovery.py:48-54,225-226`) instead of silently skipping.
+      for badUUID in ["not-a-uuid", SourceBootstrapOwnerRecord.zeroUUID] {
+        let badListUsers = try PropertyListSerialization.data(
+          fromPropertyList: [
+            "Users": [
+              ["APFSCryptoUserUUID": Self.ownerUID, "VolumeOwner": true],
+              ["APFSCryptoUserUUID": badUUID, "VolumeOwner": true],
+            ]
+          ],
+          format: .xml,
+          options: 0
+        )
+        XCTAssertThrowsError(
+          try APFSVolumeOwnershipResolver.parseVolumeOwnerUUIDs(listUsersPlist: badListUsers)
+        ) {
+          XCTAssertEqual($0 as? OwnerIdentityError, .invalidUUID("APFSCryptoUserUUID"))
+        }
+      }
     }
 
     func testResolveUniqueAndTargetOrBootstrapOwnerMatchesRecoveryOwnerSemantics() throws {
@@ -413,6 +433,11 @@
                   "Roles": ["System"],
                 ],
                 [
+                  "DeviceIdentifier": "disk4s2",
+                  "APFSVolumeUUID": Self.sourcePrebootUUID,
+                  "Roles": ["Preboot"],
+                ],
+                [
                   "DeviceIdentifier": "disk4s5",
                   "APFSVolumeUUID": Self.sourceGroupUUID,
                   "Roles": ["Data"],
@@ -435,6 +460,104 @@
       XCTAssertEqual(resolved.sourceGroupUUID, Self.sourceGroupUUID)
       XCTAssertEqual(resolved.sourcePrebootUUID, Self.sourcePrebootUUID)
       XCTAssertEqual(resolved.sourcePrebootMountPath, prebootMount)
+
+      // Missing container Preboot volume fails closed.
+      let missingPrebootQuerier = StubSystemQuerier(
+        infoByTarget: querier.infoByTarget,
+        apfsList: [
+          "Containers": [
+            [
+              "ContainerReference": "disk4",
+              "Volumes": [
+                [
+                  "DeviceIdentifier": "disk4s1",
+                  "APFSVolumeUUID": realSystemUUID,
+                  "Roles": ["System"],
+                ],
+                [
+                  "DeviceIdentifier": "disk4s5",
+                  "APFSVolumeUUID": Self.sourceGroupUUID,
+                  "Roles": ["Data"],
+                ],
+              ],
+            ]
+          ]
+        ],
+        listUsersByVolume: [:]
+      )
+      XCTAssertThrowsError(
+        try LiveSourceOwnerBootstrapReader(querier: missingPrebootQuerier)
+          .resolveLiveSourceContext()
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .sourcePrebootIdentityChanged)
+      }
+
+      // Duplicate Preboot volumes inside source container fail closed.
+      let duplicatePrebootQuerier = StubSystemQuerier(
+        infoByTarget: querier.infoByTarget,
+        apfsList: [
+          "Containers": [
+            [
+              "ContainerReference": "disk4",
+              "Volumes": [
+                [
+                  "DeviceIdentifier": "disk4s1",
+                  "APFSVolumeUUID": realSystemUUID,
+                  "Roles": ["System"],
+                ],
+                [
+                  "DeviceIdentifier": "disk4s2",
+                  "APFSVolumeUUID": Self.sourcePrebootUUID,
+                  "Roles": ["Preboot"],
+                ],
+                [
+                  "DeviceIdentifier": "disk4s9",
+                  "APFSVolumeUUID": "99999999-9999-9999-9999-999999999991",
+                  "Roles": ["Preboot"],
+                ],
+              ],
+            ]
+          ]
+        ],
+        listUsersByVolume: [:]
+      )
+      XCTAssertThrowsError(
+        try LiveSourceOwnerBootstrapReader(querier: duplicatePrebootQuerier)
+          .resolveLiveSourceContext()
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .sourcePrebootIdentityChanged)
+      }
+
+      // Container Preboot UUID mismatching `BooterDeviceIdentifier` fails closed.
+      let mismatchedPrebootQuerier = StubSystemQuerier(
+        infoByTarget: querier.infoByTarget,
+        apfsList: [
+          "Containers": [
+            [
+              "ContainerReference": "disk4",
+              "Volumes": [
+                [
+                  "DeviceIdentifier": "disk4s1",
+                  "APFSVolumeUUID": realSystemUUID,
+                  "Roles": ["System"],
+                ],
+                [
+                  "DeviceIdentifier": "disk4s2",
+                  "APFSVolumeUUID": "77777777-7777-7777-7777-777777777777",
+                  "Roles": ["Preboot"],
+                ],
+              ],
+            ]
+          ]
+        ],
+        listUsersByVolume: [:]
+      )
+      XCTAssertThrowsError(
+        try LiveSourceOwnerBootstrapReader(querier: mismatchedPrebootQuerier)
+          .resolveLiveSourceContext()
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .sourcePrebootIdentityChanged)
+      }
 
       // Ambiguous duplicate System volume in the same group fails closed.
       let ambiguousQuerier = StubSystemQuerier(

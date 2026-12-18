@@ -1,5 +1,6 @@
 #if os(macOS)
   import CoreFoundation
+  import Darwin
   import Foundation
 
   /// Read-only APFS container resize limits reported by
@@ -26,6 +27,12 @@
       self.currentSizeBytes = currentSizeBytes
       self.containerCurrentSizeBytes = containerCurrentSizeBytes
       self.maximumSizeBytes = maximumSizeBytes
+    }
+
+    /// Execution-safe minimum matching `omarchy_asahi.py:1885-1899`
+    /// (`max(MinimumSizePreferred, MinimumSizeNoGuard)` when both are present).
+    public var effectiveMinimumSizeBytes: UInt64 {
+      max(minimumPreferredSizeBytes, minimumNoGuardSizeBytes ?? 0)
     }
   }
 
@@ -539,6 +546,9 @@
 
     /// Install-policy recognition distinguishing clean disks, trapped
     /// containers, complete installs, bare stubs, and partial remnants.
+    ///
+    /// Scans all non-system GPT partitions for Omarchy markers regardless of
+    /// whether macOS is at index 1 or Apple Recovery is last.
     public func recognizeForInstall(
       osLabel: String = "Omarchy"
     ) -> StorageInstallRecognition {
@@ -555,24 +565,23 @@
       if !complete.isEmpty {
         return .completeInstalls(complete)
       }
-      guard partitions.count >= 3,
-        partitions[0].contentType == "Apple_APFS_ISC",
-        partitions[1].identifier == macOSPhysicalStoreIdentifier,
-        partitions[1].contentType == "Apple_APFS",
-        partitions[partitions.count - 1].contentType == "Apple_APFS_Recovery"
-      else {
+      let nonSystemPartitions = partitions.filter { partition in
+        partition.identifier != macOSPhysicalStoreIdentifier
+          && partition.contentType != "Apple_APFS_ISC"
+          && partition.contentType != "Apple_APFS_Recovery"
+      }
+      guard !nonSystemPartitions.isEmpty else {
         return .clean
       }
-      let middle = Array(partitions[2..<(partitions.count - 1)])
-      guard !middle.isEmpty else {
-        return .clean
-      }
-      if middle.count == 1,
-        let bareVolumeName = bareStubVolumeName(for: middle[0], expectedLabel: osLabel)
+      if nonSystemPartitions.count == 1,
+        let bareVolumeName = bareStubVolumeName(
+          for: nonSystemPartitions[0],
+          expectedLabel: osLabel
+        )
       {
-        return .bareStub(partition: middle[0], volumeName: bareVolumeName)
+        return .bareStub(partition: nonSystemPartitions[0], volumeName: bareVolumeName)
       }
-      let hasPartialMarkers = middle.contains { partition in
+      let hasPartialMarkers = nonSystemPartitions.contains { partition in
         if partition.contentType == "EFI" && partition.volumeName == Self.replaceESPLabel {
           return true
         }
@@ -589,7 +598,7 @@
         return false
       }
       if hasPartialMarkers {
-        return .partialInstall(partitions: middle)
+        return .partialInstall(partitions: nonSystemPartitions)
       }
       return .clean
     }
@@ -745,36 +754,72 @@
     }
   }
 
+  /// Result of probing `/Library` on a mounted APFS System volume.
+  enum MountedSystemLibraryState: Equatable, Sendable {
+    case present
+    case absent
+    case unreadablePermissionDenied
+  }
+
+  /// Result of reading `SystemVersion*.plist` on a mounted APFS System volume,
+  /// distinguishing genuinely absent plists (`ENOENT`) from permission-denied
+  /// reads (`EACCES`/`EPERM`) that root Python (`osenum.py:218-233`) can read.
+  enum MountedSystemVersionResult: Equatable, Sendable {
+    case found(String)
+    case notFound
+    case unreadablePermissionDenied
+  }
+
   /// Optional read-only check on already-mounted APFS System volumes so live
   /// probing can verify `/Library` and `SystemVersion.plist` without ever
   /// mounting unmounted volumes.
   protocol MountedSystemVolumeInspecting: Sendable {
-    func hasLibraryDirectory(atMountPoint mountPoint: String) -> Bool
-    func productVersion(atMountPoint mountPoint: String) -> String?
+    func libraryState(atMountPoint mountPoint: String) -> MountedSystemLibraryState
+    func productVersionResult(atMountPoint mountPoint: String) -> MountedSystemVersionResult
   }
 
   struct FoundationMountedSystemVolumeInspector: MountedSystemVolumeInspecting {
-    func hasLibraryDirectory(atMountPoint mountPoint: String) -> Bool {
+    func libraryState(atMountPoint mountPoint: String) -> MountedSystemLibraryState {
       let path = URL(fileURLWithPath: mountPoint, isDirectory: true)
         .appendingPathComponent("Library", isDirectory: true).path
-      return FileManager.default.fileExists(atPath: path)
+      var status = stat()
+      if stat(path, &status) == 0 {
+        return .present
+      }
+      if errno == ENOENT || errno == ENOTDIR {
+        return .absent
+      }
+      return .unreadablePermissionDenied
     }
 
-    func productVersion(atMountPoint mountPoint: String) -> String? {
+    func productVersionResult(atMountPoint mountPoint: String) -> MountedSystemVersionResult {
       let base = URL(fileURLWithPath: mountPoint, isDirectory: true)
         .appendingPathComponent("System/Library/CoreServices", isDirectory: true)
       for name in ["SystemVersion.plist", "SystemVersion-disabled.plist"] {
         let url = base.appendingPathComponent(name, isDirectory: false)
-        if let data = try? Data(contentsOf: url),
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
+        if fd < 0 {
+          if errno == ENOENT || errno == ENOTDIR {
+            continue
+          }
+          // `EACCES` / `EPERM` (e.g. a stub created under a private umask):
+          // root execution can still read this plist, so do not collapse it to
+          // `version = nil`!
+          return .unreadablePermissionDenied
+        }
+        defer { Darwin.close(fd) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? handle.read(upToCount: 1_048_576),
           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil)
             as? [String: Any],
           let version = plist["ProductVersion"] as? String,
           !version.isEmpty
-        {
-          return version
+        else {
+          return .notFound
         }
+        return .found(version)
       }
-      return nil
+      return .notFound
     }
   }
 
@@ -831,7 +876,10 @@
       let fileVault = try boolean("FileVault", in: root)
       let rootContainerSize = try unsignedInteger("APFSContainerSize", in: root)
       let rootContainerFree = try unsignedInteger("APFSContainerFree", in: root)
-      let rootVolumeGroupUUID = root["APFSVolumeGroupID"] as? String
+      let rootVolumeGroupUUID = try string("APFSVolumeGroupID", in: root)
+      guard !rootVolumeGroupUUID.isEmpty else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil.APFSVolumeGroupID")
+      }
 
       let rootLimitsPlist = try propertyList(
         try commands.run(.apfsResizeLimits(rootContainerID)),
@@ -874,9 +922,21 @@
       let isTrapped = physicalStoreSize > rootContainerCeiling
       let maxAllowedMinimum =
         isTrapped ? max(rootContainerSize, physicalStoreSize) : rootContainerSize
+      guard rootContainerSize > 0, rootContainerCeiling > 0, physicalStoreSize > 0,
+        physicalStoreSize >= rootContainerCeiling,
+        rootContainerFree <= rootContainerSize
+      else {
+        throw AppleSiliconHostInspectionError.unsupportedStorage(
+          "invalid-apfs-size-relationship"
+        )
+      }
+      // Match `omarchy_asahi.py:1885-1899`: accept `MinimumSizeNoGuard > MinimumSizePreferred`
+      // as long as both are strictly within `1...maxAllowedMinimum`, and surface
+      // inconsistent resize limits via `.inconsistentResizeMetrics` so
+      // `PlainLanguage` renders the dedicated resize-metrics remediation card.
       let noGuardValid =
         rootLimits.minimumNoGuardSizeBytes.map {
-          $0 > 0 && $0 <= rootLimits.minimumPreferredSizeBytes && $0 <= maxAllowedMinimum
+          $0 > 0 && $0 <= maxAllowedMinimum
         } ?? true
       let currentValid =
         rootLimits.currentSizeBytes.map {
@@ -887,17 +947,14 @@
         } ?? true
       let containerCurrentValid =
         rootLimits.containerCurrentSizeBytes.map { $0 == rootContainerCeiling } ?? true
-      guard rootContainerSize > 0, rootContainerCeiling > 0, physicalStoreSize > 0,
-        physicalStoreSize >= rootContainerCeiling,
-        rootContainerFree <= rootContainerSize,
-        rootLimits.minimumPreferredSizeBytes > 0,
+      guard rootLimits.minimumPreferredSizeBytes > 0,
         rootLimits.minimumPreferredSizeBytes <= maxAllowedMinimum,
         noGuardValid,
         currentValid,
         containerCurrentValid
       else {
-        throw AppleSiliconHostInspectionError.unsupportedStorage(
-          "invalid-apfs-size-relationship"
+        throw AppleSiliconHostInspectionError.inconsistentResizeMetrics(
+          "inconsistent macOS resize metrics"
         )
       }
 
@@ -973,9 +1030,8 @@
       guard diskSizeBytes > 0 else {
         throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil-disk-size")
       }
-      if let infoSize = optionalUnsignedInteger("Size", in: diskInfo),
-        infoSize != diskSizeBytes
-      {
+      let infoSize = try unsignedInteger("Size", in: diskInfo)
+      guard infoSize == diskSizeBytes else {
         throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil-disk-size-mismatch")
       }
       let deviceTreePath = (diskInfo["DeviceTreePath"] as? String) ?? ""
@@ -988,6 +1044,13 @@
       }
       guard rawPartitions.count <= 32 else {
         throw AppleSiliconHostInspectionError.unsupportedStorage("too-many-partitions")
+      }
+      // Match `.28/diskutil.py:96-97`: verify `Partitions[0]["Content"] == "Apple_APFS_ISC"`
+      // on the raw `diskutil list -plist` partition entry before sorting.
+      if contentScheme == "GUID_partition_scheme" {
+        guard (rawPartitions[0]["Content"] as? String) == "Apple_APFS_ISC" else {
+          throw AppleSiliconHostInspectionError.unsupportedStorage("missing-apple-apfs-isc")
+        }
       }
 
       var partitions = [StoragePartition]()
@@ -1211,7 +1274,7 @@
       storeIdentifier: String,
       storeUUID: String,
       isBootedMacOS: Bool,
-      bootedVolumeGroupUUID: String?,
+      bootedVolumeGroupUUID: String,
       volumeGroupsByContainer: [String: [ParsedVolumeGroup]],
       resizeLimits: APFSResizeLimits?
     ) throws -> StorageAPFSContainer {
@@ -1247,7 +1310,7 @@
         let volUUID = try string("APFSVolumeUUID", in: item)
         let name = (item["Name"] as? String) ?? ""
         let roles = (item["Roles"] as? [String]) ?? []
-        let inUse = optionalUnsignedInteger("CapacityInUse", in: item)
+        let inUse = try strictOptionalUnsignedInteger("CapacityInUse", in: item)
         let rawMount = item["MountPoint"] as? String
         let mountPoint = (rawMount?.isEmpty == false) ? rawMount : nil
         let groupUUID = groupByVolumeUUID[volUUID] ?? groupByVolumeDevice[devID]
@@ -1297,7 +1360,7 @@
       volumes: [StorageAPFSVolume],
       volumeGroups: [StorageAPFSVolumeGroup],
       isBootedMacOS: Bool,
-      bootedVolumeGroupUUID: String?
+      bootedVolumeGroupUUID: String
     ) throws -> [StorageAPFSOSInstallation] {
       let preboots = volumes.filter { $0.roles == ["Preboot"] }
       let recoveries = volumes.filter { $0.roles == ["Recovery"] }
@@ -1324,8 +1387,7 @@
         }
         let isBootedGroup =
           isBootedMacOS
-          && (bootedVolumeGroupUUID == nil
-            || group.uuid.caseInsensitiveCompare(bootedVolumeGroupUUID!) == .orderedSame)
+          && group.uuid.caseInsensitiveCompare(bootedVolumeGroupUUID) == .orderedSame
         let isStub: Bool
         let version: String?
         let inspectionState: StorageAPFSOSInspectionState
@@ -1334,9 +1396,25 @@
           version = operatingSystemVersion()
           inspectionState = .verifiedMounted
         } else if let mountPoint = system.mountPoint {
-          isStub = !mountedVolumes.hasLibraryDirectory(atMountPoint: mountPoint)
-          version = mountedVolumes.productVersion(atMountPoint: mountPoint)
-          inspectionState = .verifiedMounted
+          let libraryState = mountedVolumes.libraryState(atMountPoint: mountPoint)
+          let versionResult = mountedVolumes.productVersionResult(atMountPoint: mountPoint)
+          if libraryState == .unreadablePermissionDenied
+            || versionResult == .unreadablePermissionDenied
+          {
+            // A private-umask volume readable only by root cannot be safely
+            // classified unprivileged without risking `layout_digest` drift.
+            isStub = false
+            version = nil
+            inspectionState = .unmountedUnverified
+          } else {
+            isStub = (libraryState == .absent)
+            if case .found(let foundVersion) = versionResult {
+              version = foundVersion
+            } else {
+              version = nil
+            }
+            inspectionState = .verifiedMounted
+          }
         } else {
           // Read-only probe never mounts unmounted APFS System volumes and
           // never guesses stub status or version from partition size or usage.
@@ -1409,11 +1487,37 @@
     }
 
     private func parseResizeLimits(_ plist: [String: Any]) throws -> APFSResizeLimits {
-      let preferred = try unsignedInteger("MinimumSizePreferred", in: plist)
-      let noGuard = optionalUnsignedInteger("MinimumSizeNoGuard", in: plist)
-      let current = optionalUnsignedInteger("CurrentSize", in: plist)
-      let containerCurrent = optionalUnsignedInteger("ContainerCurrentSize", in: plist)
-      let maximum = optionalUnsignedInteger("MaximumSize", in: plist)
+      guard
+        let preferred = try strictOptionalUnsignedInteger(
+          "MinimumSizePreferred",
+          in: plist,
+          asResizeMetric: true
+        )
+      else {
+        throw AppleSiliconHostInspectionError.inconsistentResizeMetrics(
+          "missing MinimumSizePreferred"
+        )
+      }
+      let noGuard = try strictOptionalUnsignedInteger(
+        "MinimumSizeNoGuard",
+        in: plist,
+        asResizeMetric: true
+      )
+      let current = try strictOptionalUnsignedInteger(
+        "CurrentSize",
+        in: plist,
+        asResizeMetric: true
+      )
+      let containerCurrent = try strictOptionalUnsignedInteger(
+        "ContainerCurrentSize",
+        in: plist,
+        asResizeMetric: true
+      )
+      let maximum = try strictOptionalUnsignedInteger(
+        "MaximumSize",
+        in: plist,
+        asResizeMetric: true
+      )
       return APFSResizeLimits(
         minimumPreferredSizeBytes: preferred,
         minimumNoGuardSizeBytes: noGuard,
@@ -1447,24 +1551,48 @@
     }
 
     private func unsignedInteger(_ key: String, in values: [String: Any]) throws -> UInt64 {
-      guard let value = optionalUnsignedInteger(key, in: values) else {
+      guard let raw = values[key], let value = parseExactUnsignedInteger(raw) else {
         throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil.\(key)")
       }
       return value
     }
 
-    private func optionalUnsignedInteger(_ key: String, in values: [String: Any]) -> UInt64? {
-      guard let value = values[key] as? NSNumber,
-        CFGetTypeID(value) != CFBooleanGetTypeID(),
-        value.int64Value >= 0
+    private func strictOptionalUnsignedInteger(
+      _ key: String,
+      in values: [String: Any],
+      asResizeMetric: Bool = false
+    ) throws -> UInt64? {
+      guard let raw = values[key] else {
+        return nil
+      }
+      guard let value = parseExactUnsignedInteger(raw) else {
+        if asResizeMetric {
+          throw AppleSiliconHostInspectionError.inconsistentResizeMetrics(
+            "malformed resize metric \(key)"
+          )
+        }
+        throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil.\(key)")
+      }
+      return value
+    }
+
+    private func parseExactUnsignedInteger(_ raw: Any) -> UInt64? {
+      guard let number = raw as? NSNumber,
+        CFGetTypeID(number) != CFBooleanGetTypeID(),
+        !CFNumberIsFloatType(number)
       else {
         return nil
       }
-      return value.uint64Value
+      if number.compare(NSNumber(value: 0)) == .orderedAscending {
+        return nil
+      }
+      return UInt64(exactly: number)
     }
 
     private func boolean(_ key: String, in values: [String: Any]) throws -> Bool {
-      guard let value = values[key] as? NSNumber else {
+      guard let value = values[key] as? NSNumber,
+        CFGetTypeID(value) == CFBooleanGetTypeID()
+      else {
         throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil.\(key)")
       }
       return value.boolValue

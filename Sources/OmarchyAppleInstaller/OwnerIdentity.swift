@@ -239,13 +239,16 @@
       for user in users {
         guard let flag = user["VolumeOwner"] as? NSNumber,
           CFGetTypeID(flag) == CFBooleanGetTypeID(),
-          flag.boolValue,
-          let rawUUID = user["APFSCryptoUserUUID"] as? String,
-          let uuid = UUID(uuidString: rawUUID),
-          uuid.uuidString != SourceBootstrapOwnerRecord.zeroUUID
+          flag.boolValue
         else {
           continue
         }
+        // Fail closed on any malformed or all-zero `APFSCryptoUserUUID` marked
+        // `VolumeOwner = true`, matching `omarchy_recovery.py:48-54,225-226`.
+        let uuid = try canonicalUUID(
+          user["APFSCryptoUserUUID"] as? String,
+          role: "APFSCryptoUserUUID"
+        )
         owners.insert(uuid)
       }
       return owners
@@ -565,7 +568,7 @@
       guard let containers = apfsList["Containers"] as? [[String: Any]] else {
         throw OwnerIdentityError.ownershipProbeFailed("diskutil-apfs-list-containers")
       }
-      var matchedSystemUUIDs = [UUID]()
+      var matchedSystems = [(uuid: UUID, container: [String: Any])]()
       for container in containers {
         let volumes = (container["Volumes"] as? [[String: Any]]) ?? []
         for volume in volumes {
@@ -592,23 +595,51 @@
           guard observedUUID == volumeUUID else {
             throw OwnerIdentityError.sourceGroupIdentityChanged
           }
-          matchedSystemUUIDs.append(volumeUUID)
+          matchedSystems.append((uuid: volumeUUID, container: container))
         }
       }
-      guard matchedSystemUUIDs.count == 1 else {
+      guard matchedSystems.count == 1 else {
         throw OwnerIdentityError.sourceSystemVolumeUnavailable
       }
-      let sourceSystemUUID = matchedSystemUUIDs[0]
+      let sourceSystemUUID = matchedSystems[0].uuid
+      let sourceContainer = matchedSystems[0].container
+      let sourceContainerReference = sourceContainer["ContainerReference"] as? String
+      if let rootContainerReference,
+        let sourceContainerReference,
+        sourceContainerReference != rootContainerReference
+      {
+        throw OwnerIdentityError.sourceGroupIdentityChanged
+      }
 
-      // Verify the source Preboot device and mounted mount point carry the exact
-      // same Preboot VolumeUUID (`omarchy_recovery.py:231-233`).
+      // Independently locate the unique `Preboot`-role volume inside the source
+      // APFS container (matching `.28/osenum.py:144-152,199-216`) and verify its
+      // UUID and device identifier match both `BooterDeviceIdentifier` and the
+      // live mounted Preboot volume (`omarchy_recovery.py:231-233`).
+      let sourceContainerVolumes = (sourceContainer["Volumes"] as? [[String: Any]]) ?? []
+      let prebootVolumes = sourceContainerVolumes.filter { volume in
+        let roles = (volume["Roles"] as? [String]) ?? []
+        return roles == ["Preboot"]
+      }
+      guard prebootVolumes.count == 1 else {
+        throw OwnerIdentityError.sourcePrebootIdentityChanged
+      }
+      let containerPrebootUUID = try APFSVolumeOwnershipResolver.canonicalUUID(
+        prebootVolumes[0]["APFSVolumeUUID"] as? String,
+        role: "expectedSourcePrebootUUID"
+      )
+      guard let containerPrebootDevice = prebootVolumes[0]["DeviceIdentifier"] as? String,
+        containerPrebootDevice == booterDevice
+      else {
+        throw OwnerIdentityError.sourcePrebootIdentityChanged
+      }
+
       let booterInfo = try parsePlist(
         try querier.diskutilInfoPlist(target: booterDevice),
         role: "diskutil-info-preboot-device"
       )
-      if let rootContainerReference,
+      if let sourceContainerReference,
         let booterContainer = booterInfo["APFSContainerReference"] as? String,
-        booterContainer != rootContainerReference
+        booterContainer != sourceContainerReference
       {
         throw OwnerIdentityError.sourcePrebootIdentityChanged
       }
@@ -616,6 +647,9 @@
         booterInfo["VolumeUUID"] as? String,
         role: "expectedSourcePrebootUUID"
       )
+      guard expectedPrebootUUID == containerPrebootUUID else {
+        throw OwnerIdentityError.sourcePrebootIdentityChanged
+      }
       guard let prebootMountPoint = booterInfo["MountPoint"] as? String,
         prebootMountPoint.hasPrefix("/"),
         !prebootMountPoint.contains("\0")
@@ -630,7 +664,7 @@
         mountedPrebootInfo["VolumeUUID"] as? String,
         role: "sourcePrebootUUID"
       )
-      guard observedPrebootUUID == expectedPrebootUUID else {
+      guard observedPrebootUUID == containerPrebootUUID else {
         throw OwnerIdentityError.sourcePrebootIdentityChanged
       }
 
@@ -640,7 +674,7 @@
         expectedSourceGroupUUID: sourceGroup.uuidString,
         targetGroupUUID: targetGroupUUID,
         sourcePrebootUUID: observedPrebootUUID.uuidString,
-        expectedSourcePrebootUUID: expectedPrebootUUID.uuidString,
+        expectedSourcePrebootUUID: containerPrebootUUID.uuidString,
         sourcePrebootMountPath: prebootMountPoint
       )
     }

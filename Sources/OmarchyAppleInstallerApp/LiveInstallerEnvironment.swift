@@ -135,10 +135,18 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }
     )
 
-    let outcome = try await gate.run(
-      engineUnavailableMessage: PlainLanguage.engineUnavailable,
-      engineIdentityMismatchMessage: PlainLanguage.engineIdentityMismatch
-    )
+    let outcome: HostInspectionGateOutcome
+    do {
+      outcome = try await gate.run(
+        engineUnavailableMessage: PlainLanguage.engineUnavailable,
+        engineIdentityMismatchMessage: PlainLanguage.engineIdentityMismatch
+      )
+    } catch {
+      if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
+        throw EngineXPCSubmissionError.engineFailed(notice)
+      }
+      throw error
+    }
 
     switch outcome {
     case .activeWork(let helperWorking, let activeResize):
@@ -428,9 +436,17 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     let payloadBytesOnDisk = prefetch.bytesOnDisk(for: release.assets.payload)
     let planningReserve = release.assets.planningReserveBytes(
       payloadBytesOnDisk: payloadBytesOnDisk)
-    let freshTopology = try await Task.detached(priority: .userInitiated) {
-      try StorageTopologyProbe().probe()
-    }.value
+    let freshTopology: StorageTopology
+    do {
+      freshTopology = try await Task.detached(priority: .userInitiated) {
+        try StorageTopologyProbe().probe()
+      }.value
+    } catch {
+      if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
+        throw EngineXPCSubmissionError.engineFailed(notice)
+      }
+      throw error
+    }
     let freshHost = try await Task.detached(priority: .userInitiated) {
       try AppleSiliconHostInspector().inspect(using: freshTopology)
     }.value
@@ -462,20 +478,13 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }.value
       let metadata = try InstallerPayloadMetadata.load(from: release.assets.metadata.fileURL)
       let topologyRecognition = freshTopology.recognizeForInstall(osLabel: metadata.defaultOSName)
-      if case .completeInstalls = topologyRecognition {
-        return .existingInstallChoice(
-          Self.existingInstalls(in: nil, recognition: topologyRecognition)
-        )
-      }
-      if let incompleteSummary = Self.incompleteInstallEngineSummary(for: topologyRecognition) {
-        throw EngineXPCSubmissionError.engineFailed(
-          EngineFailureNotice(
-            reason: .unclassified,
-            exitStatus: 1,
-            diskUnchanged: true,
-            summary: incompleteSummary
-          )
-        )
+      let refusalTargets = Self.existingInstalls(
+        in: nil,
+        recognition: topologyRecognition,
+        includeIncompleteRemnants: true
+      )
+      if !refusalTargets.isEmpty {
+        return .existingInstallChoice(refusalTargets)
       }
       do {
         signedInspection = try EngineInspectionRunner().inspectNative(
@@ -489,7 +498,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       } catch NativePlanningError.unverifiedUnmountedOSContainer {
         // Explicit fallback to the staged catalog Python engine ONLY when an
         // unmounted non-booted APFS OS container requires root/mount inspection
-        // in `osenum.py` so `layout_digest` never diverges from execution.
+        // in `osenum.py`, and ONLY when bundled vs staged `stubSize` match so
+        // Python `inspect` cannot drift from execution's `layout_digest`.
+        do {
+          try Self.validatePythonFallbackStubSizeParity(
+            firmware: firmware,
+            stagedMetadata: metadata
+          )
+        } catch {
+          if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
+            throw EngineXPCSubmissionError.engineFailed(notice)
+          }
+          throw error
+        }
         let stagedEngine = release.assets.engine
         let archive = try PinnedAsahiEngineArchive(
           fileURL: stagedEngine.fileURL,
@@ -528,20 +549,27 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     progress(AssetProgressUpdate(stage: .planning, rows: collector.rows()))
 
-    // Existing installs are never replaced or joined: report them and let
-    // the session refuse (including complete installs smaller than the macOS 26
-    // replacement floor).
+    // Existing installs and incomplete Omarchy remnants are never replaced or
+    // joined: report them and let the session refuse with Remove Omarchy guidance.
     let existing = Self.existingInstalls(
       in: signedInspection.validated,
-      recognition: effectiveRecognition
+      recognition: effectiveRecognition,
+      includeIncompleteRemnants: true
     )
     if !existing.isEmpty {
       return .existingInstallChoice(existing)
     }
+    let noGuardExtraReserve = Self.noGuardAdditionalReserveBytes(
+      for: freshTopology,
+      inventory: inventory
+    )
+    let effectiveReserve =
+      planningReserve.addingReportingOverflow(noGuardExtraReserve).overflow
+      ? UInt64.max : planningReserve + noGuardExtraReserve
     let recommendation = try InstallerAllocationRecommendation(
       inventory: inventory,
       targetBytes: omarchyBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
-      reservedBytes: planningReserve,
+      reservedBytes: effectiveReserve,
       snapshotConstraint: {
         APFSSnapshotInspector().constraint(in: freshTopology)
       }
@@ -931,13 +959,58 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
   }
 
+  /// Refuses the bundled-metadata Python fallback when the staged catalog's
+  /// `supported_fw` selects a different stub size than bundled `installer_data.json`
+  /// (e.g. M3 Air J613 staged `26.6.2` 6 GB stub vs bundled 2.5 GB stub),
+  /// preventing `layout_digest` drift between `inspect` and `install`.
+  static func validatePythonFallbackStubSizeParity(
+    firmware: HostFirmwareProfile,
+    stagedMetadata: InstallerPayloadMetadata,
+    firmwareCatalog: FirmwareCatalog = .current
+  ) throws {
+    let stagedStubSize = firmwareCatalog.stubSizeBytes(
+      host: firmware,
+      supportedFirmware: stagedMetadata.supportedFirmware
+    )
+    let bundledStubSize = firmwareCatalog.stubSizeBytes(
+      host: firmware,
+      supportedFirmware: InstallerPayloadMetadata.bundledDefault.supportedFirmware
+    )
+    guard stagedStubSize == bundledStubSize else {
+      throw NativePlanningError.stubSizeDriftOnFallback(
+        stagedStubSizeBytes: stagedStubSize,
+        bundledStubSizeBytes: bundledStubSize
+      )
+    }
+  }
+
+  static func noGuardAdditionalReserveBytes(
+    for topology: StorageTopology,
+    inventory: ValidatedEngineInventory
+  ) -> UInt64 {
+    let planner = NativeInstallPlanner()
+    var extra: UInt64 = 0
+    for candidate in inventory.candidates where candidate.kind == "resize" {
+      let delta = planner.noGuardAdditionalReserveBytes(
+        for: topology,
+        sourceIdentifier: candidate.sourceIdentifier,
+        plannedMinimumContainerBytes: candidate.minimumContainerBytes
+      )
+      extra = max(extra, delta)
+    }
+    return extra
+  }
+
   /// Existing complete Omarchy installs reported either as engine `replace`
   /// candidates or via `StorageInstallRecognition.completeInstalls` (which also
   /// catches complete 4-partition installs smaller than the macOS 26 6 GB stub
-  /// replacement floor). Read at Welcome and during `preparePlan`.
+  /// replacement floor). When `includeIncompleteRemnants` is true (used in
+  /// `preparePlan`), bare stubs and partial remnants also map into actionable
+  /// existing-install refusal so Screen A2 directs the owner to Remove Omarchy.
   static func existingInstalls(
     in engine: ValidatedEngineTranscript?,
-    recognition: StorageInstallRecognition? = nil
+    recognition: StorageInstallRecognition? = nil,
+    includeIncompleteRemnants: Bool = false
   ) -> [ExistingInstallDisplay] {
     var result = [ExistingInstallDisplay]()
     var seenSources = Set<String>()
@@ -953,7 +1026,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         }
       }
     }
-    if case .completeInstalls(let installs) = recognition {
+    switch recognition {
+    case .completeInstalls(let installs):
       for install in installs {
         let source = install.stubPartition.identifier
         guard seenSources.insert(source).inserted else { continue }
@@ -968,11 +1042,36 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           )
         )
       }
+    case .bareStub(let partition, _) where includeIncompleteRemnants:
+      if seenSources.insert(partition.identifier).inserted {
+        result.append(
+          ExistingInstallDisplay(
+            sourceIdentifier: partition.identifier,
+            sizeDescription: PlainLanguage.bytes(partition.sizeBytes)
+          )
+        )
+      }
+    case .partialInstall(let partitions) where includeIncompleteRemnants:
+      let identifiers = partitions.map(\.identifier).joined(separator: ", ")
+      if !identifiers.isEmpty, seenSources.insert(identifiers).inserted {
+        let total = partitions.reduce(UInt64(0)) { sum, part in
+          let (next, overflow) = sum.addingReportingOverflow(part.sizeBytes)
+          return overflow ? UInt64.max : next
+        }
+        result.append(
+          ExistingInstallDisplay(
+            sourceIdentifier: identifiers,
+            sizeDescription: PlainLanguage.bytes(total)
+          )
+        )
+      }
+    default:
+      break
     }
     return result
   }
 
-  /// Distinct install-time blocking copy for bare stubs and partial Omarchy
+  /// Distinct Welcome-screen blocking copy for bare stubs and partial Omarchy
   /// remnants recognized by `StorageInstallRecognition`, directing the owner to
   /// `Installation → Remove Omarchy…` without conflating them with a complete
   /// installed system.
@@ -987,24 +1086,6 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       let identifiers = partitions.map(\.identifier).joined(separator: ", ")
       return
         "An incomplete Omarchy installation (\(identifiers)) was found on this Mac. Choose Installation → Remove Omarchy… from the menu bar to inspect and clean it up before starting a new installation."
-    case .clean, .trappedContainer, .completeInstalls, nil:
-      return nil
-    }
-  }
-
-  /// Printable-ASCII summary for `EngineFailureNotice` when an incomplete
-  /// Omarchy remnant blocks plan preparation.
-  static func incompleteInstallEngineSummary(
-    for recognition: StorageInstallRecognition?
-  ) -> String? {
-    switch recognition {
-    case .bareStub(let partition, let volumeName):
-      return
-        "Unfinished \(volumeName) startup container (\(partition.identifier)) found; run Installation -> Remove Omarchy before installing."
-    case .partialInstall(let partitions):
-      let identifiers = partitions.map(\.identifier).joined(separator: ", ")
-      return
-        "Incomplete Omarchy installation (\(identifiers)) found; run Installation -> Remove Omarchy before installing."
     case .clean, .trappedContainer, .completeInstalls, nil:
       return nil
     }

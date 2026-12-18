@@ -56,14 +56,41 @@
         IOKitHostFirmwareReader.parseChipID(Data([0x00, 0x60, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]))
       )
 
-      // Printable ASCII up to first NUL succeeds; control chars and non-ASCII bytes fail closed.
+      // `compatible` list parser requires NUL termination and strict printable ASCII across
+      // EVERY NUL-delimited element (never silently ignoring trailing non-ASCII garbage!).
       XCTAssertEqual(
-        IOKitHostFirmwareReader.parsePrintableASCII(Data("j314sap\0apple,arm-platform\0".utf8)),
-        "j314sap"
+        IOKitHostFirmwareReader.parseNULTerminatedASCIIList(
+          Data("K116cAP\0Mac17,10\0AppleARM\0".utf8)
+        ),
+        ["K116cAP", "Mac17,10", "AppleARM"]
       )
-      XCTAssertNil(IOKitHostFirmwareReader.parsePrintableASCII(Data([0x00])))
-      XCTAssertNil(IOKitHostFirmwareReader.parsePrintableASCII(Data([0x6A, 0x80, 0x33, 0x00])))
-      XCTAssertNil(IOKitHostFirmwareReader.parsePrintableASCII(Data("j314\nsap\0".utf8)))
+      XCTAssertNil(IOKitHostFirmwareReader.parseNULTerminatedASCIIList(Data("j314sap".utf8)))
+      XCTAssertNil(IOKitHostFirmwareReader.parseNULTerminatedASCIIList(Data([0x00])))
+      XCTAssertNil(
+        IOKitHostFirmwareReader.parseNULTerminatedASCIIList(
+          Data([0x6A, 0x33, 0x31, 0x34, 0x00, 0xFF, 0x00])
+        )
+      )
+      XCTAssertNil(
+        IOKitHostFirmwareReader.parseNULTerminatedASCIIList(Data("j314sap\0\0AppleARM\0".utf8))
+      )
+
+      // `system-firmware-version` single-string parser requires NUL termination, rejects
+      // embedded NULs, control chars, and non-ASCII bytes.
+      XCTAssertEqual(
+        IOKitHostFirmwareReader.parseNULTerminatedASCIIString(Data("mBoot-18000.161.10\0".utf8)),
+        "mBoot-18000.161.10"
+      )
+      XCTAssertNil(
+        IOKitHostFirmwareReader.parseNULTerminatedASCIIString(Data("mBoot-18000.161.10".utf8))
+      )
+      XCTAssertNil(
+        IOKitHostFirmwareReader.parseNULTerminatedASCIIString(Data("mBoot\0extra\0".utf8))
+      )
+      XCTAssertNil(
+        IOKitHostFirmwareReader.parseNULTerminatedASCIIString(Data([0x6D, 0x80, 0x00]))
+      )
+      XCTAssertNil(IOKitHostFirmwareReader.parseNULTerminatedASCIIString(Data("mBoot\n1\0".utf8)))
     }
 
     func testFirmwareCatalogCoversAllBoardFamiliesAndRefusesUnsupportedBoards() throws {
@@ -258,7 +285,8 @@
         }
       }
 
-      // 4. Parse & enforce `allowed_device_classes` and `excluded_device_classes`.
+      // 4. Parse & enforce exact case-sensitive `allowed_device_classes` and
+      //    `excluded_device_classes` (matching `omarchy_asahi.py:1598-1602`).
       let filteredJSON = """
         {
           "os_list": [{
@@ -283,9 +311,21 @@
       XCTAssertThrowsError(try filtered.validateDeviceQualification(deviceClass: "j700ap")) {
         XCTAssertEqual($0 as? NativePlanningError, .imageNotQualifiedForDevice("j700ap"))
       }
+      // Exact case-sensitive membership: uppercase `"J314SAP"` in metadata does NOT match
+      // lowercase host device class `"j314sap"` (matching Python `board not in allowed`).
+      let upperCaseAllowed = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["13.5"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions,
+        allowedDeviceClasses: ["J314SAP"]
+      )
+      XCTAssertThrowsError(try upperCaseAllowed.validateDeviceQualification(deviceClass: "j314sap"))
+      {
+        XCTAssertEqual($0 as? NativePlanningError, .imageNotQualifiedForDevice("j314sap"))
+      }
     }
 
-    func testResizeMetricsRejectMismatchedCurrentSizeContainerCurrentSizeAndNoGuard() throws {
+    func testResizeMetricsAcceptHigherNoGuardWithGuardrailAndRejectInconsistentSizes() throws {
       let firmware = Self.firmware(deviceClass: "j314sap", chipID: 0x6000)
       let planner = NativeInstallPlanner()
       let baseBundle = try RawDiskutilBundle.cleanDisk(
@@ -293,23 +333,80 @@
       )
       let baseTopology = try baseBundle.probeTopology(macOSVersion: firmware.macOSVersion)
       let macOSContainer = try XCTUnwrap(baseTopology.macOSContainer)
+      let baseLimits = try XCTUnwrap(macOSContainer.resizeLimits)
 
+      // 1. `MinimumSizeNoGuard > MinimumSizePreferred` (still `<= totalBytes`) is accepted per
+      //    `omarchy_asahi.py:1885-1899`, preserves `omarchy_planner.py` `layout_digest` parity,
+      //    and `noGuardAdditionalReserveBytes` guards the planned resize against crossing `noGuard`.
+      let higherNoGuard = baseLimits.minimumPreferredSizeBytes + 50 * Self.gb
+      let higherLimits = APFSResizeLimits(
+        minimumPreferredSizeBytes: baseLimits.minimumPreferredSizeBytes,
+        minimumNoGuardSizeBytes: higherNoGuard,
+        currentSizeBytes: macOSContainer.capacityCeilingBytes,
+        containerCurrentSizeBytes: macOSContainer.capacityCeilingBytes
+      )
+      let higherContainer = StorageAPFSContainer(
+        containerReference: macOSContainer.containerReference,
+        containerUUID: macOSContainer.containerUUID,
+        physicalStoreIdentifier: macOSContainer.physicalStoreIdentifier,
+        physicalStoreUUID: macOSContainer.physicalStoreUUID,
+        capacityCeilingBytes: macOSContainer.capacityCeilingBytes,
+        capacityFreeBytes: macOSContainer.capacityFreeBytes,
+        volumes: macOSContainer.volumes,
+        volumeGroups: macOSContainer.volumeGroups,
+        osInstallations: macOSContainer.osInstallations,
+        resizeLimits: higherLimits
+      )
+      let higherTopology = StorageTopology(
+        diskIdentifier: baseTopology.diskIdentifier,
+        diskSizeBytes: baseTopology.diskSizeBytes,
+        isInternal: true,
+        fileVaultEnabled: true,
+        macOSContainerIdentifier: baseTopology.macOSContainerIdentifier,
+        macOSContainerUUID: baseTopology.macOSContainerUUID,
+        macOSPhysicalStoreIdentifier: baseTopology.macOSPhysicalStoreIdentifier,
+        macOSPhysicalStoreUUID: baseTopology.macOSPhysicalStoreUUID,
+        macOSContainerSizeBytes: baseTopology.macOSContainerSizeBytes,
+        macOSContainerCeilingBytes: baseTopology.macOSContainerCeilingBytes,
+        macOSContainerFreeBytes: baseTopology.macOSContainerFreeBytes,
+        macOSPhysicalStoreSizeBytes: baseTopology.macOSPhysicalStoreSizeBytes,
+        macOSResizeLimits: higherLimits,
+        partitions: baseTopology.partitions,
+        containers: [higherContainer]
+      )
+      let inspectedHigher = try planner.inspect(topology: higherTopology, firmware: firmware)
+      let higherCandidate = try XCTUnwrap(inspectedHigher.validated.inventory?.candidates.first)
+      let extraReserve = planner.noGuardAdditionalReserveBytes(
+        for: higherTopology,
+        sourceIdentifier: higherCandidate.sourceIdentifier,
+        plannedMinimumContainerBytes: higherCandidate.minimumContainerBytes
+      )
+      XCTAssertGreaterThan(extraReserve, 0)
+      let rec = try InstallerAllocationRecommendation(
+        inventory: try XCTUnwrap(inspectedHigher.validated.inventory),
+        reservedBytes: extraReserve
+      )
+      let resultingContainerSize = higherCandidate.lengthBytes - rec.maximumBytes
+      XCTAssertGreaterThanOrEqual(resultingContainerSize, higherLimits.effectiveMinimumSizeBytes)
+
+      // 2. Out-of-range `MinimumSizeNoGuard > totalBytes`, mismatched `CurrentSize`, and
+      //    mismatched `ContainerCurrentSize` fail closed with `.inconsistentResizeMetrics`.
       let badCases: [APFSResizeLimits] = [
         APFSResizeLimits(
-          minimumPreferredSizeBytes: macOSContainer.resizeLimits!.minimumPreferredSizeBytes,
-          minimumNoGuardSizeBytes: macOSContainer.resizeLimits!.minimumPreferredSizeBytes + 1,
+          minimumPreferredSizeBytes: baseLimits.minimumPreferredSizeBytes,
+          minimumNoGuardSizeBytes: macOSContainer.capacityCeilingBytes + 1,
           currentSizeBytes: macOSContainer.capacityCeilingBytes,
           containerCurrentSizeBytes: macOSContainer.capacityCeilingBytes
         ),
         APFSResizeLimits(
-          minimumPreferredSizeBytes: macOSContainer.resizeLimits!.minimumPreferredSizeBytes,
-          minimumNoGuardSizeBytes: macOSContainer.resizeLimits!.minimumNoGuardSizeBytes,
+          minimumPreferredSizeBytes: baseLimits.minimumPreferredSizeBytes,
+          minimumNoGuardSizeBytes: baseLimits.minimumNoGuardSizeBytes,
           currentSizeBytes: macOSContainer.capacityCeilingBytes - 4_096,
           containerCurrentSizeBytes: macOSContainer.capacityCeilingBytes
         ),
         APFSResizeLimits(
-          minimumPreferredSizeBytes: macOSContainer.resizeLimits!.minimumPreferredSizeBytes,
-          minimumNoGuardSizeBytes: macOSContainer.resizeLimits!.minimumNoGuardSizeBytes,
+          minimumPreferredSizeBytes: baseLimits.minimumPreferredSizeBytes,
+          minimumNoGuardSizeBytes: baseLimits.minimumNoGuardSizeBytes,
           currentSizeBytes: macOSContainer.capacityCeilingBytes,
           containerCurrentSizeBytes: macOSContainer.capacityCeilingBytes - 4_096
         ),
@@ -933,15 +1030,20 @@
       XCTAssertThrowsError(
         try InstallerAllocationRecommendation(inventory: exhaustedInventory)
       )
-      let fakeExhaustedPlan = ValidatedEnginePlan(
-        planDigest: "sha256:" + String(repeating: "9", count: 64),
+      // Construct a canonically formatted plan with a real bare 64-hex `plan_digest` so
+      // `omarchy_execution.admit_execution` passes request/identity/binding/layout validation and
+      // reaches `_select_candidate`, rejecting with the real capacity reason (`approved extent changed`).
+      let exhaustedOffset =
+        exhaustedCandidate.offsetBytes + exhaustedCandidate.lengthBytes
+        - exhaustedCandidate.minimumInstallBytes
+      let provisionalExhaustedPlan = EnginePlanMessage(
+        planDigest: "",
         deviceIdentifier: "apple,j314s",
         storeIdentifier: exhaustedInventory.systemStoreIdentifier,
         layoutDigest: exhaustedInventory.layoutDigest,
         candidateKind: exhaustedCandidate.kind,
         sourceIdentifier: exhaustedCandidate.sourceIdentifier,
-        offsetBytes: exhaustedCandidate.offsetBytes + exhaustedCandidate.lengthBytes
-          - exhaustedCandidate.minimumInstallBytes,
+        offsetBytes: exhaustedOffset,
         lengthBytes: exhaustedCandidate.minimumInstallBytes,
         engineVersion: "v0.9.2-omarchy.20261216.12a0cadddbbd",
         engineDigest: "sha256:" + String(repeating: "d", count: 64),
@@ -950,15 +1052,32 @@
         repairManifestDigest: nil,
         requiredHumanSteps: NativeInstallPlanner.requiredHumanSteps
       )
+      let canonicalExhaustedPlan = ValidatedEnginePlan(
+        planDigest: provisionalExhaustedPlan.computedPlanDigest,
+        deviceIdentifier: provisionalExhaustedPlan.deviceIdentifier,
+        storeIdentifier: provisionalExhaustedPlan.storeIdentifier,
+        layoutDigest: provisionalExhaustedPlan.layoutDigest,
+        candidateKind: provisionalExhaustedPlan.candidateKind,
+        sourceIdentifier: provisionalExhaustedPlan.sourceIdentifier,
+        offsetBytes: provisionalExhaustedPlan.offsetBytes,
+        lengthBytes: provisionalExhaustedPlan.lengthBytes,
+        engineVersion: provisionalExhaustedPlan.engineVersion,
+        engineDigest: provisionalExhaustedPlan.engineDigest,
+        metadataDigest: provisionalExhaustedPlan.metadataDigest,
+        payloadDigest: provisionalExhaustedPlan.payloadDigest,
+        repairManifestDigest: nil,
+        requiredHumanSteps: provisionalExhaustedPlan.requiredHumanSteps
+      )
       let exhaustedPy = try runIndependentRawPlistPythonCheck(
         bundle: exhaustedBundle,
         firmware: firmware,
         metadata: edgeMeta,
         requireFirmwareEligibility: true,
         swiftTranscript: nil,
-        swiftPlan: fakeExhaustedPlan
+        swiftPlan: canonicalExhaustedPlan
       )
       XCTAssertEqual(exhaustedPy.status, "admission_rejected", exhaustedPy.detail)
+      XCTAssertEqual(exhaustedPy.detail, "approved extent changed")
       XCTAssertEqual(exhaustedPy.pythonLayoutDigest, exhaustedInventory.layoutDigest)
 
       // 4. Stale system firmware (Neo on 26.6 trying edge 26.6.2) -> refused by BOTH Swift & Python!
@@ -1090,6 +1209,7 @@
     private struct PythonDifferentialResult: Decodable {
       let status: String
       let detail: String
+      let usedRealUpstreamModules: Bool?
       let pythonStubSize: UInt64?
       let pythonLayoutDigest: String?
       let pythonCandidateCount: Int?
@@ -1099,11 +1219,48 @@
       let admittedCandidateIdentityDigest: String?
     }
 
+    /// Resolves and SHA-256-verifies the locked `.28` engine base tarball from
+    /// `Engine/source-lock.json` (`~/.cache/omarchy-engine/<base_sha256>` or
+    /// `OMARCHY_ENGINE_BASE_TARBALL`) so differential parity tests execute the
+    /// REAL locked `.28` `diskutil.py`, `osenum.py`, `osinstall.py`, `util.py`,
+    /// and `main.py` modules rather than hand-rolled stand-ins.
+    private static func resolveLockedEngineBaseTarball() throws -> (path: String, sha256: String) {
+      let lockURL = Self.repoRoot.appendingPathComponent("Engine/source-lock.json")
+      let lockData = try Data(contentsOf: lockURL)
+      guard
+        let lockJSON = try JSONSerialization.jsonObject(with: lockData) as? [String: Any],
+        let incremental = lockJSON["incremental_build"] as? [String: Any],
+        let expectedSHA = incremental["base_sha256"] as? String,
+        expectedSHA.count == 64
+      else {
+        throw XCTSkip("Engine/source-lock.json missing incremental_build.base_sha256")
+      }
+      var candidates = [String]()
+      if let envOverride = ProcessInfo.processInfo.environment["OMARCHY_ENGINE_BASE_TARBALL"],
+        !envOverride.isEmpty
+      {
+        candidates.append(envOverride)
+      }
+      let homeCache = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".cache/omarchy-engine/\(expectedSHA)").path
+      candidates.append(homeCache)
+      for path in candidates where FileManager.default.isReadableFile(atPath: path) {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        if actual == expectedSHA {
+          return (path, expectedSHA)
+        }
+      }
+      throw XCTSkip(
+        "Locked .28 engine tarball (\(expectedSHA)) not cached at \(homeCache); skipping real-upstream differential parity check"
+      )
+    }
+
     /// Passes ONLY raw base64-encoded `diskutil` plists, mounted-volume filesystem
-    /// facts, firmware profile, and metadata JSON to Python so Python parses the
-    /// raw plists independently via upstream `DiskUtil`/`OSEnum`/`InstallerMain`
-    /// logic before running `omarchy_firmware`, `omarchy_planner`, and
-    /// `omarchy_execution.admit_execution`.
+    /// facts, firmware profile, and metadata JSON to Python, executing the REAL
+    /// locked `.28` `diskutil.DiskUtil`, `osenum.OSEnum`, `osinstall.OSInstaller`,
+    /// `util`, and `main.InstallerMain` alongside repo `Engine/overlay/src`
+    /// (`omarchy_firmware`, `omarchy_planner`, `omarchy_contract`, `omarchy_execution`).
     private func runIndependentRawPlistPythonCheck(
       bundle: RawDiskutilBundle,
       firmware: HostFirmwareProfile,
@@ -1112,6 +1269,7 @@
       swiftTranscript: Data?,
       swiftPlan: ValidatedEnginePlan?
     ) throws -> PythonDifferentialResult {
+      let lockedTarball = try Self.resolveLockedEngineBaseTarball()
       let overlaySrc = Self.repoRoot.appendingPathComponent("Engine/overlay/src").path
       let bindingDigest = "sha256:" + String(repeating: "1", count: 64)
       let trustRootFingerprint = "sha256:" + String(repeating: "2", count: 64)
@@ -1141,6 +1299,7 @@
 
       var inputObject: [String: Any] = [
         "overlay_src": overlaySrc,
+        "base_tarball": lockedTarball.path,
         "patch_path": Self.repoRoot.appendingPathComponent(
           "Engine/patches/0001-omarchy-engine-runtime.patch"
         ).path,
@@ -1188,277 +1347,272 @@
       }
 
       let script = """
-        import base64, json, os, plistlib, re, sys, tempfile
-        from dataclasses import dataclass
+        import base64, json, os, plistlib, re, subprocess, sys, tarfile, tempfile
         from pathlib import Path
         from types import SimpleNamespace
 
         payload = json.loads(sys.stdin.read())
-        sys.path.insert(0, payload["overlay_src"])
-
-        PART_ALIGN = 1024 * 1024
-        STUB_SIZE = (2_500_000_000 // PART_ALIGN) * PART_ALIGN
-        STUB_SIZE_MACOS26 = (6_000_000_000 // PART_ALIGN) * PART_ALIGN
-        FREE_THRESHOLD = 16 * 1024 * 1024
-        MIN_FREE_OS = 38_000_000_000
-        MIN_FREE = 1_000_000_000
-
-        def align_up(v, a):
-            return (v + a - 1) // a * a
-
-        def align_down(v, a):
-            return v // a * a
-
-        def psize(v):
-            v = v.upper().replace(" ", "")
-            base = 1000
-            if len(v) >= 2 and v[-2] == "I":
-                base = 1024
-                v = v[:-2] + v[-1]
-            for suffix, power in (("TB", 4), ("GB", 3), ("MB", 2), ("KB", 1), ("B", 0), ("", 0)):
-                if v.endswith(suffix):
-                    return int(float(v[:-len(suffix)]) * (base ** power))
-            raise ValueError(v)
-
-        def split_ver(s):
-            parts = re.split(r"[-,. ]", s)
-            out = []
-            for p in parts:
-                try:
-                    out.append(int(p))
-                except ValueError:
-                    out.append(p)
-            if len(out) > 3 and out[-2] == "beta":
-                out[-3] -= 1
-                out[-2] = 99
-            return tuple(out)
-
-        class FakeOSInstaller:
-            def __init__(self, dutil, data, template):
-                self.template = template
-                self.min_size = sum(align_up(psize(p["size"]), PART_ALIGN) for p in template["partitions"])
-                self.expandable = any(p.get("expand", False) for p in template["partitions"])
-                self.min_recommended_size = self.min_size * 2 if self.expandable else self.min_size
-
-        sys.modules["osinstall"] = SimpleNamespace(OSInstaller=FakeOSInstaller)
-        sys.modules["util"] = SimpleNamespace(align_down=align_down, align_up=align_up, psize=psize, split_ver=split_ver)
-
-        import omarchy_contract, omarchy_execution, omarchy_firmware, omarchy_planner
-
-        @dataclass
-        class IPSW:
-            version: str; min_macos: str; min_iboot: str; min_sfr: str
-            expert_only: bool; devices: list; url: str
-
-        patch_text = Path(payload["patch_path"]).read_text()
-        main_patch = patch_text.split("diff --git a/src/main.py")[1].split("diff --git")[0]
-        added = []
-        for line in main_patch.splitlines():
-            if line.startswith("+    IPSW(") or (added and not added[-1].endswith("),")):
-                if line.startswith("+"):
-                    added.append(line[1:].strip())
-        patched_ipsws = eval("[" + " ".join(added) + "]", {"IPSW": IPSW})
-        upstream_ipsws = [
-            IPSW("12.3.1", "12.1", "iBoot-7459.101.3", "21.5.258.0.0,0", False, None, "12.3.1"),
-            IPSW("12.3", "12.1", "iBoot-7459.101.2", "21.5.230.0.0,0", False, None, "12.3"),
-            IPSW("13.5", "13.0", "iBoot-8422.141.2", "22.7.74.0.0,0", False, None, "13.5"),
-            IPSW("14.8.3", "14.6", "iBoot-10151.140.19", "23.10.220.0.0,0", False,
-                 ["j433ap", "j434ap", "j504ap", "j613ap", "j615ap", "j514sap", "j514cap",
-                  "j514map", "j516sap", "j516cap", "j516map"], "14.8.3"),
-        ]
-        IPSW_VERSIONS = patched_ipsws + upstream_ipsws
-        CHIP_MIN_VER = {
-            0x8103: "11.0", 0x6000: "12.0", 0x6001: "12.0", 0x6002: "12.3",
-            0x8112: "12.4", 0x6020: "13.1", 0x6021: "13.1", 0x6022: "13.4",
-            0x8122: "14.8.3", 0x6030: "14.8.3", 0x6031: "14.8.3", 0x6034: "14.8.3",
-            0x6040: "26.6", 0x6041: "26.6", 0x6050: "27.2",
-            0x8132: "26.6", 0x8142: "26.5.1", 0x8140: "26.6",
-        }
-        DEVICES = {
-            "j314sap": SimpleNamespace(min_ver="12.0", expert_only=False),
-            "j413ap": SimpleNamespace(min_ver="12.4", expert_only=False),
-            "j613ap": SimpleNamespace(min_ver="14.8.3", expert_only=False),
-            "j616sap": SimpleNamespace(min_ver="26.6.2", expert_only=False),
-            "j700ap": SimpleNamespace(min_ver="26.6", expert_only=False),
-        }
-
-        fw = payload["firmware"]
-        sysinfo = SimpleNamespace(**fw)
-        chip_min = CHIP_MIN_VER.get(sysinfo.chip_id)
-        device = DEVICES.get(sysinfo.device_class)
-        if not chip_min or not device or device.expert_only:
-            print(json.dumps({"status": "unsupported", "detail": "unsupported device"}))
-            raise SystemExit(0)
-
-        template = payload["metadata"]["os_list"][0]
-        if payload["require_firmware_eligibility"]:
-            board = sysinfo.device_class
-            allowed = template.get("allowed_device_classes")
-            excluded = template.get("excluded_device_classes", [])
-            if (allowed is not None and board not in allowed) or board in excluded:
-                print(json.dumps({"status": "image_disqualified", "detail": "this image is not qualified for this Mac"}))
-                raise SystemExit(0)
-            try:
-                minver, avail = omarchy_firmware.available_ipsws(
-                    IPSW_VERSIONS, CHIP_MIN_VER, sysinfo, device,
-                    template.get("supported_fw"), False, split_ver
-                )
-                omarchy_firmware.require_available(minver, avail, split_ver)
-            except omarchy_firmware.FirmwareRequirementError as err:
-                print(json.dumps({"status": "firmware_rejected", "detail": str(err)}))
-                raise SystemExit(0)
-
-        stub_sz = omarchy_firmware.stub_size(
-            IPSW_VERSIONS, CHIP_MIN_VER, sysinfo, device, payload["metadata"], split_ver,
-            default_size=STUB_SIZE, macos26_size=STUB_SIZE_MACOS26
-        )
-
-        # Independently parse raw diskutil XML plists exactly like upstream DiskUtil + OSEnum!
-        raw = payload["raw_plists"]
-        def load_b64_plist(s):
-            return plistlib.loads(base64.b64decode(s))
-
-        root_info = load_b64_plist(raw["root_info"])
-        list_plist = load_b64_plist(raw["internal_physical_list"])
-        apfs_list = load_b64_plist(raw["apfs_list"])
-        vg_plist = load_b64_plist(raw["apfs_volumegroups"])
-        part_infos = {k: load_b64_plist(v) for k, v in raw["partition_info"].items()}
-        limits_by_key = {k: load_b64_plist(v) for k, v in raw["resize_limits"].items()}
-        mounted_volumes = raw["mounted_volumes"]
-
-        root_store = root_info["APFSPhysicalStores"][0]["APFSPhysicalStore"]
-        sys_disk = part_infos[root_store]["ParentWholeDisk"]
-        disk_entry = next(d for d in list_plist["AllDisksAndPartitions"] if d["DeviceIdentifier"] == sys_disk)
-        disk_size = disk_entry["Size"]
-        is_gpt = disk_entry["Content"] == "GUID_partition_scheme"
-
-        vg_by_ct = {}
-        for c in vg_plist.get("Containers", []):
-            vg_by_ct[c.get("ContainerReference")] = c.get("VolumeGroups", [])
-            vg_by_ct[c.get("APFSContainerUUID")] = c.get("VolumeGroups", [])
-
-        ctnr_by_store = {}
-        for ct in apfs_list.get("Containers", []):
-            ct = dict(ct)
-            ct["VolumeGroups"] = vg_by_ct.get(ct.get("ContainerReference")) or vg_by_ct.get(ct.get("APFSContainerUUID")) or []
-            for st in ct.get("PhysicalStores", []):
-                ctnr_by_store[st["DeviceIdentifier"]] = ct
-
-        # Upstream DiskUtil.get_disk_usable_range + get_partitions
-        start = 40 * 512
-        end = align_down(disk_size - 34 * 512, 4096)
-        raw_parts = []
-        for dp in disk_entry.get("Partitions", []):
-            name = dp["DeviceIdentifier"]
-            info = part_infos[name]
-            ct = ctnr_by_store.get(name)
-            raw_parts.append(SimpleNamespace(
-                name=name, free=False, type=info["Content"], uuid=info.get("DiskUUID", ""),
-                offset=info["PartitionMapPartitionOffset"], size=info["Size"],
-                label=None, os=[], container=ct, info=info,
-            ))
-        raw_parts.sort(key=lambda p: p.offset)
-        parts = []
-        cursor = start
-        prev_name = sys_disk
-        for part in raw_parts:
-            if (part.offset - cursor) > FREE_THRESHOLD:
-                parts.append(SimpleNamespace(
-                    name=prev_name, free=True, type=None, uuid=None,
-                    offset=cursor, size=(part.offset - cursor),
-                    label=None, os=[], container=None, info={}
-                ))
-            parts.append(part)
-            prev_name = part.name
-            cursor = part.offset + part.size
-        if (end - cursor) > FREE_THRESHOLD:
-            parts.append(SimpleNamespace(
-                name=prev_name, free=True, type=None, uuid=None,
-                offset=cursor, size=(end - cursor),
-                label=None, os=[], container=None, info={}
-            ))
-
-        # Upstream OSEnum.collect_part + collect_os
-        boot_vgid = root_info.get("APFSVolumeGroupID")
-        for part in parts:
-            if part.free or part.container is None:
-                continue
-            ct = part.container
-            by_role = {}
-            by_device = {}
-            for v in ct.get("Volumes", []):
-                by_role.setdefault(tuple(v.get("Roles", [])), []).append(v)
-                by_device[v["DeviceIdentifier"]] = v
-            if len(by_role.get(("Preboot",), [])) != 1 or len(by_role.get(("Recovery",), [])) != 1:
-                continue
-            for vg in ct.get("VolumeGroups", []):
-                datas = [i for i in vg.get("Volumes", []) if i.get("Role") == "Data"]
-                syss = [i for i in vg.get("Volumes", []) if i.get("Role") == "System"]
-                if len(datas) != 1 or len(syss) != 1:
-                    continue
-                sys_vol = by_device[syss[0]["DeviceIdentifier"]]
-                vgid = vg["APFSVolumeGroupUUID"]
-                if part.name == root_store and (boot_vgid is None or vgid.upper() == boot_vgid.upper()):
-                    stub = False
-                    version = sysinfo.macos_ver
-                else:
-                    mp = sys_vol.get("MountPoint")
-                    fs = mounted_volumes.get(mp) if mp else None
-                    if fs is None:
-                        raise RuntimeError(f"Unmounted non-booted OS volume {sys_vol['DeviceIdentifier']} has no mock fs")
-                    stub = not fs["hasLibrary"]
-                    version = fs.get("productVersion")
-                part.os.append(SimpleNamespace(
-                    vgid=vgid, label=sys_vol.get("Name", ""), stub=stub, version=version
-                ))
-
-        # Upstream InstallerMain.get_min_free_space + can_resize + omarchy_runtime resizable_parts
-        is_edu_128gb = disk_size < 150 * 1024 * 1024 * 1024
-        free_parts = [p for p in parts if p.free and p.size >= STUB_SIZE]
-        resizable_parts = []
-        for p in parts:
-            if p.free or p.type != "Apple_APFS" or p.container is None:
-                continue
-            has_any_os = bool(p.os and any(o.version for o in p.os))
-            has_non_stub = bool(p.os and any(o.version and not o.stub for o in p.os))
-            min_free = MIN_FREE_OS if (has_any_os and not is_edu_128gb) else MIN_FREE
-            can_resize = p.container["CapacityFree"] > (min_free + 500_000_000)
-            if can_resize or has_non_stub:
-                resizable_parts.append(p)
-
-        class FakeInstaller:
-            def __init__(self):
-                self.data = payload["metadata"]
-                self.sys_disk = sys_disk
-                self.parts = parts
-                self.dutil = SimpleNamespace(get_disk_size=lambda _: disk_size)
-            def get_resize_bounds(self, part):
-                ct = part.container
-                lim = limits_by_key.get(ct["ContainerReference"]) or limits_by_key.get(part.name)
-                return {
-                    "total_bytes": ct["CapacityCeiling"],
-                    "free_bytes": ct["CapacityFree"],
-                    "diskutil_minimum_bytes": lim["MinimumSizePreferred"],
-                }
-
-        try:
-            collected = omarchy_planner.collect_inventory(
-                FakeInstaller(),
-                free_parts if is_gpt else [],
-                resizable_parts if is_gpt else [],
-                stub_sz,
-                PART_ALIGN,
-            )
-        except omarchy_planner.PlanningError as err:
-            print(json.dumps({"status": "planning_rejected", "detail": str(err), "pythonStubSize": stub_sz}))
-            raise SystemExit(0)
-
-        live = omarchy_contract.normalized_inventory(
-            collected["system_store_identifier"], collected["candidates"]
-        )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            upstream_dir = root / "upstream"
+            upstream_dir.mkdir()
+            wanted = {
+                "bugs.py", "diskutil.py", "m1n1.py", "main.py", "osenum.py",
+                "osinstall.py", "reporting.py", "stub.py", "system.py",
+                "urlcache.py", "util.py",
+            }
+            with tarfile.open(payload["base_tarball"], "r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    rel = member.name.lstrip("./")
+                    base = os.path.basename(rel)
+                    if base.startswith("._"):
+                        continue
+                    if ("/" not in rel and base in wanted) or (
+                        rel.startswith("asahi_firmware/") and rel.endswith(".py")
+                    ):
+                        dest = upstream_dir / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(tf.extractfile(member).read())
+
+            # Put repo Engine/overlay/src FIRST, then locked .28 upstream modules.
+            sys.path.insert(0, str(upstream_dir))
+            sys.path.insert(0, payload["overlay_src"])
+
+            import diskutil, main as upstream_main, osenum, osinstall, util
+            import omarchy_contract, omarchy_execution, omarchy_firmware, omarchy_planner
+
+            # Apply any newer patched CHIP_MIN_VER / DEVICES / IPSW_VERSIONS additions from the
+            # current repo's 0001-omarchy-engine-runtime.patch on top of locked .28 main.py.
+            patch_text = Path(payload["patch_path"]).read_text()
+            main_patch = patch_text.split("diff --git a/src/main.py")[1].split("diff --git")[0]
+            chip_min_ver = dict(upstream_main.CHIP_MIN_VER)
+            for c, v in re.findall(r'^\\+    (0x[0-9a-f]{4}): "([0-9.]+)",', main_patch, re.M):
+                chip_min_ver[int(c, 16)] = v
+            devices = dict(upstream_main.DEVICES)
+            for b, v in re.findall(r'^\\+    "([jk][0-9]+[a-z]*ap)": +Device\\("([0-9.]+)", False\\),', main_patch, re.M):
+                devices[b] = upstream_main.Device(v, False)
+            added_ipsw_lines = []
+            for line in main_patch.splitlines():
+                if line.startswith("+    IPSW(") or (added_ipsw_lines and not added_ipsw_lines[-1].endswith("),")):
+                    if line.startswith("+"):
+                        added_ipsw_lines.append(line[1:].strip())
+            patched_ipsws = eval("[" + " ".join(added_ipsw_lines) + "]", {"IPSW": upstream_main.IPSW})
+            patched_versions = {ipsw.version for ipsw in patched_ipsws}
+            ipsw_versions = patched_ipsws + [
+                ipsw for ipsw in upstream_main.IPSW_VERSIONS if ipsw.version not in patched_versions
+            ]
+
+            fw = payload["firmware"]
+            raw = payload["raw_plists"]
+            def load_b64_plist(s):
+                return plistlib.loads(base64.b64decode(s))
+
+            root_info = load_b64_plist(raw["root_info"])
+            list_plist = load_b64_plist(raw["internal_physical_list"])
+            apfs_list = load_b64_plist(raw["apfs_list"])
+            vg_plist = load_b64_plist(raw["apfs_volumegroups"])
+            disk_infos = {k: load_b64_plist(v) for k, v in raw["disk_info"].items()}
+            part_infos = {k: load_b64_plist(v) for k, v in raw["partition_info"].items()}
+            limits_by_key = {k: load_b64_plist(v) for k, v in raw["resize_limits"].items()}
+            mounted_volumes = raw["mounted_volumes"]
+
+            boot_vgid = root_info["APFSVolumeGroupID"]
+            sysinfo = SimpleNamespace(
+                device_class=fw["device_class"],
+                chip_id=fw["chip_id"],
+                sys_firmware=fw["sys_firmware"],
+                macos_ver=fw["macos_ver"],
+                sfr_full_ver=fw["sfr_full_ver"],
+                sfr_ver=fw["sfr_full_ver"],
+                fsfr_ver=None,
+                boot_uuid=boot_vgid,
+                boot_mode="macOS",
+            )
+            chip_min = chip_min_ver.get(sysinfo.chip_id)
+            device = devices.get(sysinfo.device_class)
+            if not chip_min or not device or device.expert_only:
+                print(json.dumps({
+                    "status": "unsupported",
+                    "detail": "unsupported device",
+                    "usedRealUpstreamModules": True,
+                }))
+                raise SystemExit(0)
+
+            template = payload["metadata"]["os_list"][0]
+            if payload["require_firmware_eligibility"]:
+                board = sysinfo.device_class
+                allowed = template.get("allowed_device_classes")
+                excluded = template.get("excluded_device_classes", [])
+                if (allowed is not None and board not in allowed) or board in excluded:
+                    print(json.dumps({
+                        "status": "image_disqualified",
+                        "detail": "this image is not qualified for this Mac",
+                        "usedRealUpstreamModules": True,
+                    }))
+                    raise SystemExit(0)
+                try:
+                    minver, avail = omarchy_firmware.available_ipsws(
+                        ipsw_versions, chip_min_ver, sysinfo, device,
+                        template.get("supported_fw"), False, util.split_ver
+                    )
+                    omarchy_firmware.require_available(minver, avail, util.split_ver)
+                except omarchy_firmware.FirmwareRequirementError as err:
+                    print(json.dumps({
+                        "status": "firmware_rejected",
+                        "detail": str(err),
+                        "usedRealUpstreamModules": True,
+                    }))
+                    raise SystemExit(0)
+
+            m_stub26 = re.search(r'^\\+STUB_SIZE_MACOS26 = (.+)$', main_patch, re.M)
+            assert m_stub26 is not None, "STUB_SIZE_MACOS26 missing from runtime patch"
+            stub_size_macos26 = eval(
+                m_stub26.group(1),
+                {"align_down": util.align_down, "psize": util.psize, "PART_ALIGN": upstream_main.PART_ALIGN},
+            )
+            stub_sz = omarchy_firmware.stub_size(
+                ipsw_versions, chip_min_ver, sysinfo, device, payload["metadata"], util.split_ver,
+                default_size=upstream_main.STUB_SIZE,
+                macos26_size=stub_size_macos26,
+            )
+
+            # Build real temporary mountpoint directories so REAL `.28/osenum.py` reads
+            # `/Library` and `System/Library/CoreServices/SystemVersion.plist` from disk!
+            mounts_root = root / "mounts"
+            mounts_root.mkdir()
+            root_store = root_info["APFSPhysicalStores"][0]["APFSPhysicalStore"]
+            vg_by_ct = {}
+            for c in vg_plist.get("Containers", []):
+                vg_by_ct[c.get("ContainerReference")] = c
+                vg_by_ct[c.get("APFSContainerUUID")] = c
+
+            vol_to_mount_dir = {}
+            for ct in apfs_list.get("Containers", []):
+                store_id = ct.get("DesignatedPhysicalStore")
+                for vol in ct.get("Volumes", []):
+                    dev_id = vol["DeviceIdentifier"]
+                    mdir = mounts_root / dev_id
+                    mdir.mkdir(parents=True, exist_ok=True)
+                    roles = vol.get("Roles", [])
+                    if "System" in roles:
+                        if store_id == root_store:
+                            (mdir / "Library").mkdir(exist_ok=True)
+                            cs = mdir / "System/Library/CoreServices"
+                            cs.mkdir(parents=True, exist_ok=True)
+                            (cs / "SystemVersion.plist").write_bytes(
+                                plistlib.dumps({"ProductVersion": fw["macos_ver"]})
+                            )
+                        else:
+                            mp = vol.get("MountPoint")
+                            fs = mounted_volumes.get(mp) if mp else None
+                            if fs is None:
+                                raise RuntimeError(f"Unmounted non-booted OS volume {dev_id} has no mock fs")
+                            if fs["hasLibrary"]:
+                                (mdir / "Library").mkdir(exist_ok=True)
+                            if fs.get("productVersion"):
+                                cs = mdir / "System/Library/CoreServices"
+                                cs.mkdir(parents=True, exist_ok=True)
+                                (cs / "SystemVersion.plist").write_bytes(
+                                    plistlib.dumps({"ProductVersion": fs["productVersion"]})
+                                )
+                    vol_to_mount_dir[dev_id] = str(mdir)
+
+            # Build full `diskutil list -plist` document (physical disk + virtual APFS containers).
+            full_list = dict(list_plist)
+            full_list.setdefault("WholeDisks", [d["DeviceIdentifier"] for d in full_list["AllDisksAndPartitions"]])
+            all_daps = list(full_list["AllDisksAndPartitions"])
+            existing_ids = {d["DeviceIdentifier"] for d in all_daps}
+            for ct in apfs_list.get("Containers", []):
+                cref = ct["ContainerReference"]
+                if cref not in existing_ids:
+                    all_daps.append({"DeviceIdentifier": cref, "APFSVolumes": ct.get("Volumes", [])})
+            full_list["AllDisksAndPartitions"] = all_daps
+
+            class MockDiskUtil(diskutil.DiskUtil):
+                def get(self, *args):
+                    if args == ("list", "-plist"):
+                        return full_list
+                    if args == ("apfs", "list", "-plist"):
+                        return apfs_list
+                    if len(args) == 4 and args[0] == "apfs" and args[1] == "listVolumeGroups" and args[3] == "-plist":
+                        c = vg_by_ct.get(args[2]) or {"ContainerReference": args[2], "VolumeGroups": []}
+                        return {"Containers": [c]}
+                    if len(args) == 3 and args[0] == "info" and args[1] == "-plist":
+                        target = args[2]
+                        if target in disk_infos:
+                            return disk_infos[target]
+                        if target in part_infos:
+                            return part_infos[target]
+                        raise KeyError(f"Unexpected diskutil info target: {target}")
+                    if len(args) == 5 and args[0] == "apfs" and args[1] == "resizeContainer" and args[3] == "limits" and args[4] == "-plist":
+                        return limits_by_key[args[2]]
+                    raise KeyError(f"Unexpected diskutil get: {args}")
+                def mount(self, target):
+                    return vol_to_mount_dir[target]
+
+            class MockOSEnum(osenum.OSEnum):
+                def bputil(self, *args):
+                    raise subprocess.CalledProcessError(1, ["bputil"] + list(args))
+
+            # Execute REAL `.28/diskutil.DiskUtil` + REAL `.28/osenum.OSEnum`!
+            dutil = MockDiskUtil()
+            dutil.get_info()
+            sys_disk = dutil.find_system_disk()
+            parts = dutil.get_partitions(sys_disk)
+            osinfo = MockOSEnum(sysinfo, dutil, sys_disk)
+            osinfo.collect(parts)
+
+            # Execute REAL `.28/main.InstallerMain` methods (`get_min_free_space`, `can_resize`,
+            # `get_resize_bounds`) + REAL `omarchy_planner.collect_inventory`!
+            installer = upstream_main.InstallerMain.__new__(upstream_main.InstallerMain)
+            installer.sysinfo = sysinfo
+            installer.dutil = dutil
+            installer.osinfo = osinfo
+            installer.sys_disk = sys_disk
+            installer.cur_disk = sys_disk
+            installer.parts = parts
+            installer.data = payload["metadata"]
+            installer.expert = False
+            installer.is_edu_128gb = dutil.get_disk_size(sys_disk) < 150 * 1024 * 1024 * 1024
+
+            is_gpt = dutil.disks[sys_disk]["Content"] == "GUID_partition_scheme"
+            free_parts = [p for p in parts if p.free and p.size >= upstream_main.STUB_SIZE]
+            resizable_parts = [p for p in parts if installer.can_resize(p)]
+            # Mirror `omarchy_runtime.py:182-190`: also keep tight non-stub OS containers for shortfalls.
+            inventory_resizable = [
+                p for p in parts
+                if p in resizable_parts or (
+                    p.type == "Apple_APFS"
+                    and p.container is not None
+                    and p.os
+                    and any(o.version and not o.stub for o in p.os)
+                )
+            ]
+
+            try:
+                collected = omarchy_planner.collect_inventory(
+                    installer,
+                    free_parts if is_gpt else [],
+                    inventory_resizable if is_gpt else [],
+                    stub_sz,
+                    upstream_main.PART_ALIGN,
+                )
+            except omarchy_planner.PlanningError as err:
+                print(json.dumps({
+                    "status": "planning_rejected",
+                    "detail": str(err),
+                    "usedRealUpstreamModules": True,
+                    "pythonStubSize": stub_sz,
+                }))
+                raise SystemExit(0)
+
+            live = omarchy_contract.normalized_inventory(
+                collected["system_store_identifier"], collected["candidates"]
+            )
+
             if payload.get("swift_transcript"):
                 journal_path = root / "swift.jsonl"
                 journal_path.write_text(payload["swift_transcript"], encoding="utf-8")
@@ -1470,6 +1624,7 @@
                 print(json.dumps({
                     "status": "inspected",
                     "detail": "ok",
+                    "usedRealUpstreamModules": True,
                     "pythonStubSize": stub_sz,
                     "pythonLayoutDigest": live["layout_digest"],
                     "pythonCandidateCount": len(live["candidates"]),
@@ -1492,6 +1647,7 @@
                 print(json.dumps({
                     "status": "admitted",
                     "detail": "ok",
+                    "usedRealUpstreamModules": True,
                     "pythonStubSize": stub_sz,
                     "pythonLayoutDigest": live["layout_digest"],
                     "pythonCandidateCount": len(live["candidates"]),
@@ -1504,6 +1660,7 @@
                 print(json.dumps({
                     "status": "admission_rejected",
                     "detail": str(err),
+                    "usedRealUpstreamModules": True,
                     "pythonStubSize": stub_sz,
                     "pythonLayoutDigest": live["layout_digest"],
                     "pythonCandidateCount": len(live["candidates"]),
@@ -1512,7 +1669,9 @@
 
       let inputData = try JSONSerialization.data(withJSONObject: inputObject)
       let outputData = try Self.runPython310(script: script, stdinData: inputData)
-      return try JSONDecoder().decode(PythonDifferentialResult.self, from: outputData)
+      let decoded = try JSONDecoder().decode(PythonDifferentialResult.self, from: outputData)
+      XCTAssertEqual(decoded.usedRealUpstreamModules, true)
+      return decoded
     }
 
     static func runPython310(
@@ -1720,12 +1879,14 @@
       }
     }
 
-    func hasLibraryDirectory(atMountPoint mountPoint: String) -> Bool {
-      mountedVolumes[mountPoint]?.hasLibrary ?? false
+    func libraryState(atMountPoint mountPoint: String) -> MountedSystemLibraryState {
+      guard let state = mountedVolumes[mountPoint] else { return .absent }
+      return state.hasLibrary ? .present : .absent
     }
 
-    func productVersion(atMountPoint mountPoint: String) -> String? {
-      mountedVolumes[mountPoint]?.productVersion
+    func productVersionResult(atMountPoint mountPoint: String) -> MountedSystemVersionResult {
+      guard let version = mountedVolumes[mountPoint]?.productVersion else { return .notFound }
+      return .found(version)
     }
 
     func jsonPayload() -> [String: Any] {
@@ -1898,6 +2059,7 @@
       let stubContainer: [String: Any] = [
         "ContainerReference": "disk4",
         "APFSContainerUUID": "44444444-4444-4444-4444-444444444440",
+        "DesignatedPhysicalStore": "disk0s3",
         "CapacityCeiling": stubSize,
         "CapacityFree": stubFree,
         "PhysicalStores": [
@@ -2038,6 +2200,7 @@
       let stubContainer: [String: Any] = [
         "ContainerReference": "disk4",
         "APFSContainerUUID": "A2222222-2222-2222-2222-222222222222",
+        "DesignatedPhysicalStore": "disk0s3",
         "CapacityCeiling": stubSize,
         "CapacityFree": 1_400_000_000,
         "PhysicalStores": [
@@ -2135,6 +2298,7 @@
       let stubContainer: [String: Any] = [
         "ContainerReference": "disk4",
         "APFSContainerUUID": "44444444-4444-4444-4444-444444444444",
+        "DesignatedPhysicalStore": "disk0s3",
         "CapacityCeiling": stubSize,
         "CapacityFree": stubSize - 10_000_000,
         "PhysicalStores": [
@@ -2223,6 +2387,7 @@
       let stubContainer: [String: Any] = [
         "ContainerReference": "disk4",
         "APFSContainerUUID": "66666666-6666-6666-6666-666666666666",
+        "DesignatedPhysicalStore": "disk0s3",
         "CapacityCeiling": stubSize,
         "CapacityFree": 1_400_000_000,
         "PhysicalStores": [
@@ -2367,6 +2532,7 @@
         "APFSVolumeGroupID": macOSVGID,
       ])
       let internalPhysicalList = try xmlPlist([
+        "WholeDisks": ["disk0"],
         "AllDisksAndPartitions": [
           [
             "DeviceIdentifier": "disk0",
@@ -2374,7 +2540,7 @@
             "Size": diskSize,
             "Partitions": listPartitions,
           ]
-        ]
+        ],
       ])
       let disk0Info = try xmlPlist([
         "DeviceIdentifier": "disk0",
@@ -2389,6 +2555,7 @@
       let macOSContainer: [String: Any] = [
         "ContainerReference": "disk3",
         "APFSContainerUUID": "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC",
+        "DesignatedPhysicalStore": "disk0s2",
         "CapacityCeiling": macOSCeiling,
         "CapacityFree": macOSFree,
         "PhysicalStores": [

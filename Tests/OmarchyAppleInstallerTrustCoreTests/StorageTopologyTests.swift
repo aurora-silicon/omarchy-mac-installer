@@ -555,23 +555,59 @@
         )
       }
 
-      // 6. Invalid `MinimumSizeNoGuard > MinimumSizePreferred` or mismatched `ContainerCurrentSize`
-      //    fails closed.
-      let badNoGuardRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+      // 6. Invalid `MinimumSizeNoGuard > maxAllowedMinimum`, malformed/float/bool optional
+      //    resize metrics, or mismatched `ContainerCurrentSize` fail closed with
+      //    `.inconsistentResizeMetrics` (reachable by `PlainLanguage`), whereas
+      //    `MinimumSizeNoGuard > MinimumSizePreferred` (still <= maxAllowedMinimum) is accepted
+      //    per `omarchy_asahi.py:1885-1899`!
+      let validHigherNoGuardRunner = OverrideFixtureRunner(directory: fixture) { command, data in
         guard case .apfsResizeLimits = command else { return data }
         var plist = try XCTUnwrap(
           PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         )
-        plist["MinimumSizeNoGuard"] = 300_000_000_000  // > MinimumSizePreferred (221 GB)
+        plist["MinimumSizeNoGuard"] = 300_000_000_000  // > MinimumSizePreferred (221 GB), <= 954 GB
         return try PropertyListSerialization.data(
           fromPropertyList: plist, format: .xml, options: 0
         )
       }
-      XCTAssertThrowsError(try StorageTopologyProbe(commands: badNoGuardRunner).probe()) {
-        XCTAssertEqual(
-          $0 as? AppleSiliconHostInspectionError,
-          .unsupportedStorage("invalid-apfs-size-relationship")
+      let higherNoGuardTopology = try StorageTopologyProbe(
+        commands: validHigherNoGuardRunner
+      ).probe()
+      XCTAssertEqual(
+        higherNoGuardTopology.macOSResizeLimits.effectiveMinimumSizeBytes,
+        300_000_000_000
+      )
+
+      let floatNoGuardRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .apfsResizeLimits = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         )
+        plist["MinimumSizeNoGuard"] = 210_916_448_665.5
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: floatNoGuardRunner).probe()) {
+        guard case AppleSiliconHostInspectionError.inconsistentResizeMetrics = $0 else {
+          return XCTFail("Expected inconsistentResizeMetrics, got \($0)")
+        }
+      }
+
+      let boolCurrentRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .apfsResizeLimits = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        plist["CurrentSize"] = true
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: boolCurrentRunner).probe()) {
+        guard case AppleSiliconHostInspectionError.inconsistentResizeMetrics = $0 else {
+          return XCTFail("Expected inconsistentResizeMetrics, got \($0)")
+        }
       }
 
       let badContainerCurrentRunner = OverrideFixtureRunner(directory: fixture) { command, data in
@@ -585,9 +621,66 @@
         )
       }
       XCTAssertThrowsError(try StorageTopologyProbe(commands: badContainerCurrentRunner).probe()) {
+        guard case AppleSiliconHostInspectionError.inconsistentResizeMetrics = $0 else {
+          return XCTFail("Expected inconsistentResizeMetrics, got \($0)")
+        }
+      }
+
+      // 7. Missing or float `diskInfo["Size"]`, missing `APFSVolumeGroupID`, and
+      //    non-ISC raw `Partitions[0]["Content"]` fail closed.
+      let missingDiskInfoSizeRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .diskInfo = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        plist.removeValue(forKey: "Size")
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: missingDiskInfoSizeRunner).probe()) {
         XCTAssertEqual(
           $0 as? AppleSiliconHostInspectionError,
-          .unsupportedStorage("invalid-apfs-size-relationship")
+          .invalidCommandResponse("diskutil.Size")
+        )
+      }
+
+      let missingRootVGRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .rootDiskInfo = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        plist.removeValue(forKey: "APFSVolumeGroupID")
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: missingRootVGRunner).probe()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .invalidCommandResponse("diskutil.APFSVolumeGroupID")
+        )
+      }
+
+      let rawOrderNonISCRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .internalPhysicalDisks = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        var disks = try XCTUnwrap(plist["AllDisksAndPartitions"] as? [[String: Any]])
+        var parts = try XCTUnwrap(disks[0]["Partitions"] as? [[String: Any]])
+        // Raw Partitions[0] is now Apple_APFS even though offset sort puts ISC first.
+        parts.swapAt(0, 1)
+        disks[0]["Partitions"] = parts
+        plist["AllDisksAndPartitions"] = disks
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: rawOrderNonISCRunner).probe()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .unsupportedStorage("missing-apple-apfs-isc")
         )
       }
     }
@@ -643,8 +736,8 @@
         )
       }
       let mountedInspector = StubMountedSystemInspector(
-        libraryPaths: [],
-        versions: [:]  // missing SystemVersion.plist!
+        libraryStates: ["/Volumes/OmarchyStub": .absent],
+        versionResults: ["/Volumes/OmarchyStub": .notFound]
       )
       let mountedTopology = try StorageTopologyProbe(
         commands: mountedRunner,
@@ -656,6 +749,61 @@
       XCTAssertEqual(mountedStub.inspectionState, .verifiedMounted)
       XCTAssertTrue(mountedStub.isVerifiedStub)
       XCTAssertNil(mountedStub.version)
+
+      // 3. Permission-denied (`EACCES`/`EPERM`) on `SystemVersion*.plist` on a mounted secondary
+      //    volume MUST classify as `.unmountedUnverified` (never `.verifiedMounted` with nil
+      //    version, which would diverge from root Python `osenum.py`).
+      let permissionDeniedInspector = StubMountedSystemInspector(
+        libraryStates: ["/Volumes/OmarchyStub": .absent],
+        versionResults: ["/Volumes/OmarchyStub": .unreadablePermissionDenied]
+      )
+      let permissionDeniedTopology = try StorageTopologyProbe(
+        commands: mountedRunner,
+        mountedVolumes: permissionDeniedInspector
+      ).probe()
+      let deniedStub = try XCTUnwrap(
+        permissionDeniedTopology.container(forPhysicalStore: "disk0s3")?.osInstallations.first
+      )
+      XCTAssertEqual(deniedStub.inspectionState, .unmountedUnverified)
+      XCTAssertNil(deniedStub.version)
+      XCTAssertFalse(deniedStub.isVerifiedStub)
+    }
+
+    func testRecognizeForInstallScansOmarchyMarkersOutsideStandardPartitionOrder() {
+      let base = Self.makeTopologyWithMiddlePartitions(middle: [], extraContainers: [])
+      // Place an `EFI - OMARC` partition AFTER Apple Recovery (so Recovery is NOT last!).
+      let trailingOmarchyESP = StoragePartition(
+        identifier: "disk0s8",
+        uuid: "88888888-8888-8888-8888-888888888888",
+        contentType: "EFI",
+        offsetBytes: base.partitions.last!.endBytes,
+        sizeBytes: 524_288_000,
+        volumeName: "EFI - OMARC"
+      )
+      let nonStandardTopology = StorageTopology(
+        diskIdentifier: base.diskIdentifier,
+        deviceTreePath: base.deviceTreePath,
+        diskSizeBytes: base.diskSizeBytes + 1_000_000_000,
+        contentScheme: base.contentScheme,
+        isInternal: true,
+        isPhysical: true,
+        fileVaultEnabled: true,
+        macOSContainerIdentifier: base.macOSContainerIdentifier,
+        macOSContainerUUID: base.macOSContainerUUID,
+        macOSPhysicalStoreIdentifier: base.macOSPhysicalStoreIdentifier,
+        macOSPhysicalStoreUUID: base.macOSPhysicalStoreUUID,
+        macOSContainerSizeBytes: base.macOSContainerSizeBytes,
+        macOSContainerCeilingBytes: base.macOSContainerCeilingBytes,
+        macOSContainerFreeBytes: base.macOSContainerFreeBytes,
+        macOSPhysicalStoreSizeBytes: base.macOSPhysicalStoreSizeBytes,
+        macOSResizeLimits: base.macOSResizeLimits,
+        partitions: base.partitions + [trailingOmarchyESP],
+        containers: base.containers
+      )
+      guard case .partialInstall(let detected) = nonStandardTopology.recognizeForInstall() else {
+        return XCTFail("Expected .partialInstall even when Recovery is not last")
+      }
+      XCTAssertEqual(detected, [trailingOmarchyESP])
     }
 
     func testUnrelatedNonOmarchyLinuxPartitionsAreNotMisclassifiedAsOmarchyPartialInstall() {
@@ -896,15 +1044,15 @@
   }
 
   private struct StubMountedSystemInspector: MountedSystemVolumeInspecting {
-    let libraryPaths: Set<String>
-    let versions: [String: String]
+    let libraryStates: [String: MountedSystemLibraryState]
+    let versionResults: [String: MountedSystemVersionResult]
 
-    func hasLibraryDirectory(atMountPoint mountPoint: String) -> Bool {
-      libraryPaths.contains(mountPoint)
+    func libraryState(atMountPoint mountPoint: String) -> MountedSystemLibraryState {
+      libraryStates[mountPoint] ?? .absent
     }
 
-    func productVersion(atMountPoint mountPoint: String) -> String? {
-      versions[mountPoint]
+    func productVersionResult(atMountPoint mountPoint: String) -> MountedSystemVersionResult {
+      versionResults[mountPoint] ?? .notFound
     }
   }
 

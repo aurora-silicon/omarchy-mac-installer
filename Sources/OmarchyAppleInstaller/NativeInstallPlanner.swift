@@ -145,7 +145,8 @@
       defer { IOObjectRelease(chosen) }
 
       guard let compatibleData = copyDataProperty(root, key: "compatible"),
-        let deviceClass = Self.parsePrintableASCII(compatibleData)?.lowercased(),
+        let compatibleList = Self.parseNULTerminatedASCIIList(compatibleData),
+        let deviceClass = compatibleList.first?.lowercased(),
         !deviceClass.isEmpty
       else {
         throw AppleSiliconHostInspectionError.invalidHardwareProperty("compatible")
@@ -158,7 +159,7 @@
       }
 
       guard let firmwareData = copyDataProperty(chosen, key: "system-firmware-version"),
-        let systemFirmware = Self.parsePrintableASCII(firmwareData),
+        let systemFirmware = Self.parseNULTerminatedASCIIString(firmwareData),
         !systemFirmware.isEmpty
       else {
         throw AppleSiliconHostInspectionError.invalidHardwareProperty("system-firmware-version")
@@ -192,13 +193,60 @@
       return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
     }
 
-    /// Strict NUL-terminated printable ASCII parser for `compatible` and
-    /// `system-firmware-version` device-tree properties.
-    static func parsePrintableASCII(_ data: Data) -> String? {
-      let bytes = data.prefix { $0 != 0 }
-      guard !bytes.isEmpty,
-        bytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7F })
+    /// Strict NUL-terminated ASCII list parser matching `.28/system.py:172-173`
+    /// (`compatible`): requires NUL termination and validates every byte across
+    /// every NUL-delimited element (never silently ignoring trailing garbage).
+    static func parseNULTerminatedASCIIList(_ data: Data) -> [String]? {
+      guard !data.isEmpty, data.last == 0 else { return nil }
+      var end = data.endIndex
+      while end > data.startIndex && data[data.index(before: end)] == 0 {
+        end = data.index(before: end)
+      }
+      guard end > data.startIndex else { return nil }
+      let trimmed = data[data.startIndex..<end]
+      var elements = [String]()
+      var sliceStart = trimmed.startIndex
+      var cursor = trimmed.startIndex
+      while cursor < trimmed.endIndex {
+        if trimmed[cursor] == 0 {
+          let segment = trimmed[sliceStart..<cursor]
+          guard !segment.isEmpty,
+            segment.allSatisfy({ $0 >= 0x20 && $0 < 0x7F }),
+            let decoded = String(bytes: segment, encoding: .ascii)
+          else {
+            return nil
+          }
+          elements.append(decoded)
+          cursor = trimmed.index(after: cursor)
+          sliceStart = cursor
+        } else {
+          cursor = trimmed.index(after: cursor)
+        }
+      }
+      let finalSegment = trimmed[sliceStart..<trimmed.endIndex]
+      guard !finalSegment.isEmpty,
+        finalSegment.allSatisfy({ $0 >= 0x20 && $0 < 0x7F }),
+        let finalDecoded = String(bytes: finalSegment, encoding: .ascii)
       else {
+        return nil
+      }
+      elements.append(finalDecoded)
+      return elements
+    }
+
+    /// Strict NUL-terminated single ASCII string parser matching
+    /// `.28/system.py:175-176` (`system-firmware-version`): requires NUL
+    /// termination, rejects embedded NULs, and requires every byte to be
+    /// printable ASCII.
+    static func parseNULTerminatedASCIIString(_ data: Data) -> String? {
+      guard !data.isEmpty, data.last == 0 else { return nil }
+      var end = data.endIndex
+      while end > data.startIndex && data[data.index(before: end)] == 0 {
+        end = data.index(before: end)
+      }
+      guard end > data.startIndex else { return nil }
+      let bytes = data[data.startIndex..<end]
+      guard bytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7F }) else {
         return nil
       }
       return String(bytes: bytes, encoding: .ascii)
@@ -217,7 +265,9 @@
         return data
       }
       if let string = value as? String {
-        return Data(string.utf8)
+        var bytes = Data(string.utf8)
+        bytes.append(0)
+        return bytes
       }
       return nil
     }
@@ -657,15 +707,14 @@
     }
 
     /// Enforces `omarchy_asahi.py:1598-1602` (`allowed_device_classes` /
-    /// `excluded_device_classes`) against the host device class.
+    /// `excluded_device_classes`) using exact case-sensitive membership against
+    /// the host device class.
     public func validateDeviceQualification(deviceClass: String) throws {
       let board = deviceClass.lowercased()
-      if let allowed = allowedDeviceClasses,
-        !allowed.contains(where: { $0.lowercased() == board })
-      {
+      if let allowed = allowedDeviceClasses, !allowed.contains(board) {
         throw NativePlanningError.imageNotQualifiedForDevice(board)
       }
-      if excludedDeviceClasses.contains(where: { $0.lowercased() == board }) {
+      if excludedDeviceClasses.contains(board) {
         throw NativePlanningError.imageNotQualifiedForDevice(board)
       }
     }
@@ -864,6 +913,7 @@
     case unsupportedDevice(String)
     case imageNotQualifiedForDevice(String)
     case unverifiedUnmountedOSContainer(partitionIdentifier: String)
+    case stubSizeDriftOnFallback(stagedStubSizeBytes: UInt64, bundledStubSizeBytes: UInt64)
     case incompleteExistingInstall(String)
     case invalidPlanRequest(String)
   }
@@ -945,6 +995,16 @@
           )
         }
       }
+      if let inspectionError = error as? AppleSiliconHostInspectionError,
+        case .inconsistentResizeMetrics = inspectionError
+      {
+        return EngineFailureNotice(
+          reason: .inconsistentMacOSResizeMetrics,
+          exitStatus: 1,
+          diskUnchanged: true,
+          summary: "omarchy_planner.PlanningError: inconsistent macOS resize metrics"
+        )
+      }
       if let planningError = error as? NativePlanningError {
         switch planningError {
         case .inconsistentResizeMetrics:
@@ -967,6 +1027,14 @@
             exitStatus: 1,
             diskUnchanged: true,
             summary: detail
+          )
+        case .stubSizeDriftOnFallback(let staged, let bundled):
+          return EngineFailureNotice(
+            reason: .unclassified,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary:
+              "omarchy_planner.PlanningError: unmounted APFS volume fallback refused because staged stub size (\(staged)B) differs from bundled engine stub size (\(bundled)B)"
           )
         default:
           return nil
@@ -1404,6 +1472,25 @@
       return candidates
     }
 
+    /// Extra reserve bytes needed when `MinimumSizeNoGuard > MinimumSizePreferred`
+    /// so a planned resize never crosses `omarchy_asahi.py:1885-1899`'s
+    /// `max(MinimumSizePreferred, MinimumSizeNoGuard)` shrink guard, while
+    /// preserving exact `omarchy_planner.py` `layout_digest` parity.
+    public func noGuardAdditionalReserveBytes(
+      for topology: StorageTopology,
+      sourceIdentifier: String,
+      plannedMinimumContainerBytes: UInt64
+    ) -> UInt64 {
+      guard let container = topology.container(forPhysicalStore: sourceIdentifier),
+        let limits = container.resizeLimits
+      else {
+        return 0
+      }
+      let effectiveMinimum = limits.effectiveMinimumSizeBytes
+      return effectiveMinimum > plannedMinimumContainerBytes
+        ? effectiveMinimum - plannedMinimumContainerBytes : 0
+    }
+
     private func resizeContainerMinimum(
       diskSizeBytes: UInt64,
       partitionSizeBytes: UInt64,
@@ -1412,9 +1499,11 @@
       limits: APFSResizeLimits
     ) throws -> UInt64 {
       let preferredMinimumBytes = limits.minimumPreferredSizeBytes
+      // Match `omarchy_asahi.py:1885-1899`: validate `0 < noGuard <= totalBytes`
+      // without rejecting `MinimumSizeNoGuard > MinimumSizePreferred`.
       let noGuardValid =
         limits.minimumNoGuardSizeBytes.map {
-          $0 > 0 && $0 <= preferredMinimumBytes && $0 <= totalBytes
+          $0 > 0 && $0 <= totalBytes
         } ?? true
       let currentValid = limits.currentSizeBytes.map { $0 == totalBytes } ?? true
       let containerCurrentValid = limits.containerCurrentSizeBytes.map { $0 == totalBytes } ?? true

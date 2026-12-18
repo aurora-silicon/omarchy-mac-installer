@@ -92,6 +92,7 @@
     case invalidCommandResponse(String)
     case unsafeContainerIdentifier(String)
     case unsupportedStorage(String)
+    case inconsistentResizeMetrics(String)
   }
 
   public struct AppleSiliconHostInspector: Sendable {
