@@ -2057,6 +2057,72 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
         with self.assertRaisesRegex(release.Refusal, "must declare its channel"):
             release.promote_catalog(channelless_s5, now, "rc", source_channel="edge")
 
+    def test_tombstone_validates_required_schema_4_fields_publish_channels_floor_and_rejects_float_schema(self) -> None:
+        catalog_path = self.built_catalog()
+        source = json.loads(catalog_path.read_text())
+        now = datetime.datetime(2026, 10, 15, tzinfo=datetime.timezone.utc)
+        tombstone_installer = {
+            "minimumVersion": "2.5.0",
+            "latestVersion": "2.5.0",
+            "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+        }
+
+        # B2.2: Missing engineVersion (or invalid evidenceRevision / asahiInstallerTag / operation) is refused.
+        missing_engine_version = json.loads(json.dumps(source))
+        del missing_engine_version["models"][0]["engineVersion"]
+        with self.assertRaisesRegex(release.Refusal, "missing or invalid engineVersion"):
+            release.build_tombstone_catalog(missing_engine_version, "edge", tombstone_installer, now)
+
+        bad_evidence = json.loads(json.dumps(source))
+        bad_evidence["models"][0]["evidenceRevision"] = "BAD UPPERCASE!"
+        with self.assertRaisesRegex(release.Refusal, "missing or invalid evidenceRevision"):
+            release.build_tombstone_catalog(bad_evidence, "edge", tombstone_installer, now)
+
+        bad_operation = json.loads(json.dumps(source))
+        bad_operation["models"][0]["operation"] = "repair-installed-system"
+        with self.assertRaisesRegex(release.Refusal, "unsupported operation"):
+            release.build_tombstone_catalog(bad_operation, "edge", tombstone_installer, now)
+
+        # B2.1: Direct `publish-channels envelope --tombstone` rejects a 2.3.17 floor and missing installer block.
+        seed = base64.b64decode(self.key)
+        for label, bad_catalog in (
+            ("low-floor", source),  # installer.minimumVersion is 2.3.17
+            ("no-installer", {k: v for k, v in source.items() if k != "installer"}),
+            ("missing-engine-version", dict(missing_engine_version, installer=tombstone_installer)),
+        ):
+            bad_path = self.directory / f"bad-tomb-{label}.json"
+            bad_path.write_bytes(release.catalog_bytes(bad_catalog))
+            sig_path = self.directory / f"bad-tomb-{label}.sig"
+            sig_path.write_bytes(release.openssl_sign(OPENSSL, seed, bad_path))
+            out_env = self.directory / f"bad-tomb-{label}.signed.json"
+            with self.assertRaisesRegex(release.Refusal, "publish-channels envelope failed"):
+                release.make_envelope(bad_path, sig_path, out_env, self.trust_root, tombstone=True)
+
+        # B3.2: Float schemaVersion (5.0 / 4.0) is refused across build, tombstone, promote, and verify_envelope.
+        for bad_schema in (5.0, 4.0, True):
+            with self.assertRaisesRegex(release.Refusal, "unsupported schema version"):
+                release.build_catalog(
+                    "edge", IMAGE, payload_document(), engine_document(),
+                    artifact(IMAGE, "installer_data.json", METADATA),
+                    evidence_document(), installer_document(), now, schema_version=bad_schema,
+                )
+            float_source = dict(source, schemaVersion=bad_schema)
+            with self.assertRaisesRegex(release.Refusal, "not a schema 4 or 5 catalog"):
+                release.build_tombstone_catalog(float_source, "edge", tombstone_installer, now)
+            with self.assertRaisesRegex(release.Refusal, "not a schema 4 or 5 catalog"):
+                release.promote_catalog(float_source, now, "rc", source_channel="edge")
+            float_bytes = (json.dumps(float_source) + "\n").encode()
+            float_path = self.directory / f"float-schema-{bad_schema}.json"
+            float_path.write_bytes(float_bytes)
+            sig = release.openssl_sign(OPENSSL, seed, float_path)
+            envelope_bytes = json.dumps({
+                "schema_version": 1,
+                "catalog": base64.b64encode(float_bytes).decode(),
+                "signature": base64.b64encode(sig).decode(),
+            }).encode()
+            with self.assertRaisesRegex(release.Refusal, "not a schema 4 or 5 catalog"):
+                release.verify_envelope(envelope_bytes, self.trust_root.read_bytes(), OPENSSL)
+
 
 if __name__ == "__main__":
     unittest.main()

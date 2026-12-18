@@ -151,20 +151,19 @@ from pathlib import Path
 
 catalog_path, scripts = sys.argv[1:3]
 sys.path.insert(0, scripts)
+import catalog_release
 import supported_models
 
 document = supported_models.read_json(Path(catalog_path).read_text(encoding="utf-8"))
-if not isinstance(document, dict) or document.get("schemaVersion") != 4:
-    raise SystemExit("tombstone envelope requires a schema 4 catalog")
+if not isinstance(document, dict):
+    raise SystemExit("tombstone envelope requires a JSON object")
 channel = document.get("channel")
 if channel not in supported_models.CHANNELS:
     raise SystemExit(f"tombstone envelope requires a valid channel, got {channel!r}")
-models = document.get("models")
-if not isinstance(models, list) or not models:
-    raise SystemExit("tombstone envelope requires a non-empty models list")
-errors = supported_models.destination_errors(document, channel)
-if errors:
-    raise SystemExit("; ".join(errors))
+try:
+    catalog_release.validate_tombstone_catalog(document, channel)
+except catalog_release.Refusal as error:
+    raise SystemExit(str(error)) from None
 PY
   else
     # A catalog offering any Mac enables exactly the Macs its own channel offers

@@ -576,6 +576,11 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
             "http://mac.omarchy.org/v1/installer/app.dmg",
             "https://user:pass@mac.omarchy.org/v1/installer/app.dmg",
             "https://mac.omarchy.org/v1/installer/app.dmg#frag",
+            "https://mac.omarchy.org/v1/installer/app.dmg#",
+            "https://[::1/app.dmg",
+            "https://mac.omarchy.org:abc/app.dmg",
+            "https://mac.omarchy.org:99999/app.dmg",
+            "https://mac.omarchy.org/v1/installer/app name.dmg",
             "not-a-url",
             "",
         ):
@@ -584,6 +589,28 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
             self.assertTrue(any("downloadURL" in e for e in errors), (bad_url, errors))
             dest_errors = supported_models.destination_errors(bad, "edge", path=self.path)
             self.assertTrue(any("downloadURL" in e for e in dest_errors), (bad_url, dest_errors))
+
+        # Overflowing Swift Int64 max (9223372036854775808) is rejected cleanly.
+        overflow = "9223372036854775808.0.0"
+        self.assertFalse(supported_models.is_valid_installer_version(overflow))
+        self.assertTrue(supported_models.is_valid_installer_version("9223372036854775807.0.0"))
+        for field in ("minimumVersion", "latestVersion"):
+            bad = dict(base, installer=dict(self._installer(), **{field: overflow}))
+            self.assertTrue(supported_models.catalog_errors(bad, path=self.path), field)
+        overflow_board = dict(
+            base,
+            installer=self._installer(),
+            models=self._edge_models({"apple,j616s": overflow}),
+        )
+        self.assertTrue(supported_models.catalog_errors(overflow_board, path=self.path))
+
+        # Non-int schemaVersion (e.g. JSON float 5.0 or bool True) is rejected rather than bypassing Schema 5.
+        for bad_schema in (5.0, 4.0, True, "5"):
+            float_catalog = dict(base, schemaVersion=bad_schema, installer=self._installer())
+            cat_errors = supported_models.catalog_errors(float_catalog, path=self.path)
+            dest_errors = supported_models.destination_errors(float_catalog, "edge", path=self.path)
+            self.assertTrue(any("schemaVersion must be an integer" in e for e in cat_errors), (bad_schema, cat_errors))
+            self.assertTrue(any("schemaVersion must be an integer" in e for e in dest_errors), (bad_schema, dest_errors))
 
         # Missing downloadURL on explicit schema 4/5 catalog is rejected too, even on empty models.
         empty_bad = {

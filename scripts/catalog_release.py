@@ -114,10 +114,15 @@ ENGINE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 REVISION = re.compile(r"^[0-9a-f]{40}$")
 ASAHI_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 ENGINE_VERSION = re.compile(r"^v[0-9A-Za-z+._-]{1,127}$")
+EVIDENCE_REVISION = re.compile(r"^[0-9a-z.-]{1,128}$")
 INSTALLER_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 URL_EMBEDDED_VERSION = re.compile(
     r"(?:^|[^0-9])v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?![0-9])"
 )
+
+
+def _is_supported_schema(value: object) -> bool:
+    return type(value) is int and value in SUPPORTED_SCHEMA_VERSIONS
 # An image name (image-builder/bin/mac-image-check name):
 # omarchy-mac-<channel>-<YYYY.MM.DD>-<package set id>-<image id>, the image id
 # being the first 12 hex digits of the payload's sha256. Images built before
@@ -320,7 +325,7 @@ def engine_app_floor(engine: dict | None) -> tuple[int, ...]:
 def check_installer(document: object, engine: dict | None = None) -> dict:
     document = check_keys(document, "installer", {"minimumVersion", "latestVersion", "downloadURL"})
     for key in ("minimumVersion", "latestVersion"):
-        if not isinstance(document[key], str) or not INSTALLER_VERSION.match(document[key]):
+        if not supported_models.is_valid_installer_version(document[key]):
             raise Refusal(f"installer.{key} must look like X.Y.Z")
     if version_tuple(document["minimumVersion"]) > version_tuple(document["latestVersion"]):
         raise Refusal("installer.minimumVersion is newer than installer.latestVersion")
@@ -499,7 +504,7 @@ def build_catalog(
     sequence: int | None = None,
     schema_version: int = SCHEMA_VERSION,
 ) -> dict:
-    if isinstance(schema_version, bool) or schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+    if not _is_supported_schema(schema_version):
         raise Refusal(
             f"unsupported schema version: {schema_version!r} "
             f"(expected {', '.join(str(v) for v in SUPPORTED_SCHEMA_VERSIONS)})"
@@ -580,7 +585,9 @@ def _check_source_channel(source: dict, source_channel: str | None) -> None:
     """Enforce source channel isolation. Schema-5+ sources must always declare a
     non-None channel; Schema-4 sources keep pre-fcd92f0 compatibility."""
     declared = source.get("channel")
-    schema = source.get("schemaVersion", SCHEMA_VERSION)
+    schema = source.get("schemaVersion")
+    if not _is_supported_schema(schema):
+        raise Refusal("the source catalog is not a schema 4 or 5 catalog")
     if schema >= SCHEMA_5:
         if declared is None:
             raise Refusal(f"a schema {schema} source catalog must declare its channel")
@@ -616,13 +623,13 @@ def _check_tombstone_installer(installer: object, source: dict | None = None) ->
         source_installer = source.get("installer")
         if isinstance(source_installer, dict):
             previous_minimum = source_installer.get("minimumVersion")
-            if isinstance(previous_minimum, str) and INSTALLER_VERSION.fullmatch(previous_minimum):
+            if supported_models.is_valid_installer_version(previous_minimum):
                 source_floors.append(previous_minimum)
         for model in source.get("models", []):
             if not isinstance(model, dict) or "minimumInstallerVersion" not in model:
                 continue
             model_min = model["minimumInstallerVersion"]
-            if not isinstance(model_min, str) or not INSTALLER_VERSION.fullmatch(model_min):
+            if not supported_models.is_valid_installer_version(model_min):
                 raise Refusal(
                     f"source model {model.get('deviceIdentifier')} has malformed "
                     f"minimumInstallerVersion {model_min!r}"
@@ -636,7 +643,8 @@ def _check_tombstone_installer(installer: object, source: dict | None = None) ->
                     f"catalog's highest floor {highest_source}"
                 )
             if (
-                source.get("schemaVersion") == SCHEMA_VERSION
+                type(source.get("schemaVersion")) is int
+                and source.get("schemaVersion") == SCHEMA_VERSION
                 and version_tuple(minimum) <= version_tuple(highest_source)
             ):
                 raise Refusal(
@@ -644,6 +652,67 @@ def _check_tombstone_installer(installer: object, source: dict | None = None) ->
                     f"source schema-4 catalog's floor {highest_source}"
                 )
     return installer
+
+
+def check_tombstone_models(catalog: dict) -> None:
+    """Validate that a Schema-4 tombstone carries every required model field
+    that Swift `SignedSupportCatalogVerifier.verify` requires on Schema 4, so
+    older apps decode the tombstone cleanly and reach the upgrade prompt rather
+    than failing with `.invalidField` or `.invalidPayload`."""
+    if not isinstance(catalog, dict):
+        raise Refusal("the tombstone catalog is not a JSON object")
+    if type(catalog.get("schemaVersion")) is not int or catalog["schemaVersion"] != SCHEMA_VERSION:
+        raise Refusal(f"a tombstone must be a schema {SCHEMA_VERSION} catalog")
+    if type(catalog.get("sequence")) is not int or catalog["sequence"] <= 0:
+        raise Refusal("the tombstone catalog has no positive integer sequence")
+    issued_at = catalog.get("issuedAt")
+    if not isinstance(issued_at, str):
+        raise Refusal("the tombstone catalog is missing issuedAt")
+    try:
+        datetime.datetime.strptime(issued_at, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise Refusal(f"the tombstone catalog has invalid issuedAt: {issued_at!r}") from None
+    malformed = supported_models.model_errors(catalog.get("models"))
+    if malformed:
+        raise Refusal("the tombstone catalog: " + "; ".join(malformed))
+    models = catalog.get("models")
+    if not models:
+        raise Refusal("a tombstone must preserve the last valid model list, never models: []")
+    promotion_artifacts(catalog)
+    for model in models:
+        identifier = model["deviceIdentifier"]
+        operation = model.get("operation")
+        if operation is not None and (not isinstance(operation, str) or operation != "install"):
+            raise Refusal(f"tombstone model {identifier} has unsupported operation {operation!r}")
+        if not isinstance(model.get("asahiInstallerTag"), str) or not ASAHI_TAG.fullmatch(model["asahiInstallerTag"]):
+            raise Refusal(f"tombstone model {identifier} has missing or invalid asahiInstallerTag")
+        for revision_field in ("asahiInstallerRevision", "asahiInstallerDataRevision", "downstreamRevision"):
+            value = model.get(revision_field)
+            if not isinstance(value, str) or not REVISION.fullmatch(value):
+                raise Refusal(f"tombstone model {identifier} has missing or invalid {revision_field}")
+        engine_version = model.get("engineVersion")
+        if not isinstance(engine_version, str) or not ENGINE_VERSION.fullmatch(engine_version):
+            raise Refusal(f"tombstone model {identifier} has missing or invalid engineVersion")
+        evidence_revision = model.get("evidenceRevision")
+        if not isinstance(evidence_revision, str) or not EVIDENCE_REVISION.fullmatch(evidence_revision):
+            raise Refusal(f"tombstone model {identifier} has missing or invalid evidenceRevision")
+        if "minimumInstallerVersion" in model:
+            raise Refusal(f"tombstone model {identifier} must not carry Schema-5 minimumInstallerVersion")
+
+
+def validate_tombstone_catalog(catalog: object, channel: str) -> None:
+    """Complete fail-closed validation of a Schema-4 stopgap tombstone for
+    CHANNEL, shared by `build_tombstone_catalog`, `sign --tombstone`,
+    `publish --tombstone`, and `publish-channels envelope --tombstone`."""
+    channel = check_signed_channel(channel)
+    if not isinstance(catalog, dict) or catalog.get("channel") != channel:
+        declared = catalog.get("channel") if isinstance(catalog, dict) else None
+        raise Refusal(f"tombstone catalog says it is for {declared!r}, not {channel}")
+    check_tombstone_models(catalog)
+    _check_tombstone_installer(catalog.get("installer"))
+    errors = supported_models.destination_errors(catalog, channel)
+    if errors:
+        raise Refusal(f"the {channel} tombstone catalog is invalid: " + "; ".join(errors))
 
 
 def build_tombstone_catalog(
@@ -664,7 +733,7 @@ def build_tombstone_catalog(
     download button rather than "No Mac release yet" or `channelMismatch`.
     """
     channel = check_signed_channel(channel)
-    if not isinstance(source, dict) or source.get("schemaVersion") not in SUPPORTED_SCHEMA_VERSIONS:
+    if not isinstance(source, dict) or not _is_supported_schema(source.get("schemaVersion")):
         raise Refusal("the source catalog is not a schema 4 or 5 catalog")
     _check_source_channel(source, source_channel)
     declared_source = source.get("channel") or source_channel
@@ -679,11 +748,11 @@ def build_tombstone_catalog(
     promotion_artifacts(source)
     installer = _check_tombstone_installer(installer, source=source)
     source_sequence = source.get("sequence")
-    if isinstance(source_sequence, bool) or not isinstance(source_sequence, int) or source_sequence <= 0:
+    if type(source_sequence) is not int or source_sequence <= 0:
         raise Refusal("the source catalog has no positive sequence")
     now_sequence = int(now.timestamp())
     if sequence is not None:
-        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
+        if type(sequence) is not int or sequence < 1:
             raise Refusal(f"sequence must be a positive integer, not {sequence!r}")
         if sequence > now_sequence + 60:
             raise Refusal(f"sequence {sequence} is ahead of current UTC time {now_sequence}")
@@ -717,9 +786,7 @@ def build_tombstone_catalog(
         "installer": installer,
         "models": models,
     }
-    errors = supported_models.destination_errors(tombstone, channel)
-    if errors:
-        raise Refusal(f"the {channel} tombstone catalog is invalid: " + "; ".join(errors))
+    validate_tombstone_catalog(tombstone, channel)
     return tombstone
 
 
@@ -866,7 +933,7 @@ def promote_catalog(source: dict, now: datetime.datetime, channel: str,
     since it was signed does not stop it being promoted; the result is held to
     exactly CHANNEL's."""
     check_channel(channel)
-    if source.get("schemaVersion") not in SUPPORTED_SCHEMA_VERSIONS:
+    if not _is_supported_schema(source.get("schemaVersion")):
         raise Refusal("the source catalog is not a schema 4 or 5 catalog")
     check_promotion_source(source)
     promotion_artifacts(source)
@@ -907,14 +974,14 @@ def check_same_pins(source: dict, promoted: dict, channel: str) -> None:
         changed = sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
         allowed = f"{', '.join(PROMOTION_FIELDS[:-1])} and {PROMOTION_FIELDS[-1]}"
         raise Refusal(f"the promoted catalog changes more than {allowed}: {', '.join(changed)}")
-    if not isinstance(promoted.get("sequence"), int) or promoted["sequence"] <= source["sequence"]:
+    if type(promoted.get("sequence")) is not int or promoted["sequence"] <= source["sequence"]:
         raise Refusal("the promoted catalog's sequence does not follow its source's")
     check_promoted_models(source, promoted, channel)
     if promoted.get("channel") != channel:
         raise Refusal(f"the promoted catalog is for {promoted.get('channel')!r}, not the {channel} it is published to")
 
     declared = source.get("channel")
-    if source.get("schemaVersion", SCHEMA_VERSION) >= SCHEMA_5 and declared is None:
+    if type(source.get("schemaVersion")) is int and source["schemaVersion"] >= SCHEMA_5 and declared is None:
         raise Refusal(f"a schema {source['schemaVersion']} source catalog must declare its channel")
     if declared is not None:
         if declared not in CHANNEL_ORDER:
@@ -1216,9 +1283,9 @@ def verify_envelope(data: bytes, trust_root: bytes, openssl: str | None = None) 
         document = supported_models.read_json(catalog)
     except ValueError as error:
         raise Refusal(f"the signed catalog is not JSON: {error}") from None
-    if not isinstance(document, dict) or document.get("schemaVersion") not in SUPPORTED_SCHEMA_VERSIONS:
+    if not isinstance(document, dict) or not _is_supported_schema(document.get("schemaVersion")):
         raise Refusal("the signed catalog is not a schema 4 or 5 catalog")
-    if not isinstance(document.get("sequence"), int) or document["sequence"] <= 0:
+    if type(document.get("sequence")) is not int or document["sequence"] <= 0:
         raise Refusal("the signed catalog has no positive sequence")
     return document
 
@@ -1541,16 +1608,11 @@ def command_sign(arguments) -> None:
         declared = document.get("channel") if isinstance(document, dict) else None
         raise Refusal(f"{catalog_path.name} says it is for {declared!r}")
     if getattr(arguments, "tombstone", False):
-        if document.get("schemaVersion") != SCHEMA_VERSION:
-            raise Refusal(f"{catalog_path.name}: a tombstone must be a schema {SCHEMA_VERSION} catalog")
-        if not document.get("models"):
-            raise Refusal(f"{catalog_path.name}: a tombstone must preserve the last valid model list, never models: []")
-        _check_tombstone_installer(document.get("installer"))
-        errors = supported_models.destination_errors(document, channel)
+        validate_tombstone_catalog(document, channel)
     else:
         errors = supported_models.catalog_errors(document, channel)
-    if errors:
-        raise Refusal(f"{catalog_path.name} is not what {channel} offers: " + "; ".join(errors))
+        if errors:
+            raise Refusal(f"{catalog_path.name} is not what {channel} offers: " + "; ".join(errors))
     signature = openssl_sign(openssl, seed, catalog_path)
     del seed
     if not openssl_verify(openssl, trust_root, catalog, signature):
@@ -1718,16 +1780,11 @@ def command_publish(arguments) -> None:
     if document.get("channel") != channel:
         raise Refusal(f"the catalog is signed for {document.get('channel')!r}, not the {channel} it would be published to")
     if getattr(arguments, "tombstone", False):
-        if document.get("schemaVersion") != SCHEMA_VERSION:
-            raise Refusal(f"a tombstone must be a schema {SCHEMA_VERSION} catalog")
-        if not document.get("models"):
-            raise Refusal("a tombstone must preserve the last valid model list, never models: []")
-        _check_tombstone_installer(document.get("installer"))
-        errors = supported_models.destination_errors(document, channel)
+        validate_tombstone_catalog(document, channel)
     else:
         errors = supported_models.catalog_errors(document, channel)
-    if errors:
-        raise Refusal(f"{channel} may not serve this catalog: " + "; ".join(errors))
+        if errors:
+            raise Refusal(f"{channel} may not serve this catalog: " + "; ".join(errors))
     # Every host is checked before any is written, so a refusal on the
     # second never leaves the first ahead.
     pending = []

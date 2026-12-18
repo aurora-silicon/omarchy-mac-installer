@@ -45,7 +45,16 @@ CHANNELS = ("edge", "rc", "stable")
 NOTED = ("developer", "edge")
 DEVICE_IDENTIFIER = re.compile(r"^apple,[0-9a-z]+$")
 INSTALLER_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
+SWIFT_INT_MAX = (1 << 63) - 1
 RECORD_KEYS = {"qualified", "refused", "note", "app_minimum"}
+
+
+def is_valid_installer_version(value: object) -> bool:
+    """True iff VALUE matches Swift `InstallerVersion` (three non-negative
+    canonical decimal components each fitting in a signed 64-bit Swift `Int`)."""
+    if not isinstance(value, str) or not INSTALLER_VERSION.fullmatch(value):
+        return False
+    return all(int(piece) <= SWIFT_INT_MAX for piece in value.split("."))
 
 
 def _refuse(path: Path, message: str) -> None:
@@ -71,7 +80,7 @@ def load(path: Path = MANIFEST) -> dict[str, dict]:
         document = read_json(path.read_text())
     except ValueError as error:
         _refuse(path, f"not valid JSON: {error}")
-    if not isinstance(document, dict) or document.get("schema_version") != SCHEMA_VERSION:
+    if not isinstance(document, dict) or type(document.get("schema_version")) is not int or document.get("schema_version") != SCHEMA_VERSION:
         _refuse(path, "unsupported schema")
     macs = document.get("macs")
     if not isinstance(macs, dict) or not macs:
@@ -100,10 +109,7 @@ def load(path: Path = MANIFEST) -> dict[str, dict]:
                 _refuse(path, f"{identifier} has only qualified for {record['qualified']}, so it needs a note")
         elif "note" in record:
             _refuse(path, f"{identifier} has reached {record['qualified']}, so its note has nothing to warn about")
-        if "app_minimum" in record and not (
-            isinstance(record["app_minimum"], str)
-            and INSTALLER_VERSION.fullmatch(record["app_minimum"])
-        ):
+        if "app_minimum" in record and not is_valid_installer_version(record["app_minimum"]):
             _refuse(path, f"{identifier} needs an X.Y.Z app_minimum")
     return macs
 
@@ -239,13 +245,13 @@ def installer_errors(installer: object, schema_version: int | None = None) -> li
         return []
     if not isinstance(installer, dict):
         return ["the catalog's installer block must be a JSON object"]
-    require_full = isinstance(schema_version, int) and not isinstance(schema_version, bool)
+    require_full = type(schema_version) is int
     errors: list[str] = []
 
     minimum = installer.get("minimumVersion")
     valid_minimum: str | None = None
     if require_full or "minimumVersion" in installer:
-        if not isinstance(minimum, str) or not INSTALLER_VERSION.fullmatch(minimum):
+        if not is_valid_installer_version(minimum):
             errors.append(f"the catalog's minimum version {minimum} is not an X.Y.Z version")
         else:
             valid_minimum = minimum
@@ -253,7 +259,7 @@ def installer_errors(installer: object, schema_version: int | None = None) -> li
     latest = installer.get("latestVersion")
     valid_latest: str | None = None
     if require_full or "latestVersion" in installer:
-        if not isinstance(latest, str) or not INSTALLER_VERSION.fullmatch(latest):
+        if not is_valid_installer_version(latest):
             errors.append(f"the catalog's latest version {latest} is not an X.Y.Z version")
         else:
             valid_latest = latest
@@ -266,18 +272,28 @@ def installer_errors(installer: object, schema_version: int | None = None) -> li
 
     download_url = installer.get("downloadURL")
     if require_full or "downloadURL" in installer:
-        if not isinstance(download_url, str) or not download_url:
-            errors.append("installer.downloadURL must be an https URL")
+        if (
+            not isinstance(download_url, str)
+            or not download_url
+            or "#" in download_url
+            or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in download_url)
+        ):
+            errors.append(f"installer.downloadURL is not a valid https URL: {download_url}")
         else:
-            parsed = urllib.parse.urlsplit(download_url)
-            if (
-                parsed.scheme != "https"
-                or not parsed.hostname
-                or parsed.username is not None
-                or parsed.password is not None
-                or parsed.fragment
-            ):
+            try:
+                parsed = urllib.parse.urlsplit(download_url)
+                _ = parsed.port
+            except ValueError:
                 errors.append(f"installer.downloadURL is not a valid https URL: {download_url}")
+            else:
+                if (
+                    parsed.scheme != "https"
+                    or not parsed.hostname
+                    or parsed.username is not None
+                    or parsed.password is not None
+                    or parsed.fragment
+                ):
+                    errors.append(f"installer.downloadURL is not a valid https URL: {download_url}")
     return errors
 
 
@@ -297,20 +313,20 @@ def app_minimum_errors(
         identifier: minimums[identifier] for identifier in identifiers if identifier in minimums
     }
 
-    if schema_version is not None and not isinstance(schema_version, bool) and isinstance(schema_version, int) and schema_version >= 5:
+    if type(schema_version) is int and schema_version >= 5:
         errors: list[str] = []
         valid_channel_min: str | None = None
         if channel_minimum is not None:
-            if not isinstance(channel_minimum, str) or not INSTALLER_VERSION.fullmatch(channel_minimum):
+            if not is_valid_installer_version(channel_minimum):
                 errors.append(f"the catalog's minimum version {channel_minimum} is not an X.Y.Z version")
             else:
                 valid_channel_min = channel_minimum
         valid_latest: str | None = None
-        if isinstance(latest_version, str) and INSTALLER_VERSION.fullmatch(latest_version):
+        if is_valid_installer_version(latest_version):
             valid_latest = latest_version
         valid_model_mins: dict[str, str] = {}
         for identifier, value in sorted((model_minimums or {}).items()):
-            if not isinstance(value, str) or not INSTALLER_VERSION.fullmatch(value):
+            if not is_valid_installer_version(value):
                 errors.append(f"{identifier} minimumInstallerVersion {value!r} is not an X.Y.Z version")
                 continue
             if channel_minimum is None:
@@ -352,7 +368,7 @@ def app_minimum_errors(
             f"{identifier} needs app {version} or newer, but the catalog names no minimum version"
             for identifier, version in sorted(needed.items())
         ]
-    if not isinstance(channel_minimum, str) or not INSTALLER_VERSION.fullmatch(channel_minimum):
+    if not is_valid_installer_version(channel_minimum):
         return [f"the catalog's minimum version {channel_minimum} is not an X.Y.Z version"]
 
     return [
@@ -420,19 +436,23 @@ def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> li
     if not isinstance(catalog, dict):
         return ["the catalog is not a JSON object"]
     schema_version = catalog.get("schemaVersion")
-    is_schema_5_plus = (
-        isinstance(schema_version, int) and not isinstance(schema_version, bool) and schema_version >= 5
-    )
+    schema_errors: list[str] = []
+    if "schemaVersion" in catalog and type(schema_version) is not int:
+        schema_errors.append(f"schemaVersion must be an integer, not {schema_version!r}")
+        schema_version = None
+    is_schema_5_plus = type(schema_version) is int and schema_version >= 5
     declared = catalog.get("channel")
     if is_schema_5_plus:
         if declared is None:
-            errors = [f"a schema {schema_version} catalog must declare channel {channel}"]
+            errors = schema_errors + [f"a schema {schema_version} catalog must declare channel {channel}"]
         elif declared != channel:
-            errors = [f"the catalog is signed for {declared}, not {channel}"]
+            errors = schema_errors + [f"the catalog is signed for {declared}, not {channel}"]
         else:
-            errors = []
+            errors = list(schema_errors)
     else:
-        errors = [] if declared in (None, channel) else [f"the catalog is signed for {declared}, not {channel}"]
+        errors = list(schema_errors) + (
+            [] if declared in (None, channel) else [f"the catalog is signed for {declared}, not {channel}"]
+        )
     models = catalog.get("models")
     malformed = model_errors(models)
     if malformed:
@@ -467,15 +487,17 @@ def catalog_errors(catalog: dict, channel: str | None = None,
     if not isinstance(catalog, dict):
         return ["the catalog is not a JSON object"]
     schema_version = catalog.get("schemaVersion")
-    is_schema_5_plus = (
-        isinstance(schema_version, int) and not isinstance(schema_version, bool) and schema_version >= 5
-    )
+    schema_errors: list[str] = []
+    if "schemaVersion" in catalog and type(schema_version) is not int:
+        schema_errors.append(f"schemaVersion must be an integer, not {schema_version!r}")
+        schema_version = None
+    is_schema_5_plus = type(schema_version) is int and schema_version >= 5
     explicit_channel = channel
     if channel is None:
         channel = catalog.get("channel")
     if channel is not None and channel not in CHANNELS:
-        return [f"{channel} is not one of {', '.join(CHANNELS)}"]
-    channel_errors: list[str] = []
+        return schema_errors + [f"{channel} is not one of {', '.join(CHANNELS)}"]
+    channel_errors = list(schema_errors)
     if is_schema_5_plus and explicit_channel is not None and catalog.get("channel") != explicit_channel:
         declared = catalog.get("channel")
         if declared is None:
