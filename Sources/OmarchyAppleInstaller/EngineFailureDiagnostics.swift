@@ -103,9 +103,9 @@
     /// or completion record, i.e. no disk mutation began. Every engine
     /// mutation stage journals its start event before it touches the disk.
     public let diskUnchanged: Bool
-    /// The engine's final exception line (or fallback diagnostic line when
-    /// stderr carries no structured exception) after redaction, printable
-    /// ASCII, display and diagnostics only.
+    /// The engine's final exception line (or an allowlisted upstream stdout
+    /// error summary when stderr carries no structured exception) after
+    /// redaction, printable ASCII, display and diagnostics only.
     public let summary: String
 
     public init(
@@ -224,7 +224,7 @@
       // (`Authorization: Bearer x`) and escaped quotes cannot leave a tail.
       text = text.replacingOccurrences(
         of:
-          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(\s*[=:]).*$"#,
+          #"(?im)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*)(["'`]?\s*[=:]).*$"#,
         with: "$1$2 \(redaction)",
         options: .regularExpression
       )
@@ -290,15 +290,32 @@
       return nil
     }
 
-    /// The last non-empty trimmed line of an already redacted output tail,
-    /// used as a fallback summary when stderr carries no structured Python
-    /// exception (for example, upstream `p_error()` written to stdout before
-    /// `sys.exit(1)`).
-    public static func finalDiagnosticLine(in redacted: String) -> String? {
+    /// Maps recognized upstream `main.py` stdout failure lines (`p_error()` /
+    /// `p_message()` before `sys.exit(1)`) to fixed, allowlisted summary
+    /// messages safe to cross XPC. Arbitrary unstructured stdout never crosses
+    /// XPC and remains only in the helper's root-only diagnostics log.
+    public static func upstreamStandardOutputSummary(in redacted: String) -> String? {
       for rawLine in redacted.split(separator: "\n").reversed() {
         let line = rawLine.trimmingCharacters(in: .whitespaces)
-        if !line.isEmpty {
-          return line
+        guard !line.isEmpty else { continue }
+        switch line {
+        case "Unable to determine primary OS.":
+          return "Unable to determine primary OS."
+        case "No admin users found in the primary OS. Cannot continue.":
+          return "No admin users found in the primary OS."
+        case "Could not detect logged in user.":
+          return "Could not detect logged in user."
+        case "Your macOS version is too old.":
+          return "macOS version is too old for the installer engine."
+        case "This device is not supported yet!":
+          return "Device is not supported by the installer engine."
+        default:
+          if line.hasPrefix("Your login user ") && line.hasSuffix(" is not a machine admin.") {
+            return "Login user is not a machine admin."
+          }
+          if line.hasPrefix("You have to be a machine admin to install ") && line.hasSuffix(".") {
+            return "Login user is not a machine admin."
+          }
         }
       }
       return nil

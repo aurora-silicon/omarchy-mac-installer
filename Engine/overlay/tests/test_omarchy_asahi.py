@@ -4036,7 +4036,9 @@ class FastUserSwitchingAndSystemExitTests(unittest.TestCase):
 """
         self.assertEqual(omarchy_asahi.parse_console_user(scutil_fus), "alice")
 
-        # When Name is loginwindow, prefer the on-console session over an earlier background one.
+        # When Name is loginwindow, prefer the on-console session over an earlier
+        # background one, and ensure nested dicts inside SessionInfo[i] do not
+        # reset session fields.
         scutil_loginwindow = b"""<dictionary> {
   Name : loginwindow
   SessionInfo : <array> {
@@ -4047,6 +4049,10 @@ class FastUserSwitchingAndSystemExitTests(unittest.TestCase):
     }
     1 : <dictionary> {
       kCGSSessionUserNameKey : alice
+      NestedMetadata : <dictionary> {
+        kCGSSessionUserNameKey : nested-ignored
+        kCGSSessionOnConsoleKey : FALSE
+      }
       kCGSSessionOnConsoleKey : TRUE
     }
   }
@@ -4409,7 +4415,24 @@ class DecoupledCameraCollectionTests(unittest.TestCase):
                         assert fake_stub.AlsFWCollection is original_als
                         collected.extend(fake_stub.ISPFWCollection("recovery/usr/sbin/").files())
                         fake_stub.subprocess.run(
-                            ["tar", "czf", "all_firmware.tar.gz", "fud_firmware"],
+                            [
+                                "tar",
+                                "czf",
+                                "all_firmware.tar.gz",
+                                "fud_firmware",
+                                "-C",
+                                "recovery/usr/share",
+                                "firmware",
+                                "-C",
+                                "../../usr/sbin",
+                                "appleh13camerad",
+                                "-C",
+                                "/System/Library/Caches",
+                                "com.apple.factorydata",
+                                "-C",
+                                "/tmp/als",
+                                "apple",
+                            ],
                             check=True,
                         )
 
@@ -4457,6 +4480,18 @@ class DecoupledCameraCollectionTests(unittest.TestCase):
                         "all_firmware.tar.gz",
                         "fud_firmware",
                         "-C",
+                        "recovery/usr/share",
+                        "firmware",
+                        "-C",
+                        str(Path("recovery/usr/sbin").resolve()),
+                        "appleh13camerad",
+                        "-C",
+                        "/System/Library/Caches",
+                        "com.apple.factorydata",
+                        "-C",
+                        "/tmp/als",
+                        "apple",
+                        "-C",
                         str(Path("recovery/usr/libexec").resolve()),
                         "appleh16camerad",
                     ],
@@ -4466,6 +4501,134 @@ class DecoupledCameraCollectionTests(unittest.TestCase):
                 self.assertIs(fake_stub.subprocess, fake_process)
             finally:
                 os.chdir(old_cwd)
+
+    def test_libexec_only_recovery_rewrites_or_omits_h13_and_produces_valid_tarball(self):
+        import tarfile
+        import omarchy_isp
+
+        legacy = omarchy_isp.SetFile(0x248, 0x18200103, "1820_01XX", 0x442C)
+
+        class FWFile:
+            def __init__(self, name, data):
+                self.name, self.data = name, data
+
+        class UpstreamISP:
+            def __init__(self, source):
+                self.fwfiles = []
+                self.load(source)
+
+            def files(self):
+                return self.fwfiles
+
+        for include_h13_in_libexec in (False, True):
+            with self.subTest(include_h13_in_libexec=include_h13_in_libexec):
+                with tempfile.TemporaryDirectory() as work:
+                    old_cwd = os.getcwd()
+                    os.chdir(work)
+                    try:
+                        # No recovery/usr/sbin at all — libexec-only Recovery!
+                        Path("fud_firmware").mkdir()
+                        Path("fud_firmware/fud.bin").write_bytes(b"fud")
+                        Path("recovery/usr/share/firmware").mkdir(parents=True)
+                        Path("recovery/usr/share/firmware/wifi.bin").write_bytes(b"wifi")
+                        Path("recovery/usr/libexec").mkdir(parents=True)
+                        Path("recovery/usr/libexec/appleh16camerad").write_bytes(
+                            self._isp_blob(omarchy_isp.IMX958_2224, 0x24)
+                        )
+                        if include_h13_in_libexec:
+                            Path("recovery/usr/libexec/appleh13camerad").write_bytes(
+                                self._isp_blob(legacy, 0x13)
+                            )
+                        factory_parent = Path(work) / "factory"
+                        (factory_parent / "com.apple.factorydata").mkdir(parents=True)
+                        (factory_parent / "com.apple.factorydata/f").write_bytes(b"fac")
+                        als_tmp = Path(work) / "als"
+                        (als_tmp / "apple").mkdir(parents=True)
+                        (als_tmp / "apple/als").write_bytes(b"als")
+                        recovery_dmg = Path(
+                            "stub-recovery/vg-1/usr/standalone/firmware/arm64eBaseSystem.dmg"
+                        )
+                        recovery_dmg.parent.mkdir(parents=True)
+                        recovery_dmg.write_bytes(b"plain")
+
+                        extracted = []
+
+                        class Stub:
+                            def __init__(self, *args):
+                                self.sysinfo = SimpleNamespace(device_class="j715ap")
+                                self.osi = SimpleNamespace(
+                                    recovery="stub-recovery", vgid="vg-1"
+                                )
+
+                            def load_identity(self):
+                                pass
+
+                            def install_files(self, cur_os):
+                                pass
+
+                            def collect_firmware(self, pkg):
+                                extracted.extend(
+                                    fake_stub.ISPFWCollection("recovery/usr/sbin/").files()
+                                )
+                                fake_stub.subprocess.run(
+                                    [
+                                        "tar",
+                                        "czf",
+                                        "all_firmware.tar.gz",
+                                        "fud_firmware",
+                                        "-C",
+                                        "recovery/usr/share",
+                                        "firmware",
+                                        "-C",
+                                        "../../usr/sbin",
+                                        "appleh13camerad",
+                                        "-C",
+                                        str(factory_parent),
+                                        "com.apple.factorydata",
+                                        "-C",
+                                        str(als_tmp),
+                                        "apple",
+                                    ],
+                                    check=True,
+                                )
+
+                        fake_stub = SimpleNamespace(
+                            StubInstaller=Stub,
+                            AlsFWCollection=object(),
+                            ISPFWCollection=UpstreamISP,
+                            subprocess=subprocess,
+                        )
+                        fake_firmware = SimpleNamespace(
+                            core=SimpleNamespace(FWFile=FWFile),
+                            isp=SimpleNamespace(
+                                ISP_SETFILES=[legacy],
+                                FWFile=FWFile,
+                                ISPFWCollection=UpstreamISP,
+                            ),
+                        )
+                        with patch("omarchy_asahi.stub", fake_stub), patch(
+                            "omarchy_asahi.asahi_firmware", fake_firmware
+                        ):
+                            installer = stub_installer("sysinfo", "dutil", "osinfo")
+                            installer.collect_firmware(SimpleNamespace(manifest=[]))
+
+                        with tarfile.open("all_firmware.tar.gz", "r:gz") as archive:
+                            members = set(archive.getnames())
+                        self.assertIn("appleh16camerad", members)
+                        if include_h13_in_libexec:
+                            self.assertIn("appleh13camerad", members)
+                            self.assertEqual(
+                                {name for name, _ in extracted},
+                                {"apple/isp_1820_01XX.dat", "apple/isp_2224_01XX.dat"},
+                            )
+                        else:
+                            self.assertNotIn("appleh13camerad", members)
+                            self.assertEqual(
+                                {name for name, _ in extracted},
+                                {"apple/isp_2224_01XX.dat"},
+                            )
+                    finally:
+                        os.chdir(old_cwd)
 
     def test_neo_full_collect_archives_h16_once_and_keeps_als_and_required_sensors(self):
         import omarchy_isp

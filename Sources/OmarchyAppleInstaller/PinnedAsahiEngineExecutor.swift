@@ -377,18 +377,24 @@
         final.map {
           EngineFailureReason.classify(exception: $0.exception, message: $0.message)
         } ?? .unclassified
-      let summaryLine =
-        final?.line
-        ?? EngineStandardErrorRedactor.finalDiagnosticLine(in: redactedStderr)
-        ?? EngineStandardErrorRedactor.finalDiagnosticLine(in: redactedStdout)
+      let summary: String
+      if let final {
+        summary = EngineStandardErrorRedactor.summary(from: final.line, secrets: secrets)
+      } else if redactedStderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let upstreamSummary = EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: redactedStdout
+        )
+      {
+        summary = EngineStandardErrorRedactor.summary(from: upstreamSummary, secrets: secrets)
+      } else {
+        summary = ""
+      }
       return EngineFailureReport(
         notice: EngineFailureNotice(
           reason: reason,
           exitStatus: exitStatus,
           diskUnchanged: journal.map(journalProvesNoMutation) ?? false,
-          summary: summaryLine.map {
-            EngineStandardErrorRedactor.summary(from: $0, secrets: secrets)
-          } ?? ""
+          summary: summary
         ),
         redactedStandardErrorTail: redactedStderr,
         redactedStandardOutputTail: redactedStdout

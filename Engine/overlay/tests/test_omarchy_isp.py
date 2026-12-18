@@ -230,6 +230,37 @@ class IspTests(unittest.TestCase):
                 (recovery4 / "usr" / "sbin" / "appleh16camerad").resolve(),
             )
 
+            # recovery/usr/sbin symlink pointing to an external regular file
+            # MUST NOT bypass directory confinement via standalone-file mode.
+            recovery5 = root / "recovery5"
+            (recovery5 / "usr").mkdir(parents=True)
+            (recovery5 / "usr" / "sbin").symlink_to(outside / "appleh16camerad")
+            with self.assertRaisesRegex(isp.IspError, "escapes"):
+                isp.collect(recovery5 / "usr" / "sbin", [LEGACY])
+            with self.assertRaisesRegex(isp.IspError, "escapes"):
+                isp.collect(str(recovery5 / "usr" / "sbin") + "/", [LEGACY])
+            with self.assertRaisesRegex(isp.IspError, "escapes"):
+                isp.find_daemon(recovery5, "appleh16camerad")
+
+            # recovery/usr/sbin symlink pointing to an in-tree regular file
+            # MUST also be rejected as a non-directory.
+            recovery6 = root / "recovery6"
+            (recovery6 / "usr").mkdir(parents=True)
+            (recovery6 / "usr" / "blob").write_bytes(blob(isp.IMX958_2224, 0x88))
+            (recovery6 / "usr" / "sbin").symlink_to(Path("blob"))
+            with self.assertRaisesRegex(isp.IspError, "not a directory"):
+                isp.collect(recovery6 / "usr" / "sbin", [LEGACY])
+            with self.assertRaisesRegex(isp.IspError, "not a directory"):
+                isp.find_daemon(recovery6, "appleh16camerad")
+
+            # Standalone file symlink escaping its parent directory is refused.
+            isolated = root / "isolated"
+            isolated.mkdir()
+            escape_link = isolated / "escape_daemon"
+            escape_link.symlink_to(outside / "appleh16camerad")
+            with self.assertRaisesRegex(isp.IspError, "escapes"):
+                isp.collect(escape_link, [LEGACY])
+
 
 if __name__ == "__main__":
     unittest.main()

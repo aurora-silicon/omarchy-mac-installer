@@ -474,7 +474,7 @@
       let stdout = """
         Using OS 'Macintosh HD' (disk3s1s1) for machine authentication.
         \u{1B}[31mYour login user bob is not a machine admin.\u{1B}[m
-        debug token=secret-value owner-password
+        debug token=secret-value {"token":"json-secret"} owner-password
         \u{1B}[34mYou have to be a machine admin to install Omarchy.\u{1B}[m
 
         """
@@ -500,23 +500,24 @@
         XCTAssertEqual(report.notice.reason, .unclassified)
         XCTAssertEqual(report.notice.exitStatus, 1)
         XCTAssertTrue(report.notice.diskUnchanged)
-        XCTAssertEqual(
-          report.notice.summary,
-          "You have to be a machine admin to install Omarchy."
-        )
+        XCTAssertEqual(report.notice.summary, "Login user is not a machine admin.")
+        XCTAssertFalse(report.notice.summary.contains("bob"))
         XCTAssertEqual(report.redactedStandardErrorTail, "")
         let outTail = report.redactedStandardOutputTail
         XCTAssertTrue(outTail.contains("Your login user bob is not a machine admin."))
         XCTAssertTrue(outTail.contains("You have to be a machine admin to install Omarchy."))
         XCTAssertFalse(outTail.contains("owner-password"))
         XCTAssertFalse(outTail.contains("secret-value"))
+        XCTAssertFalse(outTail.contains("json-secret"))
         XCTAssertFalse(outTail.contains("\u{1B}"))
       }
     }
 
-    func testLargeEngineStandardOutputIsDrainedAndBounded() async throws {
+    func testLargeEngineStandardOutputIsDrainedBoundedAndUnlistedStdoutDoesNotCrossXPC()
+      async throws
+    {
       var stdout = Data(repeating: UInt8(ascii: "y"), count: 300_000)
-      stdout.append(Data("\nowner-password\nFinal upstream stdout error\n".utf8))
+      stdout.append(Data("\nowner-password\nFinal arbitrary stdout detail\n".utf8))
       let fixture = try makeFixture(
         exitCode: 1,
         transcript: readOnlyJournal(),
@@ -538,11 +539,13 @@
           return XCTFail("Expected engineFailed, got \($0)")
         }
         XCTAssertEqual(report.notice.reason, .unclassified)
-        XCTAssertEqual(report.notice.summary, "Final upstream stdout error")
+        // Unrecognized stdout stays in the root-only diagnostics tail and never crosses XPC.
+        XCTAssertEqual(report.notice.summary, "")
         XCTAssertLessThanOrEqual(
           report.redactedStandardOutputTail.count,
           EngineStandardErrorRedactor.maximumTailCharacters
         )
+        XCTAssertTrue(report.redactedStandardOutputTail.contains("Final arbitrary stdout detail"))
         XCTAssertFalse(report.redactedStandardOutputTail.contains("owner-password"))
       }
       XCTAssertLessThan(Date().timeIntervalSince(started), 4)

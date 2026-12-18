@@ -106,7 +106,7 @@ def parse_console_user(output):
         if not line:
             continue
         if line == "}":
-            if depth >= 3:
+            if depth == 3:
                 flush_session()
             depth = max(0, depth - 1)
             continue
@@ -116,7 +116,7 @@ def parse_console_user(output):
             or line == "{"
         ):
             depth += 1
-            if depth >= 3:
+            if depth == 3:
                 session_user = None
                 session_on_console = False
             continue
@@ -133,11 +133,11 @@ def parse_console_user(output):
         if key == "kCGSSessionUserNameKey":
             user = _valid_console_user(value)
             if user is not None:
-                if depth >= 3:
+                if depth == 3:
                     session_user = user
-                elif first_session_user is None:
+                elif depth == 0 and first_session_user is None:
                     first_session_user = user
-        elif key == "kCGSSessionOnConsoleKey" and depth >= 3:
+        elif key == "kCGSSessionOnConsoleKey" and depth == 3:
             session_on_console = value.upper() == "TRUE"
 
     flush_session()
@@ -991,8 +991,11 @@ class _WithDecryptedImage:
         return self._module.run(command, *args, **kwargs)
 
 
+_UPSTREAM_H13_ARCHIVE_ARGS = ["-C", "../../usr/sbin", "appleh13camerad"]
+
+
 class _WithFallbackFirmwareArchive:
-    """Append extra firmware inputs to stub's fallback all_firmware.tar.gz."""
+    """Update camera daemon args and append extra inputs to all_firmware.tar.gz."""
 
     def __init__(self, module, *, include_camera_daemon=False, extra_files=()):
         self._module = module
@@ -1006,9 +1009,23 @@ class _WithFallbackFirmwareArchive:
         if command[:3] == ["tar", "czf", "all_firmware.tar.gz"]:
             command = list(command)
             if self._include_camera_daemon:
-                daemon = omarchy_isp.find_daemon("recovery", "appleh16camerad")
-                if daemon is not None:
-                    command += ["-C", str(daemon.parent), daemon.name]
+                at = next(
+                    (
+                        i
+                        for i in range(len(command) - 2)
+                        if command[i : i + 3] == _UPSTREAM_H13_ARCHIVE_ARGS
+                    ),
+                    None,
+                )
+                if at is not None:
+                    h13 = omarchy_isp.find_daemon("recovery", "appleh13camerad")
+                    if h13 is not None:
+                        command[at : at + 3] = ["-C", str(h13.parent), h13.name]
+                    else:
+                        del command[at : at + 3]
+                h16 = omarchy_isp.find_daemon("recovery", "appleh16camerad")
+                if h16 is not None:
+                    command += ["-C", str(h16.parent), h16.name]
             for directory, filename in self._extra_files:
                 command += ["-C", directory, filename]
         return self._module.run(command, *args, **kwargs)

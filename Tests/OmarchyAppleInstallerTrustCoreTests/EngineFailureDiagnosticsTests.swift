@@ -24,6 +24,10 @@
         secret:'s'
         Authorization: Bearer TOPSECRET1
         token="prefix\\"TOPSECRET2"
+        {"token":"JSONSECRET1","ok":1}
+        'password': 'JSONSECRET2'
+        "api_key" : "JSONSECRET3"
+        "Authorization": "Bearer JSONSECRET4"
         curl -H 'Bearer abcdefgh12345678'
         ok=1
         value b'\\x00secret-bytes' and b"other"
@@ -33,7 +37,7 @@
       let redacted = EngineStandardErrorRedactor.redact(raw, truncated: false, secrets: [])
       for leaked in [
         "abc123", "xyz", "k e y", "and more", "'s'", "secret-bytes", "other", "TOPSECRET",
-        "abcdefgh12345678",
+        "JSONSECRET1", "JSONSECRET2", "JSONSECRET3", "JSONSECRET4", "abcdefgh12345678",
       ] {
         XCTAssertFalse(redacted.contains(leaked), leaked)
       }
@@ -148,14 +152,55 @@
       XCTAssertNil(EngineStandardErrorRedactor.finalException(in: "Note: not an exception\n"))
     }
 
-    func testFinalDiagnosticLineReturnsLastNonEmptyLineAndIgnoresBlankLines() {
+    func testUpstreamStandardOutputSummaryMapsOnlyAllowlistedFailures() {
       XCTAssertEqual(
-        EngineStandardErrorRedactor.finalDiagnosticLine(
-          in: "line one\n  Your login user bob is not a machine admin.  \n\n  \t \n"),
-        "Your login user bob is not a machine admin."
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: """
+            Using OS 'Macintosh HD' (disk3s1s1) for machine authentication.
+            Your login user bob is not a machine admin.
+
+            These users are machine admins: alice
+
+            You have to be a machine admin to install Omarchy.
+            """),
+        "Login user is not a machine admin."
       )
-      XCTAssertNil(EngineStandardErrorRedactor.finalDiagnosticLine(in: ""))
-      XCTAssertNil(EngineStandardErrorRedactor.finalDiagnosticLine(in: "   \n\t\n"))
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "Your login user bob is not a machine admin.\n"),
+        "Login user is not a machine admin."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "Unable to determine primary OS.\n"),
+        "Unable to determine primary OS."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "No admin users found in the primary OS. Cannot continue.\n"),
+        "No admin users found in the primary OS."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "Could not detect logged in user.\n"),
+        "Could not detect logged in user."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "Your macOS version is too old.\nPlease upgrade to macOS 12.3 or newer.\n"),
+        "macOS version is too old for the installer engine."
+      )
+      XCTAssertEqual(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "This device is not supported yet!\n"),
+        "Device is not supported by the installer engine."
+      )
+      // Arbitrary unstructured stdout must never cross XPC as a summary.
+      XCTAssertNil(
+        EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+          in: "diskutil debug output /Users/private/info\n"))
+      XCTAssertNil(EngineStandardErrorRedactor.upstreamStandardOutputSummary(in: ""))
+      XCTAssertNil(EngineStandardErrorRedactor.upstreamStandardOutputSummary(in: "   \n\t\n"))
     }
 
     func testClassificationNeedsAKnownExceptionAndAnExactMessage() {

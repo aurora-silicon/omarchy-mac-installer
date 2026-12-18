@@ -102,6 +102,20 @@ def _resolve_confined(path, resolved_root):
     return resolved
 
 
+def _is_recovery_daemon_dir(source):
+    return (
+        (source.name in DAEMON_SUBDIRS and source.parent.name == "usr")
+        or source.name == "usr"
+    )
+
+
+def _has_trailing_separator(source_path):
+    text = os.fspath(source_path)
+    if isinstance(text, bytes):
+        return text.endswith((b"/", b"\\"))
+    return text.endswith(("/", "\\"))
+
+
 def _daemon_search_roots(source):
     """Return `((confinement_root, candidate_dir), ...)` for directory-mode scanning."""
     if source.name in DAEMON_SUBDIRS and source.parent.name == "usr":
@@ -111,39 +125,67 @@ def _daemon_search_roots(source):
             return ()
         resolved_recovery = recovery_root.resolve(strict=True)
         resolved_usr = _resolve_confined(usr_dir, resolved_recovery)
-        if resolved_usr is None or not resolved_usr.is_dir():
+        if resolved_usr is None:
             return ()
+        if not resolved_usr.is_dir():
+            raise IspError(f"ISP daemon directory is not a directory: {usr_dir}")
         return tuple((resolved_usr, resolved_usr / sub) for sub in DAEMON_SUBDIRS)
+
+    if source.name == "usr":
+        recovery_root = source.parent
+        if not recovery_root.exists():
+            return ()
+        resolved_recovery = recovery_root.resolve(strict=True)
+        resolved_usr = _resolve_confined(source, resolved_recovery)
+        if resolved_usr is None:
+            return ()
+        if not resolved_usr.is_dir():
+            raise IspError(f"ISP daemon directory is not a directory: {source}")
+        return (
+            (resolved_usr, resolved_usr),
+            *((resolved_usr, resolved_usr / sub) for sub in DAEMON_SUBDIRS),
+        )
 
     if not source.exists():
         return ()
+    if not source.is_dir():
+        raise IspError(f"ISP daemon directory is not a directory: {source}")
     resolved_source = source.resolve(strict=True)
     resolved_usr = _resolve_confined(source / "usr", resolved_source)
-    if resolved_usr is not None and resolved_usr.is_dir():
+    if resolved_usr is not None:
+        if not resolved_usr.is_dir():
+            raise IspError(f"ISP daemon directory is not a directory: {source / 'usr'}")
         return (
             (resolved_source, resolved_source),
             *((resolved_usr, resolved_usr / sub) for sub in DAEMON_SUBDIRS),
         )
-    if source.name == "usr":
-        subdirs = []
-        for sub in DAEMON_SUBDIRS:
-            resolved_sub = _resolve_confined(resolved_source / sub, resolved_source)
-            if resolved_sub is not None and resolved_sub.is_dir():
-                subdirs.append((resolved_source, resolved_source / sub))
-        if subdirs:
-            return ((resolved_source, resolved_source), *subdirs)
     return ((resolved_source, resolved_source),)
 
 
 def _iter_daemon_paths(source_path, names=DAEMON_NAMES):
     source = Path(source_path)
     _require_no_traversal(source)
-    if source.exists() and not source.is_dir():
-        file_stat = os.stat(source)
-        if not stat.S_ISREG(file_stat.st_mode):
-            raise IspError(f"ISP daemon is not a regular file: {source}")
-        yield source
-        return
+    directory_expected = (
+        _is_recovery_daemon_dir(source) or _has_trailing_separator(source_path)
+    )
+    if not directory_expected:
+        try:
+            source_lstat = os.lstat(source)
+        except FileNotFoundError:
+            return
+        if not source.is_dir():
+            if stat.S_ISLNK(source_lstat.st_mode):
+                resolved_source = _resolve_confined(
+                    source, source.parent.resolve(strict=True)
+                )
+                if resolved_source is None:
+                    return
+                source = resolved_source
+            file_stat = os.stat(source)
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise IspError(f"ISP daemon is not a regular file: {source}")
+            yield source
+            return
 
     search_entries = _daemon_search_roots(source)
     if not search_entries:
@@ -152,8 +194,10 @@ def _iter_daemon_paths(source_path, names=DAEMON_NAMES):
     seen_keys = set()
     for confinement_root, directory in search_entries:
         resolved_dir = _resolve_confined(directory, confinement_root)
-        if resolved_dir is None or not resolved_dir.is_dir():
+        if resolved_dir is None:
             continue
+        if not resolved_dir.is_dir():
+            raise IspError(f"ISP daemon directory is not a directory: {directory}")
         for name in names:
             if (
                 not name
@@ -198,15 +242,21 @@ def find_daemon(recovery_root, daemon_name):
         raise IspError(f"ISP recovery root is not a directory: {root}")
     resolved_root = root.resolve(strict=True)
     resolved_usr = _resolve_confined(root / "usr", resolved_root)
-    if resolved_usr is None or not resolved_usr.is_dir():
+    if resolved_usr is None:
         return None
+    if not resolved_usr.is_dir():
+        raise IspError(f"ISP daemon directory is not a directory: {root / 'usr'}")
 
     found = []
     seen_keys = set()
     for subdir in DAEMON_SUBDIRS:
         resolved_dir = _resolve_confined(resolved_usr / subdir, resolved_usr)
-        if resolved_dir is None or not resolved_dir.is_dir():
+        if resolved_dir is None:
             continue
+        if not resolved_dir.is_dir():
+            raise IspError(
+                f"ISP daemon directory is not a directory: {resolved_usr / subdir}"
+            )
         candidate = resolved_dir / daemon_name
         resolved_file = _resolve_confined(candidate, resolved_usr)
         if resolved_file is None:
