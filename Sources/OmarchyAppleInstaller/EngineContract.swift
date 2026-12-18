@@ -293,8 +293,8 @@ struct EngineTranscriptDecoder: Sendable {
       let object = try? JSONSerialization.jsonObject(with: data),
       let envelope = object as? [String: Any],
       exactKeys(envelope, ["schema_version", "sequence", "type", "payload"]),
-      let schemaVersion = envelope["schema_version"] as? Int,
-      let sequence = (envelope["sequence"] as? NSNumber)?.uint64Value,
+      let schemaVersion = exactInt(envelope["schema_version"]),
+      let sequence = exactNonNegativeUInt64(envelope["sequence"]),
       let type = envelope["type"] as? String,
       let payload = envelope["payload"] as? [String: Any]
     else {
@@ -340,8 +340,8 @@ struct EngineTranscriptDecoder: Sendable {
             candidate["recommended_install_bytes"] != nil
               || candidate["recommended_container_bytes"] != nil
           {
-            guard candidate["recommended_install_bytes"] is NSNumber,
-              candidate["recommended_container_bytes"] is NSNumber
+            guard exactNonNegativeUInt64(candidate["recommended_install_bytes"]) != nil,
+              exactNonNegativeUInt64(candidate["recommended_container_bytes"]) != nil
             else {
               throw EngineContractError.invalidMessage(lineNumber)
             }
@@ -354,6 +354,13 @@ struct EngineTranscriptDecoder: Sendable {
             candidateKeys,
             lineNumber
           )
+          guard exactNonNegativeUInt64(candidate["offset_bytes"]) != nil,
+            exactNonNegativeUInt64(candidate["length_bytes"]) != nil,
+            exactNonNegativeUInt64(candidate["minimum_install_bytes"]) != nil,
+            exactNonNegativeUInt64(candidate["minimum_container_bytes"]) != nil
+          else {
+            throw EngineContractError.invalidMessage(lineNumber)
+          }
         }
         message = .inventory(try decoder.decode(EngineInventoryMessage.self, from: payloadData))
       case "plan":
@@ -371,6 +378,11 @@ struct EngineTranscriptDecoder: Sendable {
           ]).union(repairKeys),
           lineNumber
         )
+        guard exactNonNegativeUInt64(payload["offset_bytes"]) != nil,
+          exactNonNegativeUInt64(payload["length_bytes"]) != nil
+        else {
+          throw EngineContractError.invalidMessage(lineNumber)
+        }
         message = .plan(try decoder.decode(EnginePlanMessage.self, from: payloadData))
       case "event":
         try requireKeys(payload, ["plan_digest", "name"], lineNumber)
@@ -469,6 +481,40 @@ struct EngineTranscriptDecoder: Sendable {
 
   private func exactKeys(_ object: [String: Any], _ keys: Set<String>) -> Bool {
     Set(object.keys) == keys
+  }
+
+  private func exactInt(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber,
+      CFGetTypeID(number) != CFBooleanGetTypeID(),
+      !CFNumberIsFloatType(number)
+    else {
+      return nil
+    }
+    var signed: Int64 = 0
+    guard CFNumberGetValue(number, .sInt64Type, &signed),
+      let result = Int(exactly: signed)
+    else {
+      return nil
+    }
+    return result
+  }
+
+  private func exactNonNegativeUInt64(_ value: Any?) -> UInt64? {
+    guard let number = value as? NSNumber,
+      CFGetTypeID(number) != CFBooleanGetTypeID(),
+      !CFNumberIsFloatType(number)
+    else {
+      return nil
+    }
+    var signed: Int64 = 0
+    if CFNumberGetValue(number, .sInt64Type, &signed) {
+      guard signed >= 0 else { return nil }
+      return UInt64(signed)
+    }
+    guard number.compare(NSNumber(value: 0)) != .orderedAscending else {
+      return nil
+    }
+    return number.uint64Value
   }
 
   private func isPlanDigest(_ value: String) -> Bool {

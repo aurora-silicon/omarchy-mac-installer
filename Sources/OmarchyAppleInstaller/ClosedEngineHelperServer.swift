@@ -72,6 +72,7 @@
     private let currentBootSessionUUID: @Sendable () -> String?
     private let currentPID: @Sendable () -> Int32
     private let now: @Sendable () -> Date
+    private let isOtherHelperProcessAlive: @Sendable (pid_t) -> Bool?
 
     init(
       replacementLapse: TimeInterval = 120,
@@ -80,13 +81,17 @@
         try? InstallBootSessionMarker.currentBootSessionUUID()
       },
       currentPID: @escaping @Sendable () -> Int32 = { getpid() },
-      now: @escaping @Sendable () -> Date = { Date() }
+      now: @escaping @Sendable () -> Date = { Date() },
+      isOtherHelperProcessAlive: @escaping @Sendable (pid_t) -> Bool? = {
+        HelperActiveJobMarker.isHelperProcessAlive($0, liveHelperPID: nil, expectedOwner: geteuid())
+      }
     ) {
       self.replacementLapse = replacementLapse
       self.workingDirectory = workingDirectory
       self.currentBootSessionUUID = currentBootSessionUUID
       self.currentPID = currentPID
       self.now = now
+      self.isOtherHelperProcessAlive = isOtherHelperProcessAlive
     }
 
     /// Measured on a monotonic clock, so a change to the system time never
@@ -119,8 +124,29 @@
           else {
             throw ClosedEngineHelperError.bootSessionUnavailable
           }
+          let myPID = currentPID()
+          // Refuse to overwrite an active durable marker owned by another
+          // still-live helper process in the same boot session (or an
+          // unreadable/corrupted marker path).
+          switch HelperActiveJobMarker.read(
+            in: workingDirectory,
+            expectedOwner: geteuid(),
+            requirePrivateDirectory: false
+          ) {
+          case .absent:
+            break
+          case .unreadable:
+            throw ClosedEngineHelperError.bootSessionUnavailable
+          case .present(let existing):
+            if existing.bootSessionUUID == bootSessionUUID,
+              existing.pid != myPID,
+              isOtherHelperProcessAlive(existing.pid) != false
+            {
+              throw ClosedEngineHelperError.busy
+            }
+          }
           let marker = HelperActiveJobMarker(
-            pid: currentPID(),
+            pid: myPID,
             bootSessionUUID: bootSessionUUID,
             startedAtUnixSeconds: now().timeIntervalSince1970
           )
@@ -372,7 +398,8 @@
       let workingDirectory = self.workingDirectory
       let journalURL = workingDirectory.appendingPathComponent(
         "removal-\(approved.ticket.id.uuidString).json")
-      let reply = await Task.detached {
+      let removalOutcome = await Task.detached {
+        () -> (reply: OmarchyRemovalReply, settled: Bool) in
         var phase = "checking"
         do {
           do { try validator.validate(authorization) } catch {
@@ -404,15 +431,17 @@
             ?? (approved.plan.isTrappedSpaceRecovery
               ? "The trapped space has been returned to macOS."
               : "The free space is now part of macOS.")
+          var settled = false
           do {
             try settleCompletedRemoval(journalURL, in: workingDirectory)
+            settled = true
           } catch {
             // The removal itself is done. Installing stays blocked until the
             // journals are set aside: every later request tries again.
             message +=
               " The installer couldn’t yet set aside its record of the earlier installation. It tries again before the next installation and won’t install until that works."
           }
-          return OmarchyRemovalReply(completed: true, message: message)
+          return (OmarchyRemovalReply(completed: true, message: message), settled)
         } catch {
           if (error as? RemovalFailure)?.nothingDeleted == true,
             (try? FileManager.default.removeItem(at: journalURL)) != nil
@@ -441,17 +470,18 @@
             message =
               "Removal stopped, and some data in “\(approved.plan.installation?.name ?? "Omarchy")” may already be deleted. \(detail) Don’t start removal again; the removal record was kept for recovery."
           }
-          return OmarchyRemovalReply(requiresReview: phase != "checking", message: message)
+          return (OmarchyRemovalReply(requiresReview: phase != "checking", message: message), false)
         }
       }.value
-      if reply.completed, !approved.plan.isTrappedSpaceRecovery,
+      let reply = removalOutcome.reply
+      if reply.completed, removalOutcome.settled, !approved.plan.isTrappedSpaceRecovery,
         selfUninstaller.uninstallsAfterRemoval
       {
-        // Nothing of Omarchy is left, so a helper the app installed itself
-        // goes too; the app sets it up again at the next install. It takes no
-        // more work from here on, before this reply even leaves. A helper the
-        // installer package put in place stays and keeps taking work, so the
-        // next install needs no package.
+        // Nothing of Omarchy is left and journal retirement is durable, so a
+        // helper the app installed itself goes too; the app sets it up again at
+        // the next install. When settlement failed, the helper stays in place
+        // with its unsettled removal record intact so the next request retries
+        // retirement before any new install can proceed.
         retirement.set()
         selfUninstaller.uninstallAfterRemoval()
       }
@@ -957,30 +987,53 @@
       journal["phase"] as? String == "complete"
     else { throw EarlierRemovalProblem.unfinished }
     var only: [URL]?
+    let clearTrappedObservation: Bool
+    let clearInterruptedTightNotch: Bool
     switch journal["executionJournalsRetired"] as? Bool {
     case .some(true):
       return
     case .some(false):
-      break
+      clearTrappedObservation = true
+      clearInterruptedTightNotch = true
     case .none:
       // Earlier versions set the journals aside in the same step and
       // recorded nothing, and an install may have run since. Journals created
       // before the record are the removed installation's and go, even if a
       // later install wrote to them; later ones stay. Dates that can't be
-      // read decide nothing, so installing stays refused. With none left to
-      // move, an earlier try may still have moved some, so the moves are
-      // made durable and the record marked all the same.
+      // read decide nothing, so installing stays refused. Likewise, preserve
+      // trapped-space / tight-notch recovery markers whenever post-removal
+      // journals exist or the markers' timestamps do not prove they predate
+      // this legacy removal record.
       guard let legacy = legacyJournals(before: record, in: workingDirectory) else {
         throw EarlierRemovalProblem.installRecordUncleared
       }
       only = !legacy.old.isEmpty && legacy.old.count == legacy.total ? nil : legacy.old
+      let hasNewerJournals = legacy.total > legacy.old.count
+      clearTrappedObservation =
+        !hasNewerJournals
+        && legacyRecoveryMarkerPredates(
+          named: InstallBootSessionMarker.trappedObservationFileName,
+          recorded: legacy.recorded,
+          in: workingDirectory
+        )
+      clearInterruptedTightNotch =
+        !hasNewerJournals
+        && legacyRecoveryMarkerPredates(
+          named: InstallBootSessionMarker.interruptedTightNotchFileName,
+          recorded: legacy.recorded,
+          in: workingDirectory
+        )
     }
     do {
       let name = record.deletingPathExtension().lastPathComponent.dropFirst("removal-".count)
       try retireExecutionJournals(
         in: workingDirectory, removal: String(name), only: only, synchronize: synchronize)
-      try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
-      try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
+      if clearTrappedObservation {
+        try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
+      }
+      if clearInterruptedTightNotch {
+        try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
+      }
       journal["executionJournalsRetired"] = true
       try writeRemovalRecord(
         JSONSerialization.data(withJSONObject: journal, options: [.sortedKeys]), to: record,
@@ -990,19 +1043,46 @@
     }
   }
 
-  /// The install journals created no later than the record, and how many
-  /// journals there are; nil when a date can't be read. The engine creates
-  /// a journal once per plan and only appends to it, so its creation date
-  /// tells which install it began with.
+  /// True only when a regular recovery-marker file exists in `workingDirectory`
+  /// and both its creation and modification timestamps are readable and `<= recorded`.
+  /// Newer, ambiguous, symlinked, or unreadable markers are preserved so
+  /// post-removal journal classification never loses newer recovery evidence.
+  private func legacyRecoveryMarkerPredates(
+    named fileName: String,
+    recorded: Date,
+    in workingDirectory: URL
+  ) -> Bool {
+    let url = workingDirectory.appendingPathComponent(fileName, isDirectory: false)
+    var st = stat()
+    guard lstat(url.path, &st) == 0,
+      (st.st_mode & S_IFMT) == S_IFREG,
+      let values = try? url.resourceValues(
+        forKeys: [.creationDateKey, .contentModificationDateKey]),
+      let created = values.creationDate,
+      let modified = values.contentModificationDate
+    else {
+      return false
+    }
+    return created <= recorded && modified <= recorded
+  }
+
+  /// The install journals created no later than the record, how many journals
+  /// there are, and the removal record's modification timestamp; nil when any
+  /// date can't be read. The engine creates a journal once per plan and only
+  /// appends to it, so its creation date tells which install it began with.
   private func legacyJournals(
     before record: URL, in workingDirectory: URL
-  ) -> (old: [URL], total: Int)? {
-    let journals = workingDirectory.appendingPathComponent(
-      "execution-journals", isDirectory: true)
-    guard FileManager.default.fileExists(atPath: journals.path) else { return ([], 0) }
+  ) -> (old: [URL], total: Int, recorded: Date)? {
     guard
       let recorded = try? record.resourceValues(forKeys: [.contentModificationDateKey])
-        .contentModificationDate,
+        .contentModificationDate
+    else { return nil }
+    let journals = workingDirectory.appendingPathComponent(
+      "execution-journals", isDirectory: true)
+    guard FileManager.default.fileExists(atPath: journals.path) else {
+      return ([], 0, recorded)
+    }
+    guard
       let entries = try? FileManager.default.contentsOfDirectory(
         at: journals, includingPropertiesForKeys: [.creationDateKey])
     else { return nil }
@@ -1012,7 +1092,7 @@
       else { return nil }
       if created <= recorded { old.append(entry) }
     }
-    return (old, entries.count)
+    return (old, entries.count, recorded)
   }
 
   /// Writes a removal record and makes it, and its name, durable.

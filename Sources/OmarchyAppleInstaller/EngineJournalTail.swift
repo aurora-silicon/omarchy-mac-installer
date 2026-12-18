@@ -1,4 +1,5 @@
 #if os(macOS)
+  import CryptoKit
   import Darwin
   import Foundation
 
@@ -38,6 +39,8 @@
 
     private var offset: UInt64 = 0
     private var lastIdentity: (dev: dev_t, ino: ino_t)?
+    private var lastModificationTime: (sec: Int, nsec: Int)?
+    private var forwardedHasher = CryptoKit.SHA256()
     private var task: Task<Void, Never>?
     private var disabled = false
 
@@ -108,6 +111,10 @@
       }
 
       let identity = (dev: status.st_dev, ino: status.st_ino)
+      let modificationTime = (
+        sec: Int(status.st_mtimespec.tv_sec),
+        nsec: Int(status.st_mtimespec.tv_nsec)
+      )
       let size = UInt64(max(0, status.st_size))
       // Handle atomic replacement (e.g. 4->3-line uncommitted-event rollback
       // via os.replace) or truncation by resetting offset to 0 and replaying
@@ -116,6 +123,35 @@
         previous.dev != identity.dev || previous.ino != identity.ino || size < offset
       {
         offset = 0
+        forwardedHasher = CryptoKit.SHA256()
+        lastModificationTime = nil
+      } else if offset > 0, size == offset,
+        let previousMtime = lastModificationTime,
+        previousMtime != modificationTime
+      {
+        // Detect an in-place same-inode equal-size rewrite when mtime changed
+        // without re-reading during normal idle polls (same size, same mtime).
+        guard Darwin.lseek(descriptor, 0, SEEK_SET) == 0 else {
+          disabled = true
+          return
+        }
+        let prefixHandle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        guard let currentPrefix = try? prefixHandle.read(upToCount: Int(offset)),
+          UInt64(currentPrefix.count) == offset
+        else {
+          return
+        }
+        let expectedDigest = forwardedHasher.finalize()
+        let currentDigest = CryptoKit.SHA256.hash(data: currentPrefix)
+        if currentDigest != expectedDigest {
+          offset = 0
+          forwardedHasher = CryptoKit.SHA256()
+          lastModificationTime = nil
+        } else {
+          lastModificationTime = modificationTime
+          lastIdentity = identity
+          return
+        }
       }
       lastIdentity = identity
       guard size > offset else {
@@ -136,9 +172,11 @@
         return
       }
 
-      let completeLines = appended[appended.startIndex...lastNewline]
+      let completeLines = Data(appended[appended.startIndex...lastNewline])
       offset += UInt64(completeLines.count)
-      forward(Data(completeLines))
+      forwardedHasher.update(data: completeLines)
+      lastModificationTime = modificationTime
+      forward(completeLines)
     }
 
     /// Forwards at most `maximumChunkBytes` per message, always splitting on a

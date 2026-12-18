@@ -753,7 +753,11 @@
       do {
         let root = FileManager.default.temporaryDirectory
           .appendingPathComponent("legacy-v242-upgrade-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+          at: root,
+          withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700]
+        )
         defer { try? FileManager.default.removeItem(at: root) }
         let work = SystemInstallerHelperProbe.observeWorkSnapshot(
           workingDirectory: root,
@@ -780,7 +784,11 @@
       do {
         let root = FileManager.default.temporaryDirectory
           .appendingPathComponent("legacy-v242-child-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+          at: root,
+          withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700]
+        )
         defer { try? FileManager.default.removeItem(at: root) }
         let work = SystemInstallerHelperProbe.observeWorkSnapshot(
           workingDirectory: root,
@@ -802,6 +810,182 @@
         XCTAssertEqual(outcome, .busy)
         XCTAssertEqual(blesser.calls, [])
       }
+    }
+
+    func testMissingOrUnregisteredHelperChecksObserveWorkBeforeAndDuringBless() async {
+      // 1. Unregistered helper with active orphaned work (.working) refuses blessing immediately.
+      do {
+        let blesser = FakeBlesser(silent: .blessed)
+        let outcome = await provisioner(
+          FakeProbe(registered: false, installsVersion: "28", work: .working),
+          blesser: blesser,
+          bundled: "28"
+        ).ensureCurrent(owner)
+        XCTAssertEqual(outcome, .busy)
+        XCTAssertEqual(blesser.calls, [])
+      }
+
+      // 2. Unregistered helper with unverifiable work (.unknown) fails closed as .busy.
+      do {
+        let blesser = FakeBlesser(silent: .blessed)
+        let outcome = await provisioner(
+          FakeProbe(registered: false, installsVersion: "28", work: .unknown),
+          blesser: blesser,
+          bundled: "28"
+        ).ensureCurrent(owner)
+        XCTAssertEqual(outcome, .busy)
+        XCTAssertEqual(blesser.calls, [])
+      }
+
+      // 3. Unregistered helper that becomes busy between initial check and confirm declines bless.
+      do {
+        let probe = FakeProbe(
+          registered: false, installsVersion: "28", work: .idle, laterWork: .working)
+        let blesser = FakeBlesser(silent: .blessed, installing: probe)
+        let outcome = await provisioner(
+          probe,
+          blesser: blesser,
+          bundled: "28"
+        ).ensureCurrent(owner)
+        XCTAssertEqual(outcome, .busy)
+        XCTAssertEqual(blesser.calls, [.silent("owner"), .declined])
+      }
+    }
+
+    func testMirrorParentPermissionsPrimaryDirectoryPrivacyAndProcessIdentityFailClosed() throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("helper-dir-privacy-\(UUID().uuidString)", isDirectory: true)
+      let workDir = root.appendingPathComponent("state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: workDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      defer {
+        _ = Darwin.chmod(root.path, 0o700)
+        _ = Darwin.chmod(workDir.path, 0o700)
+        try? FileManager.default.removeItem(at: root)
+      }
+
+      let bootUUID = "33333333-4444-4555-8666-777777777777"
+      try HelperActiveJobMarker.write(
+        HelperActiveJobMarker(
+          pid: 6161,
+          bootSessionUUID: bootUUID,
+          startedAtUnixSeconds: Date().timeIntervalSince1970
+        ),
+        in: workDir
+      )
+
+      // 1. Primary working directory with 0755 permissions must fail closed under strict read.
+      XCTAssertEqual(Darwin.chmod(workDir.path, 0o755), 0)
+      XCTAssertEqual(
+        SystemInstallerHelperProbe.observeWorkSnapshot(
+          workingDirectory: workDir,
+          expectedMarkerOwner: geteuid(),
+          anotherInstallerIsOpen: { false },
+          runLaunchctl: { _ in (0, "state = running\npid = 6161\n") },
+          runPS: { (0, "1\n") },
+          currentBootSessionUUID: { bootUUID },
+          isHelperProcessAlive: { _, _ in true }
+        ),
+        .unknown
+      )
+
+      // 2. Group-writable mirror parent directory (0775) fails closed even when primary is EACCES.
+      XCTAssertEqual(Darwin.chmod(workDir.path, 0o000), 0)
+      XCTAssertEqual(Darwin.chmod(root.path, 0o775), 0)
+      XCTAssertEqual(
+        HelperActiveJobMarker.read(in: workDir, expectedOwner: geteuid()),
+        .unreadable
+      )
+      XCTAssertEqual(
+        SystemInstallerHelperProbe.observeWorkSnapshot(
+          workingDirectory: workDir,
+          expectedMarkerOwner: geteuid(),
+          anotherInstallerIsOpen: { false },
+          runLaunchctl: { _ in (0, "state = running\npid = 6161\n") },
+          runPS: { (0, "1\n") },
+          currentBootSessionUUID: { bootUUID },
+          isHelperProcessAlive: { _, _ in true }
+        ),
+        .unknown
+      )
+
+      // 3. PID reuse by an unrelated process (the current test process) does not match the helper.
+      XCTAssertEqual(
+        HelperActiveJobMarker.isHelperProcessAlive(
+          getpid(),
+          liveHelperPID: nil,
+          expectedOwner: geteuid()
+        ),
+        false
+      )
+      XCTAssertEqual(
+        HelperActiveJobMarker.isHelperProcessAlive(
+          4242,
+          liveHelperPID: 4242,
+          expectedOwner: geteuid()
+        ),
+        true
+      )
+    }
+
+    func testReverseCompatibilityOldAppCannotReplaceHigherVersionOrOverwriteLiveHelperMarker()
+      async throws
+    {
+      // Reverse boundary: an older app (e.g. v2.4.2, build 27) encountering an
+      // unreachable childless newer helper (build 28) is protected on two levels:
+      // 1. SMJobBless refuses to downgrade a higher CFBundleVersion, so confirmCurrent
+      //    detects build 28 still answering and declines silently running build 27.
+      // 2. Even if two helper processes overlapped, HelperWorkState.beginJob() refuses
+      //    to overwrite an active same-boot marker owned by another live helper PID.
+      let probe = FakeProbe(
+        registered: true, answering: false, loaded: true, installsVersion: "28",
+        replacement: nil, work: .idle)
+      let blesser = FakeBlesser(silent: .blessed, installing: probe)
+      let outcome = await provisioner(
+        probe,
+        blesser: blesser,
+        bundled: "27"
+      ).ensureCurrent(owner)
+      XCTAssertEqual(outcome, .failed("SMJobBless succeeded but another build still answers."))
+
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("helper-overlap-\(UUID().uuidString)", isDirectory: true)
+      let workDir = root.appendingPathComponent("state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: workDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let bootUUID = "88888888-7777-4666-8555-444444444444"
+      let newerHelper = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { bootUUID },
+        currentPID: { 9001 }
+      )
+      try newerHelper.beginJob()
+
+      let competingHelper = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { bootUUID },
+        currentPID: { 9002 },
+        isOtherHelperProcessAlive: { pid in pid == 9001 }
+      )
+      XCTAssertThrowsError(try competingHelper.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+      if case .present(let marker) = HelperActiveJobMarker.read(
+        in: workDir, expectedOwner: geteuid())
+      {
+        XCTAssertEqual(marker.pid, 9001)
+      } else {
+        XCTFail("Active marker for live helper PID 9001 must remain intact")
+      }
+      newerHelper.endJob()
     }
 
     // MARK: Fixtures
@@ -835,7 +1019,7 @@
     private let loaded: Bool
     private let slow: Bool
     private var replacement: [Bool?]
-    private let work: InstallerHelperWorkObservation
+    private var workObservations: [InstallerHelperWorkObservation]
     private var cancelled = 0
     private var version: String?
     private let installsVersion: String?
@@ -853,12 +1037,13 @@
       registered: Bool, answering: Bool = true, loaded: Bool = false, slow: Bool = false,
       version: String? = nil, installsVersion: String? = nil, replacement: Bool? = nil,
       laterReplacement: Bool?? = nil, work: InstallerHelperWorkObservation = .idle,
+      laterWork: InstallerHelperWorkObservation? = nil,
       onLaterReplacement: (@Sendable () -> Void)? = nil
     ) {
       // The first answer is for the request; the next, if given, for the
       // check immediately before installing.
       self.replacement = laterReplacement.map { [replacement, $0] } ?? [replacement]
-      self.work = work
+      self.workObservations = laterWork.map { [work, $0] } ?? [work]
       self.registered = registered
       self.loaded = loaded || slow
       self.slow = slow
@@ -898,7 +1083,11 @@
       lock.withLock { cancelled += 1 }
     }
 
-    func observeWork() async -> InstallerHelperWorkObservation { work }
+    func observeWork() async -> InstallerHelperWorkObservation {
+      lock.withLock {
+        workObservations.count > 1 ? workObservations.removeFirst() : workObservations[0]
+      }
+    }
 
     func isLoaded() async -> Bool {
       lock.withLock { answering || loaded }

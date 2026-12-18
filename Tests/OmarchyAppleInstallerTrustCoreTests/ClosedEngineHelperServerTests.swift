@@ -403,6 +403,197 @@
       }
     }
 
+    func testCompletedRemovalDoesNotSelfUninstallWhenJournalSettlementFails() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let journalsDir = fixture.destination.appendingPathComponent(
+        "execution-journals", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: journalsDir, withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      let oldJournal = journalsDir.appendingPathComponent(
+        String(repeating: "a", count: 64) + ".jsonl")
+      try Data("{\"old\":1}\n".utf8).write(to: oldJournal)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600], ofItemAtPath: oldJournal.path)
+
+      // Block retired-execution-journals with a regular file so settlement cannot archive journals.
+      let blockingRetired = fixture.destination.appendingPathComponent(
+        "retired-execution-journals", isDirectory: false)
+      try Data("blocked".utf8).write(to: blockingRetired)
+
+      let keepAwake = HelperKeepAwakeSpy()
+      let selfUninstaller = ObservingSelfUninstaller {
+        (
+          isHeld: keepAwake.isHeld,
+          acquireCount: keepAwake.acquireCount,
+          releaseCount: keepAwake.releaseCount
+        )
+      }
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: RecordingHandoffExecutor(result: fixture.transcript),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+        removalAdminValidator: { _ in },
+        selfUninstaller: selfUninstaller,
+        keepAwakeFactory: { reason in
+          keepAwake.recordReason(reason)
+          return keepAwake
+        }
+      )
+
+      let review = try await server.removal(ticketID: nil, confirmation: "", authorization: nil)
+      let ticket = try XCTUnwrap(review.ticket)
+      let reply = try await server.removal(
+        ticketID: ticket.id,
+        confirmation: ticket.confirmation,
+        authorization: try machineOwnerAuthorization()
+      )
+
+      XCTAssertTrue(reply.completed)
+      XCTAssertEqual(
+        selfUninstaller.callCount, 0,
+        "Helper must not self-uninstall when removal journal settlement fails")
+      XCTAssertFalse(
+        server.isRetiring,
+        "Helper must not mark itself retiring when removal journal settlement fails")
+      XCTAssertFalse(keepAwake.isHeld)
+
+      let removalRecord = fixture.destination.appendingPathComponent(
+        "removal-\(ticket.id.uuidString).json")
+      let recordJSON = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: removalRecord)) as? [String: Any]
+      )
+      XCTAssertEqual(recordJSON["executionJournalsRetired"] as? Bool, false)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: oldJournal.path))
+
+      // Subsequent submit fails closed until retirement succeeds.
+      let source1 = try openDirectory(fixture.source)
+      defer { try? source1.close() }
+      await assertThrowsErrorAsync(
+        try await server.submit(
+          packageDirectory: source1,
+          authorization: try machineOwnerAuthorization()
+        )
+      ) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .earlierInstallRecordUncleared)
+      }
+
+      // Removing the obstruction allows the next submit to settle and proceed.
+      try FileManager.default.removeItem(at: blockingRetired)
+      let source2 = try openDirectory(fixture.source)
+      defer { try? source2.close() }
+      let result = try await server.submit(
+        packageDirectory: source2,
+        authorization: try machineOwnerAuthorization()
+      )
+      XCTAssertEqual(result, fixture.transcript)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: oldJournal.path))
+      let settledJSON = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: Data(contentsOf: removalRecord)) as? [String: Any]
+      )
+      XCTAssertEqual(settledJSON["executionJournalsRetired"] as? Bool, true)
+    }
+
+    func testHelperWorkStateBeginJobGuardsAgainstOtherLiveHelperMarkerAndReplacesStaleMarkers()
+      throws
+    {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("work-state-marker-guard-\(UUID().uuidString)", isDirectory: true)
+      let workDir = root.appendingPathComponent("state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: workDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let currentBoot = "11111111-2222-4333-8444-555555555555"
+      let priorBoot = "99999999-8888-4777-8666-555555555555"
+
+      try HelperActiveJobMarker.write(
+        HelperActiveJobMarker(
+          pid: 9999,
+          bootSessionUUID: currentBoot,
+          startedAtUnixSeconds: Date().timeIntervalSince1970
+        ),
+        in: workDir
+      )
+
+      // 1. Live other helper PID -> throws .busy without overwriting active-job.json.
+      let busyState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 1234 },
+        isOtherHelperProcessAlive: { pid in pid == 9999 ? true : false }
+      )
+      XCTAssertThrowsError(try busyState.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+      if case .present(let kept) = HelperActiveJobMarker.read(in: workDir, expectedOwner: geteuid())
+      {
+        XCTAssertEqual(kept.pid, 9999)
+      } else {
+        XCTFail("Existing marker for live other helper must remain intact")
+      }
+
+      // 2. Unverifiable other helper PID (nil) -> fails closed as .busy without overwriting.
+      let unknownState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 1234 },
+        isOtherHelperProcessAlive: { _ in nil }
+      )
+      XCTAssertThrowsError(try unknownState.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+
+      // 3. Crashed/dead other helper PID (false) -> replaces stale marker cleanly.
+      let deadOtherState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 1234 },
+        isOtherHelperProcessAlive: { _ in false }
+      )
+      try deadOtherState.beginJob()
+      if case .present(let replaced) = HelperActiveJobMarker.read(
+        in: workDir, expectedOwner: geteuid())
+      {
+        XCTAssertEqual(replaced.pid, 1234)
+      } else {
+        XCTFail("Marker should be updated to current helper PID after stale crash")
+      }
+      deadOtherState.endJob()
+
+      // 4. Stale marker from prior boot session -> replaced cleanly even if PID was reused.
+      try HelperActiveJobMarker.write(
+        HelperActiveJobMarker(
+          pid: 9999,
+          bootSessionUUID: priorBoot,
+          startedAtUnixSeconds: Date().timeIntervalSince1970 - 3600
+        ),
+        in: workDir
+      )
+      let afterRebootState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 2345 },
+        isOtherHelperProcessAlive: { _ in true }
+      )
+      try afterRebootState.beginJob()
+      if case .present(let current) = HelperActiveJobMarker.read(
+        in: workDir, expectedOwner: geteuid())
+      {
+        XCTAssertEqual(current.pid, 2345)
+        XCTAssertEqual(current.bootSessionUUID, currentBoot)
+      } else {
+        XCTFail("Marker from prior boot must be replaced cleanly")
+      }
+      afterRebootState.endJob()
+    }
+
     func testSubmitRecordsCurrentBootSessionMarker() async throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }

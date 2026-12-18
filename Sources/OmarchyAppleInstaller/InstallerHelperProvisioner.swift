@@ -295,6 +295,11 @@
           clearance = .unaskable
         }
       default:
+        // Even when launchd has no plist registered (.missing) or the job is
+        // disabled, verify no orphaned helper process or other installer holds
+        // active work (via the durable active-job marker and process checks)
+        // before authorizing or blessing.
+        guard await probe.observeWork() == .idle else { return .busy }
         clearance = .nothingInstalled
       }
       guard !Task.isCancelled else {
@@ -334,7 +339,10 @@
         return await probe.prepareForReplacement(token: token) == true
       case .unaskable, .nothingInstalled:
         if clearance == .nothingInstalled, !probe.isRegistered {
-          return true
+          // Even without a LaunchDaemon plist, re-verify the durable work-state
+          // marker and process list right before blessing so an orphaned active
+          // helper cannot be interrupted.
+          return await probe.observeWork() == .idle
         }
         // Whatever is installed now is asked first: a newer helper another
         // app put in place meanwhile can be held, and must be.
@@ -531,7 +539,7 @@
       currentBootSessionUUID: () -> String? = {
         try? InstallBootSessionMarker.currentBootSessionUUID()
       },
-      isHelperProcessAlive: (pid_t, pid_t?) -> Bool? = HelperActiveJobMarker.isHelperProcessAlive
+      isHelperProcessAlive: ((pid_t, pid_t?) -> Bool?)? = nil
     ) -> InstallerHelperWorkObservation {
       switch anotherInstallerIsOpen() {
       case true?: return .working

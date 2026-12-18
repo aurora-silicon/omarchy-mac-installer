@@ -224,6 +224,49 @@
       XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "line1\nline2\n")
     }
 
+    func testInPlaceEqualSizeOverwriteWithUpdatedMtimeReplaysFromOffsetZero() async throws {
+      let journal = temporaryJournalURL()
+      defer { try? FileManager.default.removeItem(at: journal) }
+      let sink = RecordingJournalSink()
+      let tailer = EngineJournalTailer(
+        journalURL: journal,
+        expectedOwner: geteuid(),
+        pollInterval: .milliseconds(20),
+        sink: sink
+      )
+
+      await tailer.start()
+      try write("line1\nline2\n", to: journal, append: false)
+      try await Task.sleep(for: .milliseconds(80))
+      XCTAssertEqual(sink.chunks.count, 1)
+      XCTAssertEqual(String(decoding: sink.chunks[0], as: UTF8.self), "line1\nline2\n")
+
+      // Touching mtime without changing bytes must not spuriously replay.
+      let bumpedDate = Date().addingTimeInterval(2)
+      try FileManager.default.setAttributes(
+        [.modificationDate: bumpedDate],
+        ofItemAtPath: journal.path
+      )
+      try await Task.sleep(for: .milliseconds(80))
+      XCTAssertEqual(sink.chunks.count, 1)
+
+      // Overwrite in place on the same inode with the exact same byte length
+      // and a new modification timestamp.
+      let handle = try FileHandle(forWritingTo: journal)
+      try handle.seek(toOffset: 0)
+      try handle.write(contentsOf: Data("line1\nlineX\n".utf8))
+      try handle.close()
+      try FileManager.default.setAttributes(
+        [.modificationDate: bumpedDate.addingTimeInterval(2)],
+        ofItemAtPath: journal.path
+      )
+      try await Task.sleep(for: .milliseconds(80))
+      await tailer.stop()
+
+      XCTAssertEqual(sink.chunks.count, 2)
+      XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "line1\nlineX\n")
+    }
+
     private func temporaryJournalURL() -> URL {
       FileManager.default.temporaryDirectory.appendingPathComponent(
         "omarchy-journal-\(UUID().uuidString.lowercased()).jsonl"

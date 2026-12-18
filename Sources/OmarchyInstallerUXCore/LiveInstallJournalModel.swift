@@ -38,18 +38,12 @@
     public private(set) var shrinkStartedAt: Date?
     public private(set) var totalShrinkSeconds: TimeInterval = 0
     public private(set) var feed = [JournalFeedLine]()
-
-    private var streamDecoder = EngineTranscriptStreamDecoder()
-    private var pendingFragment = Data()
-    private var pendingSequenceReset = false
-    private var hasPermanentCorruption = false
-    private var shrinkStartedMonotonic: TimeInterval?
-
     /// Total number of transcript lines decoded by the incremental validator
     /// since initialization or the most recent reset/sequence-1 replay.
-    public var decodedLineCount: Int {
-      streamDecoder.decodedLineCount
-    }
+    public private(set) var decodedLineCount: Int = 0
+
+    private var parser = LiveInstallJournalParser()
+    private var shrinkStartedMonotonic: TimeInterval?
 
     public init() {}
 
@@ -67,55 +61,40 @@
       at now: Date = Date(),
       monotonicNow: TimeInterval? = nil
     ) {
-      guard !chunk.isEmpty else {
-        return
-      }
       let monotonic = monotonicNow ?? now.timeIntervalSinceReferenceDate
+      let update = parser.parse(chunk, at: now, monotonicNow: monotonic)
+      apply(update)
+    }
 
-      if !raw.isEmpty, Self.beginsAtFirstSequence(chunk) {
-        raw = chunk
-        pendingFragment = Data()
-        pendingSequenceReset = false
-        hasPermanentCorruption = false
-        consumeFreshTranscript(chunk, at: now, monotonicNow: monotonic)
-        return
+    /// Applies an incrementally parsed delta produced by `LiveInstallJournalStream`
+    /// without re-decoding or copying the full transcript.
+    public mutating func apply(_ update: LiveInstallJournalUpdate) {
+      if update.replacesRaw {
+        raw = update.rawChunk
+      } else if !update.rawChunk.isEmpty {
+        raw.append(update.rawChunk)
       }
+      decodedLineCount = update.decodedLineCount
 
-      raw.append(chunk)
-      guard !hasPermanentCorruption else {
-        degraded = true
-        return
-      }
-
-      let combined: Data
-      if pendingFragment.isEmpty {
-        combined = chunk
-      } else {
-        var merged = pendingFragment
-        merged.append(chunk)
-        combined = merged
-      }
-
-      guard combined.last == 0x0A else {
-        pendingFragment = combined
-        degraded = true
-        return
-      }
-      pendingFragment = Data()
-
-      if pendingSequenceReset {
-        pendingSequenceReset = false
-        consumeFreshTranscript(combined, at: now, monotonicNow: monotonic)
-        return
-      }
-
-      do {
-        let records = try streamDecoder.append(combined)
+      switch update.outcome {
+      case .empty:
+        break
+      case .appended(let records):
         degraded = false
-        apply(records, at: now, monotonicNow: monotonic)
-      } catch {
+        apply(records, at: update.timestamp, monotonicNow: update.monotonicTimestamp)
+      case .reset(let records):
+        degraded = false
+        checkpoints = []
+        completion = nil
+        lastEventName = nil
+        planCandidateKind = nil
+        shrinkStartedAt = nil
+        shrinkStartedMonotonic = nil
+        totalShrinkSeconds = 0
+        feed = []
+        apply(records, at: update.timestamp, monotonicNow: update.monotonicTimestamp)
+      case .degraded:
         degraded = true
-        hasPermanentCorruption = true
       }
     }
 
@@ -130,10 +109,8 @@
       shrinkStartedMonotonic = nil
       totalShrinkSeconds = 0
       feed = []
-      streamDecoder.reset()
-      pendingFragment = Data()
-      pendingSequenceReset = false
-      hasPermanentCorruption = false
+      decodedLineCount = 0
+      parser.reset()
     }
 
     /// True while a resize plan is actively shrinking macOS (`apfs_preparation_started`
@@ -184,38 +161,6 @@
         isShrinkingMacOS: isShrinkingMacOS,
         shrinkStartedAt: shrinkStartedAt
       )
-    }
-
-    private mutating func consumeFreshTranscript(
-      _ data: Data,
-      at now: Date,
-      monotonicNow: TimeInterval
-    ) {
-      guard data.last == 0x0A else {
-        pendingFragment = data
-        pendingSequenceReset = true
-        degraded = true
-        return
-      }
-      var freshDecoder = EngineTranscriptStreamDecoder()
-      do {
-        let records = try freshDecoder.append(data)
-        streamDecoder = freshDecoder
-        degraded = false
-        hasPermanentCorruption = false
-        checkpoints = []
-        completion = nil
-        lastEventName = nil
-        planCandidateKind = nil
-        shrinkStartedAt = nil
-        shrinkStartedMonotonic = nil
-        totalShrinkSeconds = 0
-        feed = []
-        apply(records, at: now, monotonicNow: monotonicNow)
-      } catch {
-        degraded = true
-        hasPermanentCorruption = true
-      }
     }
 
     private mutating func apply(
@@ -287,31 +232,6 @@
       }
     }
 
-    private static func beginsAtFirstSequence(_ chunk: Data) -> Bool {
-      guard let first = firstNonEmptyLine(in: chunk),
-        let object = try? JSONSerialization.jsonObject(with: first) as? [String: Any],
-        let sequence = object["sequence"] as? Int
-      else {
-        return false
-      }
-      return sequence == 1
-    }
-
-    private static func firstNonEmptyLine(in data: Data) -> Data? {
-      var start = data.startIndex
-      while start < data.endIndex {
-        if let newline = data[start...].firstIndex(of: 0x0A) {
-          if newline > start {
-            return Data(data[start..<newline])
-          }
-          start = data.index(after: newline)
-        } else {
-          return Data(data[start...])
-        }
-      }
-      return nil
-    }
-
     /// Newline-delimited records without their terminators. Empty lines are
     /// skipped; a trailing record with no newline is still returned.
     public static func lines(in data: Data) -> [Data] {
@@ -330,23 +250,243 @@
     }
   }
 
-  /// Incrementally parsed live-journal state shared between the execution
-  /// environment (for monotonic shrink-duration tracking) and `InstallerSession`
-  /// (for UI progress rendering) so each appended chunk is decoded once.
+  /// Lightweight incremental live-journal delta produced once by
+  /// `LiveInstallJournalStream` and applied in O(delta) time by
+  /// `LiveInstallJournalModel.apply(_:)`, avoiding both duplicate JSON parsing
+  /// and full-buffer copy-on-write copies.
   public struct LiveInstallJournalUpdate: Sendable {
-    public let model: LiveInstallJournalModel
+    public enum Outcome: Sendable {
+      case empty
+      case appended([ValidatedEngineJournalRecord])
+      case reset([ValidatedEngineJournalRecord])
+      case degraded
+    }
 
-    public init(model: LiveInstallJournalModel) {
-      self.model = model
+    public let rawChunk: Data
+    public let replacesRaw: Bool
+    public let outcome: Outcome
+    public let timestamp: Date
+    public let monotonicTimestamp: TimeInterval
+    public let decodedLineCount: Int
+
+    public init(
+      rawChunk: Data,
+      replacesRaw: Bool,
+      outcome: Outcome,
+      timestamp: Date,
+      monotonicTimestamp: TimeInterval,
+      decodedLineCount: Int
+    ) {
+      self.rawChunk = rawChunk
+      self.replacesRaw = replacesRaw
+      self.outcome = outcome
+      self.timestamp = timestamp
+      self.monotonicTimestamp = monotonicTimestamp
+      self.decodedLineCount = decodedLineCount
+    }
+  }
+
+  private struct LiveInstallJournalParser: Sendable {
+    private var streamDecoder = EngineTranscriptStreamDecoder()
+    private var pendingFragment = Data()
+    private var pendingSequenceReset = false
+    private var hasPermanentCorruption = false
+    private var hasSeenBytes = false
+
+    var decodedLineCount: Int {
+      streamDecoder.decodedLineCount
+    }
+
+    mutating func reset() {
+      streamDecoder.reset()
+      pendingFragment = Data()
+      pendingSequenceReset = false
+      hasPermanentCorruption = false
+      hasSeenBytes = false
+    }
+
+    mutating func parse(
+      _ chunk: Data,
+      at now: Date,
+      monotonicNow: TimeInterval
+    ) -> LiveInstallJournalUpdate {
+      guard !chunk.isEmpty else {
+        return LiveInstallJournalUpdate(
+          rawChunk: chunk,
+          replacesRaw: false,
+          outcome: .empty,
+          timestamp: now,
+          monotonicTimestamp: monotonicNow,
+          decodedLineCount: streamDecoder.decodedLineCount
+        )
+      }
+
+      if hasSeenBytes, Self.beginsAtFirstSequence(chunk) {
+        pendingFragment = Data()
+        pendingSequenceReset = false
+        hasPermanentCorruption = false
+        return parseFreshTranscript(
+          chunk,
+          rawChunk: chunk,
+          replacesRaw: true,
+          at: now,
+          monotonicNow: monotonicNow
+        )
+      }
+
+      hasSeenBytes = true
+      guard !hasPermanentCorruption else {
+        return LiveInstallJournalUpdate(
+          rawChunk: chunk,
+          replacesRaw: false,
+          outcome: .degraded,
+          timestamp: now,
+          monotonicTimestamp: monotonicNow,
+          decodedLineCount: streamDecoder.decodedLineCount
+        )
+      }
+
+      let combined: Data
+      if pendingFragment.isEmpty {
+        combined = chunk
+      } else {
+        var merged = pendingFragment
+        merged.append(chunk)
+        combined = merged
+      }
+
+      guard combined.last == 0x0A else {
+        pendingFragment = combined
+        return LiveInstallJournalUpdate(
+          rawChunk: chunk,
+          replacesRaw: false,
+          outcome: .degraded,
+          timestamp: now,
+          monotonicTimestamp: monotonicNow,
+          decodedLineCount: streamDecoder.decodedLineCount
+        )
+      }
+      pendingFragment = Data()
+
+      if pendingSequenceReset {
+        pendingSequenceReset = false
+        return parseFreshTranscript(
+          combined,
+          rawChunk: chunk,
+          replacesRaw: false,
+          at: now,
+          monotonicNow: monotonicNow
+        )
+      }
+
+      do {
+        let records = try streamDecoder.append(combined)
+        return LiveInstallJournalUpdate(
+          rawChunk: chunk,
+          replacesRaw: false,
+          outcome: .appended(records),
+          timestamp: now,
+          monotonicTimestamp: monotonicNow,
+          decodedLineCount: streamDecoder.decodedLineCount
+        )
+      } catch {
+        hasPermanentCorruption = true
+        return LiveInstallJournalUpdate(
+          rawChunk: chunk,
+          replacesRaw: false,
+          outcome: .degraded,
+          timestamp: now,
+          monotonicTimestamp: monotonicNow,
+          decodedLineCount: streamDecoder.decodedLineCount
+        )
+      }
+    }
+
+    private mutating func parseFreshTranscript(
+      _ data: Data,
+      rawChunk: Data,
+      replacesRaw: Bool,
+      at now: Date,
+      monotonicNow: TimeInterval
+    ) -> LiveInstallJournalUpdate {
+      guard data.last == 0x0A else {
+        pendingFragment = data
+        pendingSequenceReset = true
+        return LiveInstallJournalUpdate(
+          rawChunk: rawChunk,
+          replacesRaw: replacesRaw,
+          outcome: .degraded,
+          timestamp: now,
+          monotonicTimestamp: monotonicNow,
+          decodedLineCount: streamDecoder.decodedLineCount
+        )
+      }
+      var freshDecoder = EngineTranscriptStreamDecoder()
+      do {
+        let records = try freshDecoder.append(data)
+        streamDecoder = freshDecoder
+        hasPermanentCorruption = false
+        return LiveInstallJournalUpdate(
+          rawChunk: rawChunk,
+          replacesRaw: replacesRaw,
+          outcome: .reset(records),
+          timestamp: now,
+          monotonicTimestamp: monotonicNow,
+          decodedLineCount: streamDecoder.decodedLineCount
+        )
+      } catch {
+        hasPermanentCorruption = true
+        return LiveInstallJournalUpdate(
+          rawChunk: rawChunk,
+          replacesRaw: replacesRaw,
+          outcome: .degraded,
+          timestamp: now,
+          monotonicTimestamp: monotonicNow,
+          decodedLineCount: streamDecoder.decodedLineCount
+        )
+      }
+    }
+
+    private static func beginsAtFirstSequence(_ chunk: Data) -> Bool {
+      guard let first = firstNonEmptyLine(in: chunk),
+        let object = try? JSONSerialization.jsonObject(with: first) as? [String: Any],
+        let number = object["sequence"] as? NSNumber,
+        CFGetTypeID(number) != CFBooleanGetTypeID(),
+        !CFNumberIsFloatType(number)
+      else {
+        return false
+      }
+      return number.int64Value == 1
+    }
+
+    private static func firstNonEmptyLine(in data: Data) -> Data? {
+      var start = data.startIndex
+      while start < data.endIndex {
+        if let newline = data[start...].firstIndex(of: 0x0A) {
+          if newline > start {
+            return Data(data[start..<newline])
+          }
+          start = data.index(after: newline)
+        } else {
+          return Data(data[start...])
+        }
+      }
+      return nil
     }
   }
 
   /// Thread-safe single-parser journal stream that decodes incoming chunks once
-  /// incrementally and shares parsed snapshots with UI consumers while tracking
-  /// monotonic APFS shrink duration.
+  /// incrementally and emits lightweight deltas for UI consumers while tracking
+  /// monotonic APFS shrink duration without retaining full transcript buffers.
   public final class LiveInstallJournalStream: @unchecked Sendable {
     private let lock = NSLock()
-    private var model = LiveInstallJournalModel()
+    private var parser = LiveInstallJournalParser()
+    private var planCandidateKind: String?
+    private var lastEventName: String?
+    private var hasPreparedAPFSTarget = false
+    private var hasCompletion = false
+    private var shrinkStartedMonotonic: TimeInterval?
+    private var accumulatedShrinkSeconds: TimeInterval = 0
 
     public init() {}
 
@@ -357,17 +497,67 @@
       monotonicNow: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> LiveInstallJournalUpdate {
       lock.withLock {
-        model.consume(chunk, at: now, monotonicNow: monotonicNow)
-        return LiveInstallJournalUpdate(model: model)
+        let update = parser.parse(chunk, at: now, monotonicNow: monotonicNow)
+        switch update.outcome {
+        case .empty, .degraded:
+          break
+        case .appended(let records):
+          trackShrink(for: records, monotonicNow: monotonicNow)
+        case .reset(let records):
+          planCandidateKind = nil
+          lastEventName = nil
+          hasPreparedAPFSTarget = false
+          hasCompletion = false
+          shrinkStartedMonotonic = nil
+          accumulatedShrinkSeconds = 0
+          trackShrink(for: records, monotonicNow: monotonicNow)
+        }
+        return update
       }
     }
 
-    public var snapshot: LiveInstallJournalModel {
-      lock.withLock { model }
+    public var totalShrinkSeconds: TimeInterval {
+      lock.withLock { accumulatedShrinkSeconds }
     }
 
-    public var totalShrinkSeconds: TimeInterval {
-      lock.withLock { model.totalShrinkSeconds }
+    public var decodedLineCount: Int {
+      lock.withLock { parser.decodedLineCount }
+    }
+
+    private func trackShrink(
+      for records: [ValidatedEngineJournalRecord],
+      monotonicNow: TimeInterval
+    ) {
+      for entry in records {
+        switch entry.record {
+        case .inspection, .inventory:
+          break
+        case .plan(let plan):
+          planCandidateKind = plan.candidateKind
+        case .event(_, let name):
+          lastEventName = name
+        case .checkpoint(let checkpoint):
+          if checkpoint.identifier == "apfs-target-prepared" {
+            hasPreparedAPFSTarget = true
+          }
+        case .completion:
+          hasCompletion = true
+        }
+      }
+
+      let isShrinking =
+        planCandidateKind == "resize"
+        && lastEventName == "apfs_preparation_started"
+        && !hasPreparedAPFSTarget
+        && !hasCompletion
+      if isShrinking {
+        if shrinkStartedMonotonic == nil {
+          shrinkStartedMonotonic = monotonicNow
+        }
+      } else if let startedMonotonic = shrinkStartedMonotonic {
+        accumulatedShrinkSeconds += max(0, monotonicNow - startedMonotonic)
+        shrinkStartedMonotonic = nil
+      }
     }
   }
 #endif

@@ -894,11 +894,7 @@
 
     private func drainJournal(_ buffer: SessionJournalBuffer) {
       let updates = buffer.takeAll()
-      guard let latest = updates.last else { return }
-      consumeJournal(latest)
-    }
-
-    private func consumeJournal(_ update: LiveInstallJournalUpdate) {
+      guard !updates.isEmpty else { return }
       if credentialSheet.context?.isVerifying == true {
         // The helper accepted the credentials and the engine has started.
         beginInstallingIfNeeded()
@@ -906,7 +902,9 @@
       guard case .installing = phase else {
         return
       }
-      journal = update.model
+      for update in updates {
+        journal.apply(update)
+      }
       phase = .installing(installProgressDisplay())
     }
 

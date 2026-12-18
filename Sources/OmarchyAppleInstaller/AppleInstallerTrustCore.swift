@@ -8,75 +8,40 @@ public struct AppleInstallerTrustCore: Sendable {
     _ transcript: Data
   ) throws -> ValidatedEngineTranscript {
     let envelopes = try EngineTranscriptDecoder().decode(transcript)
-    var inspection: EngineInspectionMessage?
+    var deviceIdentifier: String?
+    var support: EngineSupport?
     var inventory: ValidatedEngineInventory?
     var plan: ValidatedEnginePlan?
     var checkpoints = [ValidatedEngineCheckpoint]()
     var completion: EngineCompletionOutcome?
 
-    for envelope in envelopes {
-      switch envelope.message {
-      case .inspection(let message):
-        inspection = message
-      case .inventory(let message):
-        inventory = ValidatedEngineInventory(
-          layoutDigest: message.layoutDigest,
-          systemStoreIdentifier: message.systemStoreIdentifier,
-          candidates: message.candidates.map {
-            ValidatedEngineCandidate(
-              kind: $0.kind,
-              sourceIdentifier: $0.sourceIdentifier,
-              offsetBytes: $0.offsetBytes,
-              lengthBytes: $0.lengthBytes,
-              minimumInstallBytes: $0.minimumInstallBytes,
-              minimumContainerBytes: $0.minimumContainerBytes,
-              identityDigest: $0.identityDigest,
-              recommendedInstallBytes: $0.recommendedInstallBytes,
-              recommendedContainerBytes: $0.recommendedContainerBytes
-            )
-          }
-        )
-      case .plan(let message):
-        plan = ValidatedEnginePlan(
-          planDigest: message.planDigest,
-          deviceIdentifier: message.deviceIdentifier,
-          storeIdentifier: message.storeIdentifier,
-          layoutDigest: message.layoutDigest,
-          candidateKind: message.candidateKind,
-          sourceIdentifier: message.sourceIdentifier,
-          offsetBytes: message.offsetBytes,
-          lengthBytes: message.lengthBytes,
-          engineVersion: message.engineVersion,
-          engineDigest: message.engineDigest,
-          metadataDigest: message.metadataDigest,
-          payloadDigest: message.payloadDigest,
-          repairManifestDigest: message.repairManifestDigest,
-          requiredHumanSteps: message.requiredHumanSteps
-        )
-      case .checkpoint(let message):
-        checkpoints.append(
-          ValidatedEngineCheckpoint(
-            identifier: message.identifier,
-            phase: message.phase,
-            evidenceDigest: message.evidenceDigest
-          )
-        )
-      case .completion(let message):
-        completion = EngineCompletionOutcome(rawValue: message.outcome)
+    for (index, envelope) in envelopes.enumerated() {
+      switch try EngineTranscriptStreamDecoder.validatedRecord(
+        for: envelope,
+        lineNumber: index + 1
+      ) {
+      case .inspection(let device, let supportStatus):
+        deviceIdentifier = device
+        support = supportStatus
+      case .inventory(let validatedInventory):
+        inventory = validatedInventory
+      case .plan(let validatedPlan):
+        plan = validatedPlan
+      case .checkpoint(let validatedCheckpoint):
+        checkpoints.append(validatedCheckpoint)
+      case .completion(let validatedCompletion):
+        completion = validatedCompletion
       case .event:
         break
       }
     }
 
-    guard
-      let inspection,
-      let support = EngineSupport(rawValue: inspection.support)
-    else {
+    guard let deviceIdentifier, let support else {
       throw EngineContractError.invalidMessage(1)
     }
 
     return ValidatedEngineTranscript(
-      deviceIdentifier: inspection.deviceIdentifier,
+      deviceIdentifier: deviceIdentifier,
       support: support,
       inventory: inventory,
       plan: plan,
@@ -296,7 +261,7 @@ public struct EngineTranscriptStreamDecoder: Sendable {
     return records
   }
 
-  private static func validatedRecord(
+  static func validatedRecord(
     for envelope: EngineContractEnvelope,
     lineNumber: Int
   ) throws -> ValidatedEngineRecord {

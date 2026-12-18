@@ -333,24 +333,89 @@
     func testSharedJournalStreamTracksMonotonicShrinkSeparatelyFromWallClockAndParsesOnce() throws {
       let lines = try JournalFixture.lines()
       let stream = LiveInstallJournalStream()
+      var model = LiveInstallJournalModel()
       let wallStart = Date(timeIntervalSince1970: 1_800_000_000)
 
-      var lastUpdate: LiveInstallJournalUpdate?
       for line in lines.prefix(4) {
-        lastUpdate = stream.consume(line, at: wallStart, monotonicNow: 500)
+        let update = stream.consume(line, at: wallStart, monotonicNow: 500)
+        model.apply(update)
       }
-      XCTAssertEqual(lastUpdate?.model.shrinkStartedAt, wallStart)
-      XCTAssertTrue(lastUpdate?.model.isShrinkingMacOS == true)
+      XCTAssertEqual(model.shrinkStartedAt, wallStart)
+      XCTAssertTrue(model.isShrinkingMacOS)
+      XCTAssertEqual(stream.decodedLineCount, 4)
+      XCTAssertEqual(model.decodedLineCount, 4)
 
       // Wall clock jumps backward (e.g. NTP adjustment), while monotonic uptime advances 420s.
       let wallAdjusted = wallStart.addingTimeInterval(-3600)
       for line in lines.dropFirst(4) {
-        lastUpdate = stream.consume(line, at: wallAdjusted, monotonicNow: 920)
+        let update = stream.consume(line, at: wallAdjusted, monotonicNow: 920)
+        model.apply(update)
       }
       XCTAssertEqual(stream.totalShrinkSeconds, 420, accuracy: 0.001)
-      XCTAssertEqual(lastUpdate?.model.totalShrinkSeconds ?? -1, 420, accuracy: 0.001)
-      XCTAssertEqual(lastUpdate?.model.decodedLineCount, lines.count)
-      XCTAssertEqual(lastUpdate?.model.completion, .awaitingRecovery)
+      XCTAssertEqual(model.totalShrinkSeconds, 420, accuracy: 0.001)
+      XCTAssertEqual(stream.decodedLineCount, lines.count)
+      XCTAssertEqual(model.decodedLineCount, lines.count)
+      XCTAssertEqual(model.completion, .awaitingRecovery)
+    }
+
+    func testBooleanOrFloatSequenceOneDoesNotTriggerTranscriptReset() throws {
+      let lines = try JournalFixture.lines()
+      var model = LiveInstallJournalModel()
+      for line in lines.prefix(5) {
+        model.consume(line)
+      }
+      let goodRaw = model.raw
+      let goodCheckpoints = model.checkpoints
+      XCTAssertEqual(goodCheckpoints.count, 1)
+
+      // Boolean `true` bridges to 1 in Foundation `as? Int`; it must be rejected
+      // as corrupt without treating the chunk as a sequence-1 replay.
+      let boolLine =
+        #"{"schema_version":1,"sequence":true,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}"#
+      let boolChunk = Data((boolLine + "\n").utf8)
+      model.consume(boolChunk)
+      XCTAssertTrue(model.degraded)
+      XCTAssertEqual(model.checkpoints, goodCheckpoints)
+      XCTAssertEqual(model.raw, goodRaw + boolChunk)
+
+      // Float `1.0` must also fail closed without replacing the transcript.
+      var model2 = LiveInstallJournalModel()
+      for line in lines.prefix(5) {
+        model2.consume(line)
+      }
+      let floatLine =
+        #"{"schema_version":1,"sequence":1.0,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}"#
+      let floatChunk = Data((floatLine + "\n").utf8)
+      model2.consume(floatChunk)
+      XCTAssertTrue(model2.degraded)
+      XCTAssertEqual(model2.checkpoints, goodCheckpoints)
+      XCTAssertEqual(model2.raw, goodRaw + floatChunk)
+    }
+
+    func testSplitSequenceOneReplayPreservesRawBytesWithoutDuplication() throws {
+      let lines = try JournalFixture.lines()
+      let stream = LiveInstallJournalStream()
+      var model = LiveInstallJournalModel()
+
+      for line in lines.prefix(4) {
+        model.apply(stream.consume(line))
+      }
+      XCTAssertEqual(model.decodedLineCount, 4)
+
+      let replay = lines.prefix(3).reduce(into: Data()) { $0.append($1) }
+      let splitPoint = lines[0].count + 10
+      let firstHalf = Data(replay.prefix(splitPoint))
+      let secondHalf = Data(replay.dropFirst(splitPoint))
+
+      model.apply(stream.consume(firstHalf))
+      XCTAssertTrue(model.degraded)
+      XCTAssertEqual(model.raw, firstHalf)
+
+      model.apply(stream.consume(secondHalf))
+      XCTAssertFalse(model.degraded)
+      XCTAssertEqual(model.raw, replay)
+      XCTAssertEqual(model.decodedLineCount, 3)
+      XCTAssertEqual(stream.decodedLineCount, 3)
     }
 
     func testCorruptSequenceOneReplayDegradesWhileFreezingLastGoodState() throws {

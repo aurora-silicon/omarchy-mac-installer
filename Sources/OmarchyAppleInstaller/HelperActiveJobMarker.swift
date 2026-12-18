@@ -94,13 +94,15 @@
       )
 
       if writeReadableMirror, let mirrorURL = readableMirrorURL(for: workingDirectory) {
+        let euid = geteuid()
         do {
           try writeAtomically(
             data,
             named: mirrorURL.lastPathComponent,
             in: mirrorURL.deletingLastPathComponent(),
             mode: S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH,
-            requireOwner: nil
+            requireOwner: euid == 0 ? 0 : nil,
+            requireSafeMirrorParent: true
           )
         } catch {
           clear(in: workingDirectory, clearReadableMirror: false)
@@ -130,7 +132,8 @@
     /// to the root-owned non-writable status mirror.
     static func read(
       in workingDirectory: URL,
-      expectedOwner: uid_t = 0
+      expectedOwner: uid_t = 0,
+      requirePrivateDirectory: Bool = true
     ) -> ReadResult {
       let dirFD = Darwin.open(
         workingDirectory.path,
@@ -141,7 +144,8 @@
         var dirStat = stat()
         guard fstat(dirFD, &dirStat) == 0,
           (dirStat.st_mode & S_IFMT) == S_IFDIR,
-          dirStat.st_uid == expectedOwner
+          dirStat.st_uid == expectedOwner,
+          !requirePrivateDirectory || dirStat.st_mode & 0o077 == 0
         else {
           return .unreadable
         }
@@ -179,7 +183,7 @@
       var parentStat = stat()
       guard fstat(parentFD, &parentStat) == 0,
         (parentStat.st_mode & S_IFMT) == S_IFDIR,
-        parentStat.st_mode & S_IWOTH == 0 || parentStat.st_mode & S_ISVTX != 0
+        isSafeMirrorParentStat(parentStat, expectedOwner: expectedOwner)
       else {
         return .unreadable
       }
@@ -189,6 +193,14 @@
         expectedOwner: expectedOwner,
         forbiddenModeMask: 0o022
       )
+    }
+
+    private static func isSafeMirrorParentStat(
+      _ parentStat: stat,
+      expectedOwner: uid_t
+    ) -> Bool {
+      parentStat.st_uid == expectedOwner
+        && parentStat.st_mode & (S_IWGRP | S_IWOTH) == 0
     }
 
     /// Classifies durable active-job state against the current boot session and
@@ -210,7 +222,7 @@
       currentBootSessionUUID: () -> String? = {
         try? InstallBootSessionMarker.currentBootSessionUUID()
       },
-      isHelperProcessAlive: (pid_t, pid_t?) -> Bool? = HelperActiveJobMarker.isHelperProcessAlive
+      isHelperProcessAlive: ((pid_t, pid_t?) -> Bool?)? = nil
     ) -> InstallerHelperWorkObservation {
       switch read(in: workingDirectory, expectedOwner: expectedOwner) {
       case .absent:
@@ -229,7 +241,10 @@
         if let helperPID, marker.pid == helperPID {
           return .working
         }
-        switch isHelperProcessAlive(marker.pid, helperPID) {
+        let aliveCheck =
+          isHelperProcessAlive
+          ?? { Self.isHelperProcessAlive($0, liveHelperPID: $1, expectedOwner: expectedOwner) }
+        switch aliveCheck(marker.pid, helperPID) {
         case true?:
           return .working
         case false?:
@@ -240,7 +255,11 @@
       }
     }
 
-    static func isHelperProcessAlive(_ pid: pid_t, liveHelperPID: pid_t?) -> Bool? {
+    static func isHelperProcessAlive(
+      _ pid: pid_t,
+      liveHelperPID: pid_t?,
+      expectedOwner: uid_t = 0
+    ) -> Bool? {
       guard pid > 0 else { return false }
       if let liveHelperPID, pid == liveHelperPID {
         return true
@@ -257,7 +276,7 @@
       do {
         data = try BoundedProcessRunner.run(
           executable: "/bin/ps",
-          arguments: ["-p", String(pid), "-o", "args="],
+          arguments: ["-p", String(pid), "-o", "uid=,comm="],
           timeout: 5,
           outputLimit: 65_536
         )
@@ -269,16 +288,26 @@
       } catch {
         return nil
       }
-      let command = String(decoding: data, as: UTF8.self)
+      let line = String(decoding: data, as: UTF8.self)
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      if command.isEmpty {
+      if line.isEmpty {
         if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
           return false
         }
         return nil
       }
-      return command.contains(InstallerProductIdentity.helperIdentifier)
-        || command.contains("OmarchyAppleInstallerHelper")
+      let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+      guard parts.count == 2, let processUID = uid_t(parts[0]) else {
+        return nil
+      }
+      guard processUID == expectedOwner else {
+        return false
+      }
+      let executableName = URL(
+        fileURLWithPath: String(parts[1]).trimmingCharacters(in: .whitespaces)
+      ).lastPathComponent
+      return executableName == InstallerProductIdentity.helperIdentifier
+        || executableName == "OmarchyAppleInstallerHelper"
     }
 
     private static func canonicalized(_ marker: HelperActiveJobMarker) -> HelperActiveJobMarker? {
@@ -303,7 +332,8 @@
       named name: String,
       in directory: URL,
       mode: mode_t,
-      requireOwner: uid_t?
+      requireOwner: uid_t?,
+      requireSafeMirrorParent: Bool = false
     ) throws {
       let dirFD = Darwin.open(
         directory.path,
@@ -317,7 +347,8 @@
       var dirStat = stat()
       guard fstat(dirFD, &dirStat) == 0,
         (dirStat.st_mode & S_IFMT) == S_IFDIR,
-        requireOwner == nil || dirStat.st_uid == requireOwner
+        requireOwner == nil || dirStat.st_uid == requireOwner,
+        !requireSafeMirrorParent || isSafeMirrorParentStat(dirStat, expectedOwner: geteuid())
       else {
         throw WriteError.unsafeDirectory
       }
