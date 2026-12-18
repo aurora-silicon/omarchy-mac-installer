@@ -2269,6 +2269,34 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
         with self.assertRaises(release.Refusal):
             release.promote_catalog(orphan_repair, now, "rc", source_channel="edge")
 
+        orphan_repair_digest = json.loads(json.dumps(repair_ok))
+        del orphan_repair_digest["models"][0]["repairManifestArtifact"]
+        with self.assertRaises(release.Refusal):
+            release.build_tombstone_catalog(orphan_repair_digest, "edge", tombstone_installer, now)
+        with self.assertRaises(release.Refusal):
+            release.promote_catalog(orphan_repair_digest, now, "rc", source_channel="edge")
+
+        # Direct check_same_pins validates source models too: catches dropped edge-only orphans and bool/float sizeBytes aliasing.
+        rc_boards = set(release.supported_models.boards_for("rc"))
+        edge_only_idx = next(
+            i for i, m in enumerate(source["models"]) if m["deviceIdentifier"] not in rc_boards
+        )
+        dropped_orphan_source = json.loads(json.dumps(source))
+        dropped_orphan_source["models"][edge_only_idx]["repairManifestArtifact"] = dict(valid_repair_artifact)
+        promoted_from_clean = release.promote_catalog(source, now, "rc", source_channel="edge")
+        with self.assertRaises(release.Refusal):
+            release.check_same_pins(dropped_orphan_source, promoted_from_clean, "rc")
+
+        for bad_src_size, int_dst_size in ((True, 1), (5.0, 5)):
+            aliased_source = json.loads(json.dumps(repair_ok))
+            aliased_promoted = json.loads(json.dumps(promo_with_repair))
+            for m in aliased_source["models"]:
+                m["repairManifestArtifact"]["sizeBytes"] = bad_src_size
+            for m in aliased_promoted["models"]:
+                m["repairManifestArtifact"]["sizeBytes"] = int_dst_size
+            with self.assertRaises(release.Refusal, msg=("check_same_pins-alias", bad_src_size)):
+                release.check_same_pins(aliased_source, aliased_promoted, "rc")
+
         # promote_catalog rejects trailing newline in revisions, tags, engineVersion, and evidenceRevision.
         for field in (
             "asahiInstallerTag",

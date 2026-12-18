@@ -718,6 +718,24 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
             self.assertTrue(supported_models.catalog_errors(dict(base, installer=self._installer(), models=mutated), path=self.path), str_key)
             self.assertTrue(supported_models.destination_errors(dict(base, installer=self._installer(), models=mutated), "edge", path=self.path), str_key)
 
+        # repairManifestArtifact and repairManifestDigest must be paired when present.
+        orphan_artifact = json.loads(json.dumps(rich_models))
+        del orphan_artifact[0]["repairManifestDigest"]
+        self.assertTrue(
+            any("repairManifestArtifact without repairManifestDigest" in e for e in supported_models.catalog_errors(dict(base, installer=self._installer(), models=orphan_artifact), path=self.path))
+        )
+        self.assertTrue(
+            any("repairManifestArtifact without repairManifestDigest" in e for e in supported_models.destination_errors(dict(base, installer=self._installer(), models=orphan_artifact), "edge", path=self.path))
+        )
+        orphan_digest = json.loads(json.dumps(rich_models))
+        del orphan_digest[0]["repairManifestArtifact"]
+        self.assertTrue(
+            any("repairManifestDigest without repairManifestArtifact" in e for e in supported_models.catalog_errors(dict(base, installer=self._installer(), models=orphan_digest), path=self.path))
+        )
+        self.assertTrue(
+            any("repairManifestDigest without repairManifestArtifact" in e for e in supported_models.destination_errors(dict(base, installer=self._installer(), models=orphan_digest), "edge", path=self.path))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

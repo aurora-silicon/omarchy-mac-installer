@@ -697,20 +697,19 @@ def _check_tombstone_installer(installer: object, source: dict | None = None) ->
 def _check_optional_repair_manifest(model: dict, identifier: str, context: str) -> None:
     has_digest = "repairManifestDigest" in model and model["repairManifestDigest"] is not None
     has_artifact = "repairManifestArtifact" in model and model["repairManifestArtifact"] is not None
+    if has_digest != has_artifact:
+        present = "repairManifestArtifact" if has_artifact else "repairManifestDigest"
+        missing = "repairManifestDigest" if has_artifact else "repairManifestArtifact"
+        raise Refusal(f"{context} model {identifier} carries {present} without {missing}")
     if has_digest:
         digest = model["repairManifestDigest"]
         if not isinstance(digest, str) or not ENGINE_DIGEST.fullmatch(digest):
             raise Refusal(f"{context} model {identifier} has invalid repairManifestDigest")
-    if has_artifact:
-        if not has_digest:
-            raise Refusal(
-                f"{context} model {identifier} carries repairManifestArtifact without repairManifestDigest"
-            )
         check_artifact(
             from_catalog(
                 f"{context} model {identifier} repairManifestArtifact",
                 model["repairManifestArtifact"],
-                model["repairManifestDigest"],
+                digest,
             ),
             f"{context} model {identifier} repairManifestArtifact",
         )
@@ -1059,6 +1058,8 @@ def check_same_pins(source: dict, promoted: dict, channel: str) -> None:
     def rest(document: dict) -> dict:
         return {key: value for key, value in document.items() if key not in skipped}
 
+    if not isinstance(source, dict) or not _is_supported_schema(source.get("schemaVersion")):
+        raise Refusal("the source catalog is not a schema 4 or 5 catalog")
     if not isinstance(promoted, dict):
         raise Refusal("the promoted catalog is not a JSON object")
     before, after = rest(source), rest(promoted)
@@ -1072,6 +1073,14 @@ def check_same_pins(source: dict, promoted: dict, channel: str) -> None:
     promoted_sequence = promoted.get("sequence")
     if not _is_uint64_positive(promoted_sequence) or promoted_sequence <= source_sequence:
         raise Refusal("the promoted catalog's sequence does not follow its source's")
+    source_malformed = supported_models.model_errors(source.get("models"))
+    if source_malformed:
+        raise Refusal("the source catalog: " + "; ".join(source_malformed))
+    check_catalog_models(
+        source["models"],
+        context="source",
+        allow_minimum_installer_version=(source["schemaVersion"] >= SCHEMA_5),
+    )
     check_promoted_models(source, promoted, channel)
     check_catalog_models(
         promoted["models"],

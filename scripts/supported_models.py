@@ -489,15 +489,21 @@ def model_errors(models: object) -> list[str]:
                 digest = model[digest_field]
                 if not isinstance(digest, str) or not SHA256_DIGEST.fullmatch(digest):
                     errors.append(f"{identifier} {digest_field} must be sha256:<64 lowercase hex>")
-        if "repairManifestDigest" in model and model["repairManifestDigest"] is not None:
+        has_repair_digest = "repairManifestDigest" in model and model["repairManifestDigest"] is not None
+        has_repair_artifact = "repairManifestArtifact" in model and model["repairManifestArtifact"] is not None
+        if has_repair_digest:
             digest = model["repairManifestDigest"]
             if not isinstance(digest, str) or not SHA256_DIGEST.fullmatch(digest):
                 errors.append(f"{identifier} repairManifestDigest must be sha256:<64 lowercase hex>")
         for artifact_field in ("engineArtifact", "metadataArtifact", "payloadArtifact"):
             if artifact_field in model:
                 errors.extend(_model_artifact_errors(identifier, artifact_field, model[artifact_field]))
-        if "repairManifestArtifact" in model and model["repairManifestArtifact"] is not None:
+        if has_repair_artifact:
+            if not has_repair_digest:
+                errors.append(f"{identifier} carries repairManifestArtifact without repairManifestDigest")
             errors.extend(_model_artifact_errors(identifier, "repairManifestArtifact", model["repairManifestArtifact"]))
+        elif has_repair_digest:
+            errors.append(f"{identifier} carries repairManifestDigest without repairManifestArtifact")
         if "asahiInstallerTag" in model:
             tag = model["asahiInstallerTag"]
             if not isinstance(tag, str) or not ASAHI_TAG.fullmatch(tag):
