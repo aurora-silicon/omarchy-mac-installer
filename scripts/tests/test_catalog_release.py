@@ -2123,6 +2123,108 @@ class SchemaFiveAndTombstoneTests(ReleaseTestCase):
             with self.assertRaisesRegex(release.Refusal, "not a schema 4 or 5 catalog"):
                 release.verify_envelope(envelope_bytes, self.trust_root.read_bytes(), OPENSSL)
 
+    def test_rejects_trailing_newlines_uint64_overflows_bad_sequences_and_malformed_urls(self) -> None:
+        catalog_path = self.built_catalog()
+        source = json.loads(catalog_path.read_text())
+        now = datetime.datetime(2026, 10, 15, tzinfo=datetime.timezone.utc)
+        seed = base64.b64decode(self.key)
+        tombstone_installer = {
+            "minimumVersion": "2.5.0",
+            "latestVersion": "2.5.0",
+            "downloadURL": f"{release_base('app-v2.5.0')}/Omarchy-Installer.dmg",
+        }
+
+        # B2.2: Trailing newline in digests / versions / revisions / filenames is rejected (\Z + fullmatch).
+        for field in (
+            "engineDigest",
+            "payloadDigest",
+            "metadataDigest",
+            "engineVersion",
+            "evidenceRevision",
+            "asahiInstallerTag",
+            "downstreamRevision",
+        ):
+            nl_source = json.loads(json.dumps(source))
+            for model in nl_source["models"]:
+                model[field] = model[field] + "\n"
+            with self.assertRaises(release.Refusal, msg=field):
+                release.build_tombstone_catalog(nl_source, "edge", tombstone_installer, now)
+        nl_engine_digest = json.loads(json.dumps(source))
+        for model in nl_engine_digest["models"]:
+            model["engineDigest"] = model["engineDigest"] + "\n"
+        with self.assertRaises(release.Refusal):
+            release.catalog_engine_digest(nl_engine_digest)
+        with self.assertRaises(release.Refusal):
+            release.catalog_payload_digest(
+                {
+                    **source,
+                    "models": [{**m, "payloadDigest": m["payloadDigest"] + "\n"} for m in source["models"]],
+                }
+            )
+        bad_artifact = artifact(IMAGE, "installer_data.json\n", METADATA)
+        with self.assertRaises(release.Refusal):
+            release.check_artifact(bad_artifact, "installer_data")
+
+        # B2.2: sizeBytes >= 2**64 (Swift UInt64 overflow) is rejected in check_artifact and tombstones.
+        overflow_u64 = 1 << 64
+        overflow_artifact = artifact(IMAGE, "installer_data.json", METADATA)
+        overflow_artifact["sizeBytes"] = overflow_u64
+        with self.assertRaisesRegex(release.Refusal, "uint64"):
+            release.check_artifact(overflow_artifact, "installer_data")
+        overflow_size_source = json.loads(json.dumps(source))
+        for model in overflow_size_source["models"]:
+            model["metadataArtifact"]["sizeBytes"] = overflow_u64
+        with self.assertRaisesRegex(release.Refusal, "uint64"):
+            release.build_tombstone_catalog(overflow_size_source, "edge", tombstone_installer, now)
+
+        # B2.2 & B3.2: sequence must be exact positive int <= UInt64.max across build, tombstone, promote, verify_envelope.
+        for bad_seq in (True, 5.0, 0, -1, overflow_u64):
+            bad_seq_source = dict(source, sequence=bad_seq)
+            with self.assertRaises(release.Refusal, msg=("tombstone", bad_seq)):
+                release.build_tombstone_catalog(bad_seq_source, "edge", tombstone_installer, now)
+            with self.assertRaises(release.Refusal, msg=("promote", bad_seq)):
+                release.promote_catalog(bad_seq_source, now, "rc", source_channel="edge")
+            with self.assertRaises(release.Refusal, msg=("check_same_pins_source", bad_seq)):
+                release.check_same_pins(bad_seq_source, dict(source, channel="rc", sequence=source["sequence"] + 1), "rc")
+            with self.assertRaises(release.Refusal, msg=("check_same_pins_promoted", bad_seq)):
+                release.check_same_pins(source, dict(source, channel="rc", sequence=bad_seq), "rc")
+            with self.assertRaises(release.Refusal, msg=("check_tombstone_models", bad_seq)):
+                release.check_tombstone_models(bad_seq_source)
+            seq_bytes = (json.dumps(bad_seq_source) + "\n").encode()
+            seq_path = self.directory / f"bad-seq-{bad_seq}.json"
+            seq_path.write_bytes(seq_bytes)
+            sig = release.openssl_sign(OPENSSL, seed, seq_path)
+            envelope_bytes = json.dumps({
+                "schema_version": 1,
+                "catalog": base64.b64encode(seq_bytes).decode(),
+                "signature": base64.b64encode(sig).decode(),
+            }).encode()
+            with self.assertRaises(release.Refusal, msg=("verify_envelope", bad_seq)):
+                release.verify_envelope(envelope_bytes, self.trust_root.read_bytes(), OPENSSL)
+        # Huge CLI --sequence string fails cleanly as Refusal instead of int_max_str_digits ValueError.
+        self.assert_refused(self.prepare("default", None, "bad-seq-huge", "--sequence", "9" * 5000), "positive integer")
+        self.assert_refused(self.prepare("default", None, "bad-seq-u64", "--sequence", str(overflow_u64)), "positive integer")
+
+        # Non-blocking polish: malformed bracketed URLs and invalid ports raise Refusal cleanly (not ValueError).
+        for bad_url in (
+            "https://[::1/app.dmg",
+            "https://releases.omarchy.org:99999/mac/installer/app.dmg",
+            "https://releases.omarchy.org/mac/installer/app.dmg#",
+            "https://releases.omarchy.org/mac/installer/app.dmg?",
+            "https://@releases.omarchy.org/mac/installer/app.dmg",
+            "https://releases.omarchy.org/mac/installer/app name.dmg",
+        ):
+            with self.assertRaises(release.Refusal, msg=bad_url):
+                release.check_url(bad_url, "installer.downloadURL", release.installer_bases())
+            with self.assertRaises(release.Refusal, msg=("tombstone_installer", bad_url)):
+                release._check_tombstone_installer({**tombstone_installer, "downloadURL": bad_url})
+        bad_ev = evidence_document()
+        bad_ev["run_url"] = "https://[::1/run"
+        with self.assertRaisesRegex(release.Refusal, "run_url must be https"):
+            release.check_evidence(bad_ev, bad_ev["image_sha256"])
+        with self.assertRaisesRegex(release.Refusal, "invalid catalog base"):
+            release.R2CatalogHost(None, "https://[::1/mac")
+
 
 if __name__ == "__main__":
     unittest.main()

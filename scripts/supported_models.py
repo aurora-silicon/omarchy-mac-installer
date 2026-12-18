@@ -43,9 +43,10 @@ QUALIFICATION_ORDER = ("developer", "edge", "rc", "stable")
 CHANNELS = ("edge", "rc", "stable")
 # The qualifications a catalog shows with a warning. Only edge publishes one.
 NOTED = ("developer", "edge")
-DEVICE_IDENTIFIER = re.compile(r"^apple,[0-9a-z]+$")
-INSTALLER_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
+DEVICE_IDENTIFIER = re.compile(r"^apple,[0-9a-z]+\Z")
+INSTALLER_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 SWIFT_INT_MAX = (1 << 63) - 1
+SWIFT_UINT64_MAX = (1 << 64) - 1
 RECORD_KEYS = {"qualified", "refused", "note", "app_minimum"}
 
 
@@ -54,7 +55,29 @@ def is_valid_installer_version(value: object) -> bool:
     canonical decimal components each fitting in a signed 64-bit Swift `Int`)."""
     if not isinstance(value, str) or not INSTALLER_VERSION.fullmatch(value):
         return False
-    return all(int(piece) <= SWIFT_INT_MAX for piece in value.split("."))
+    return all(len(piece) <= 19 and int(piece) <= SWIFT_INT_MAX for piece in value.split("."))
+
+
+def is_valid_uint64_positive(value: object) -> bool:
+    """True iff VALUE is a positive integer fitting in Swift `UInt64`."""
+    return type(value) is int and 1 <= value <= SWIFT_UINT64_MAX
+
+
+def _schema_and_sequence_errors(catalog: dict) -> tuple[int | None, list[str]]:
+    errors: list[str] = []
+    schema_version = catalog.get("schemaVersion")
+    if "schemaVersion" in catalog:
+        if type(schema_version) is not int:
+            errors.append(f"schemaVersion must be an integer, not {schema_version!r}")
+            schema_version = None
+        elif not (1 <= schema_version <= SWIFT_INT_MAX):
+            errors.append(f"schemaVersion must be a positive 64-bit integer, not {schema_version!r}")
+            schema_version = None
+    if "sequence" in catalog and not is_valid_uint64_positive(catalog["sequence"]):
+        errors.append(
+            f"sequence must be a positive integer within uint64 range, not {catalog['sequence']!r}"
+        )
+    return schema_version, errors
 
 
 def _refuse(path: Path, message: str) -> None:
@@ -435,22 +458,18 @@ def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> li
     check_channel(channel)
     if not isinstance(catalog, dict):
         return ["the catalog is not a JSON object"]
-    schema_version = catalog.get("schemaVersion")
-    schema_errors: list[str] = []
-    if "schemaVersion" in catalog and type(schema_version) is not int:
-        schema_errors.append(f"schemaVersion must be an integer, not {schema_version!r}")
-        schema_version = None
+    schema_version, header_errors = _schema_and_sequence_errors(catalog)
     is_schema_5_plus = type(schema_version) is int and schema_version >= 5
     declared = catalog.get("channel")
     if is_schema_5_plus:
         if declared is None:
-            errors = schema_errors + [f"a schema {schema_version} catalog must declare channel {channel}"]
+            errors = header_errors + [f"a schema {schema_version} catalog must declare channel {channel}"]
         elif declared != channel:
-            errors = schema_errors + [f"the catalog is signed for {declared}, not {channel}"]
+            errors = header_errors + [f"the catalog is signed for {declared}, not {channel}"]
         else:
-            errors = list(schema_errors)
+            errors = list(header_errors)
     else:
-        errors = list(schema_errors) + (
+        errors = list(header_errors) + (
             [] if declared in (None, channel) else [f"the catalog is signed for {declared}, not {channel}"]
         )
     models = catalog.get("models")
@@ -486,18 +505,14 @@ def catalog_errors(catalog: dict, channel: str | None = None,
     used, which a catalog published before that field existed does not have."""
     if not isinstance(catalog, dict):
         return ["the catalog is not a JSON object"]
-    schema_version = catalog.get("schemaVersion")
-    schema_errors: list[str] = []
-    if "schemaVersion" in catalog and type(schema_version) is not int:
-        schema_errors.append(f"schemaVersion must be an integer, not {schema_version!r}")
-        schema_version = None
+    schema_version, header_errors = _schema_and_sequence_errors(catalog)
     is_schema_5_plus = type(schema_version) is int and schema_version >= 5
     explicit_channel = channel
     if channel is None:
         channel = catalog.get("channel")
     if channel is not None and channel not in CHANNELS:
-        return schema_errors + [f"{channel} is not one of {', '.join(CHANNELS)}"]
-    channel_errors = list(schema_errors)
+        return header_errors + [f"{channel} is not one of {', '.join(CHANNELS)}"]
+    channel_errors = list(header_errors)
     if is_schema_5_plus and explicit_channel is not None and catalog.get("channel") != explicit_channel:
         declared = catalog.get("channel")
         if declared is None:

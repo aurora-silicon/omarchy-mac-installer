@@ -621,6 +621,44 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
         }
         self.assertTrue(any("downloadURL" in e for e in supported_models.catalog_errors(empty_bad, path=self.path)))
 
+        # Trailing newline in deviceIdentifier or version strings is rejected (\Z, not $).
+        self.assertFalse(supported_models.is_valid_installer_version("2.5.0\n"))
+        newline_model_catalog = dict(
+            base,
+            installer=self._installer(),
+            models=[{"deviceIdentifier": "apple,j274\n", "status": "enabled"}],
+        )
+        self.assertTrue(supported_models.catalog_errors(newline_model_catalog, path=self.path))
+        self.assertTrue(supported_models.destination_errors(newline_model_catalog, "edge", path=self.path))
+
+        # 5000-digit version string returns False cleanly without raising Python int_max_str_digits ValueError.
+        huge_version = "9" * 5000 + ".0.0"
+        self.assertFalse(supported_models.is_valid_installer_version(huge_version))
+        huge_catalog = dict(base, installer=self._installer(minimum="2.5.0", latest=huge_version))
+        self.assertTrue(any("latest version" in e for e in supported_models.catalog_errors(huge_catalog, path=self.path)))
+
+        # B3.2: sequence must be an exact positive int fitting in Swift UInt64 across both validators.
+        valid_max_seq = dict(base, sequence=(1 << 64) - 1, installer=self._installer())
+        self.assertEqual(supported_models.catalog_errors(valid_max_seq, path=self.path), [])
+        self.assertEqual(supported_models.destination_errors(valid_max_seq, "edge", path=self.path), [])
+        for bad_seq in (True, False, 4.0, 5.0, 0, -1, "1", 1 << 64):
+            bad_seq_catalog = dict(base, sequence=bad_seq, installer=self._installer())
+            cat_errors = supported_models.catalog_errors(bad_seq_catalog, path=self.path)
+            dest_errors = supported_models.destination_errors(bad_seq_catalog, "edge", path=self.path)
+            self.assertTrue(any("sequence must be a positive integer" in e for e in cat_errors), (bad_seq, cat_errors))
+            self.assertTrue(any("sequence must be a positive integer" in e for e in dest_errors), (bad_seq, dest_errors))
+            empty_bad_seq = {"schemaVersion": 4, "channel": "stable", "sequence": bad_seq, "models": []}
+            self.assertTrue(
+                any("sequence must be a positive integer" in e for e in supported_models.catalog_errors(empty_bad_seq, path=self.path)),
+                bad_seq,
+            )
+
+        # Out-of-range integer schemaVersion (0, -1, 2**63) is rejected cleanly.
+        for bad_schema_int in (0, -1, 1 << 63):
+            bad_schema_catalog = dict(base, schemaVersion=bad_schema_int, installer=self._installer())
+            self.assertTrue(any("schemaVersion" in e for e in supported_models.catalog_errors(bad_schema_catalog, path=self.path)))
+            self.assertTrue(any("schemaVersion" in e for e in supported_models.destination_errors(bad_schema_catalog, "edge", path=self.path)))
+
 
 if __name__ == "__main__":
     unittest.main()

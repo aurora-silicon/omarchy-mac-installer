@@ -109,38 +109,47 @@ SCENARIO_RESULTS = ("pass", "fail", "skip")
 MAXIMUM_PART_COUNT = 16
 MAXIMUM_CATALOG_BYTES = 1_048_576
 
-SHA256 = re.compile(r"^[0-9a-f]{64}$")
-ENGINE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-REVISION = re.compile(r"^[0-9a-f]{40}$")
-ASAHI_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-ENGINE_VERSION = re.compile(r"^v[0-9A-Za-z+._-]{1,127}$")
-EVIDENCE_REVISION = re.compile(r"^[0-9a-z.-]{1,128}$")
-INSTALLER_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
+SHA256 = re.compile(r"^[0-9a-f]{64}\Z")
+ENGINE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+REVISION = re.compile(r"^[0-9a-f]{40}\Z")
+ASAHI_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
+ENGINE_VERSION = re.compile(r"^v[0-9A-Za-z+._-]{1,127}\Z")
+EVIDENCE_REVISION = re.compile(r"^[0-9a-z.-]{1,128}\Z")
+INSTALLER_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
+ISO_UTC_TIMESTAMP = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 URL_EMBEDDED_VERSION = re.compile(
     r"(?:^|[^0-9])v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?![0-9])"
 )
 
+SWIFT_UINT64_MAX = supported_models.SWIFT_UINT64_MAX
+
+
+def _is_uint64_positive(value: object) -> bool:
+    return supported_models.is_valid_uint64_positive(value)
+
 
 def _is_supported_schema(value: object) -> bool:
     return type(value) is int and value in SUPPORTED_SCHEMA_VERSIONS
+
+
 # An image name (image-builder/bin/mac-image-check name):
 # omarchy-mac-<channel>-<YYYY.MM.DD>-<package set id>-<image id>, the image id
 # being the first 12 hex digits of the payload's sha256. Images built before
 # the image id was added (their releases, and the catalogs that pin them, are
 # live) are named without it, and a catalog may still be prepared for one.
-IMAGE_NAME = re.compile(r"^omarchy-mac-([a-z]+)-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}(?:-([0-9a-f]{12}))?$")
+IMAGE_NAME = re.compile(r"^omarchy-mac-([a-z]+)-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}(?:-([0-9a-f]{12}))?\Z")
 # An rc or stable image is named from its release tag (without the v) and Mac
 # revision; its payload's sha256 stays its identity, and a respin takes the
 # next revision rather than replacing a published release.
 _RELEASE_VERSION = r"^omarchy-mac-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-_RELEASE_SUFFIX = r"-r[1-9][0-9]{0,2}-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}$"
+_RELEASE_SUFFIX = r"-r[1-9][0-9]{0,2}-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}\Z"
 RELEASE_IMAGE_NAMES = {
     # A bare -rc is a final tag built on the rc lane (channel_set.release_image_label).
     "rc": re.compile(_RELEASE_VERSION + r"-rc(?:[1-9][0-9]*)?" + _RELEASE_SUFFIX),
     "stable": re.compile(_RELEASE_VERSION + _RELEASE_SUFFIX),
 }
 FINAL_TAG_ON_RC = re.compile(_RELEASE_VERSION + r"-rc" + _RELEASE_SUFFIX)
-FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}$")
+FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z")
 
 # PKCS#8 and SubjectPublicKeyInfo prefixes of an Ed25519 key (RFC 8410).
 PRIVATE_KEY_DER_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
@@ -189,12 +198,28 @@ def installer_bases() -> list[str]:
 
 
 def check_url(url: object, field: str, bases: list[str], file_name: str | None = None) -> str:
-    if not isinstance(url, str) or len(url) > 2048:
+    if (
+        not isinstance(url, str)
+        or len(url) > 2048
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url)
+    ):
         raise Refusal(f"{field} must be a URL string")
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        raise Refusal(f"{field} is not a valid https URL: {url}") from None
     if parsed.scheme != "https" or not parsed.hostname:
         raise Refusal(f"{field} must be https: {url}")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment or "%" in url:
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or "?" in url
+        or "#" in url
+        or "%" in url
+    ):
         raise Refusal(f"{field} must be a plain https URL without credentials, query or escapes: {url}")
     segments = parsed.path.split("/")
     if any(segment in ("", ".", "..") for segment in segments[1:]):
@@ -230,12 +255,12 @@ def check_artifact(document: object, field: str, allow_parts: bool = False) -> d
     optional = {"parts"} if allow_parts else set()
     document = check_keys(document, field, {"url", "fileName", "sizeBytes", "sha256"}, optional)
     name = document["fileName"]
-    if not isinstance(name, str) or not FILE_NAME.match(name):
+    if not isinstance(name, str) or not FILE_NAME.fullmatch(name):
         raise Refusal(f"{field}.fileName must be a plain file name: {name}")
     size = document["sizeBytes"]
-    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
-        raise Refusal(f"{field}.sizeBytes must be a positive integer")
-    if not isinstance(document["sha256"], str) or not SHA256.match(document["sha256"]):
+    if not _is_uint64_positive(size):
+        raise Refusal(f"{field}.sizeBytes must be a positive integer within uint64 range")
+    if not isinstance(document["sha256"], str) or not SHA256.fullmatch(document["sha256"]):
         raise Refusal(f"{field}.sha256 must be 64 lowercase hex digits")
     check_url(document["url"], f"{field}.url", artifact_bases(), name)
     if "parts" in document:
@@ -260,7 +285,7 @@ def check_engine(document: object) -> dict:
     asahi = {"asahiInstallerTag", "asahiInstallerRevision", "asahiInstallerDataRevision"}
     document = check_keys(document, "engine", {"url", "fileName", "sizeBytes", "sha256"} | fields, asahi)
     artifact = check_artifact({key: document[key] for key in ("url", "fileName", "sizeBytes", "sha256")}, "engine")
-    if not isinstance(document["version"], str) or not ENGINE_VERSION.match(document["version"]):
+    if not isinstance(document["version"], str) or not ENGINE_VERSION.fullmatch(document["version"]):
         raise Refusal(f"engine.version is not an engine version: {document['version']}")
     lock = json.loads(SOURCE_LOCK.read_text())
     resolved = {
@@ -273,10 +298,10 @@ def check_engine(document: object) -> dict:
         ),
         "artifact": artifact,
     }
-    if not isinstance(resolved["asahiInstallerTag"], str) or not ASAHI_TAG.match(resolved["asahiInstallerTag"]):
+    if not isinstance(resolved["asahiInstallerTag"], str) or not ASAHI_TAG.fullmatch(resolved["asahiInstallerTag"]):
         raise Refusal("engine.asahiInstallerTag must look like vX.Y.Z")
     for key in ("downstreamRevision", "asahiInstallerRevision", "asahiInstallerDataRevision"):
-        if not isinstance(resolved[key], str) or not REVISION.match(resolved[key]):
+        if not isinstance(resolved[key], str) or not REVISION.fullmatch(resolved[key]):
             raise Refusal(f"engine.{key} must be a 40-character lowercase hex revision")
     return resolved
 
@@ -401,14 +426,18 @@ def check_release_image(image: str, channel: str, payload: dict, metadata: dict,
         raise Refusal(f"the VM evidence names no image: catalog-{channel} takes only the {channel} image {image} that passed acceptance")
     if recorded != image:
         raise Refusal(f"the VM evidence is for {recorded}, not {image}")
-    date = re.search(r"-r[1-9][0-9]{0,2}-([0-9]{4}\.[0-9]{2}\.[0-9]{2})-[0-9a-f]{12}$", image).group(1)
+    date = re.search(r"-r[1-9][0-9]{0,2}-([0-9]{4}\.[0-9]{2}\.[0-9]{2})-[0-9a-f]{12}\Z", image).group(1)
     expected = f"omarchy-{date}-aarch64-apple-silicon-mac-{channel}-os-package.zip"
     if payload["fileName"] != expected:
         raise Refusal(f"the payload {payload['fileName']} is not {image}'s {channel} zip ({expected})")
     urls = [("payload", payload["url"]), *(("payload part", part["url"]) for part in payload.get("parts", [])),
             ("installer_data", metadata["url"])]
     for field, url in urls:
-        if urllib.parse.urlsplit(url).path.split("/")[-2] != image:
+        try:
+            segments = urllib.parse.urlsplit(url).path.split("/")
+        except ValueError:
+            raise Refusal(f"{field} has an invalid URL: {url}") from None
+        if len(segments) < 2 or segments[-2] != image:
             raise Refusal(f"{field} {url} is not in {image}'s release")
 
 
@@ -444,7 +473,7 @@ def check_evidence(document: object, image_sha256: str) -> dict:
         if key not in document:
             raise Refusal(f"the VM evidence record has no {key}")
     recorded = document["image_sha256"]
-    if not isinstance(recorded, str) or not SHA256.match(recorded):
+    if not isinstance(recorded, str) or not SHA256.fullmatch(recorded):
         raise Refusal("the VM evidence record's image_sha256 must be 64 lowercase hex digits")
     if recorded != image_sha256:
         raise Refusal(f"the VM evidence is for image sha256 {recorded}, not {image_sha256}")
@@ -468,12 +497,18 @@ def check_evidence(document: object, image_sha256: str) -> dict:
     for name in REQUIRED_SCENARIOS:
         if results.get(name) != "pass":
             raise Refusal(f"the VM evidence has no passing {name} scenario")
-    if not isinstance(document["harness_commit"], str) or not REVISION.match(document["harness_commit"]):
+    if not isinstance(document["harness_commit"], str) or not REVISION.fullmatch(document["harness_commit"]):
         raise Refusal("the VM evidence record's harness_commit must be a 40-character hex revision")
     if not isinstance(document["runner"], str) or not 0 < len(document["runner"]) <= 200:
         raise Refusal("the VM evidence record must name its runner")
     run_url = document["run_url"]
-    if not isinstance(run_url, str) or urllib.parse.urlsplit(run_url).scheme != "https":
+    try:
+        parsed_run_url = urllib.parse.urlsplit(run_url) if isinstance(run_url, str) else None
+        if parsed_run_url is not None:
+            _ = parsed_run_url.port
+    except ValueError:
+        parsed_run_url = None
+    if parsed_run_url is None or parsed_run_url.scheme != "https":
         raise Refusal("the VM evidence record's run_url must be https")
     return document
 
@@ -556,9 +591,11 @@ def build_catalog(
             model["previewNote"] = notes[identifier]
         models.append(model)
     now_sequence = int(now.timestamp())
+    if not _is_uint64_positive(now_sequence):
+        raise Refusal(f"sequence {now_sequence} is not a positive integer within uint64 range")
     if sequence is not None:
-        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
-            raise Refusal(f"sequence must be a positive integer, not {sequence!r}")
+        if not _is_uint64_positive(sequence):
+            raise Refusal(f"sequence must be a positive integer within uint64 range, not {sequence!r}")
         if sequence > now_sequence + 60:
             raise Refusal(f"sequence {sequence} is ahead of current UTC time {now_sequence}")
         catalog_sequence = sequence
@@ -610,7 +647,10 @@ def _check_tombstone_installer(installer: object, source: dict | None = None) ->
             f"a stopgap tombstone must require at least installer {TOMBSTONE_MINIMUM_VERSION} "
             f"(got {minimum})"
         )
-    url_path = urllib.parse.urlsplit(installer["downloadURL"]).path
+    try:
+        url_path = urllib.parse.urlsplit(installer["downloadURL"]).path
+    except ValueError:
+        raise Refusal(f"installer.downloadURL is not a valid https URL: {installer['downloadURL']}") from None
     embedded_versions = URL_EMBEDDED_VERSION.findall(url_path)
     mismatched = [version for version in embedded_versions if version != latest]
     if mismatched:
@@ -663,11 +703,11 @@ def check_tombstone_models(catalog: dict) -> None:
         raise Refusal("the tombstone catalog is not a JSON object")
     if type(catalog.get("schemaVersion")) is not int or catalog["schemaVersion"] != SCHEMA_VERSION:
         raise Refusal(f"a tombstone must be a schema {SCHEMA_VERSION} catalog")
-    if type(catalog.get("sequence")) is not int or catalog["sequence"] <= 0:
-        raise Refusal("the tombstone catalog has no positive integer sequence")
+    if not _is_uint64_positive(catalog.get("sequence")):
+        raise Refusal("the tombstone catalog has no positive integer sequence within uint64 range")
     issued_at = catalog.get("issuedAt")
-    if not isinstance(issued_at, str):
-        raise Refusal("the tombstone catalog is missing issuedAt")
+    if not isinstance(issued_at, str) or not ISO_UTC_TIMESTAMP.fullmatch(issued_at):
+        raise Refusal(f"the tombstone catalog has invalid issuedAt: {issued_at!r}")
     try:
         datetime.datetime.strptime(issued_at, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
@@ -748,12 +788,14 @@ def build_tombstone_catalog(
     promotion_artifacts(source)
     installer = _check_tombstone_installer(installer, source=source)
     source_sequence = source.get("sequence")
-    if type(source_sequence) is not int or source_sequence <= 0:
-        raise Refusal("the source catalog has no positive sequence")
+    if not _is_uint64_positive(source_sequence):
+        raise Refusal("the source catalog has no positive sequence within uint64 range")
     now_sequence = int(now.timestamp())
+    if not _is_uint64_positive(now_sequence):
+        raise Refusal(f"sequence {now_sequence} is not a positive integer within uint64 range")
     if sequence is not None:
-        if type(sequence) is not int or sequence < 1:
-            raise Refusal(f"sequence must be a positive integer, not {sequence!r}")
+        if not _is_uint64_positive(sequence):
+            raise Refusal(f"sequence must be a positive integer within uint64 range, not {sequence!r}")
         if sequence > now_sequence + 60:
             raise Refusal(f"sequence {sequence} is ahead of current UTC time {now_sequence}")
         if sequence <= source_sequence:
@@ -851,7 +893,7 @@ def catalog_payload_digest(catalog: dict) -> str:
     if len(digests) != 1:
         raise Refusal("the catalog must pin exactly one payload digest")
     digest = digests.pop()
-    if not isinstance(digest, str) or not digest.startswith("sha256:") or not SHA256.match(digest[7:]):
+    if not isinstance(digest, str) or not digest.startswith("sha256:") or not SHA256.fullmatch(digest[7:]):
         raise Refusal(f"the catalog's payload digest is malformed: {digest}")
     return digest[7:]
 
@@ -938,9 +980,14 @@ def promote_catalog(source: dict, now: datetime.datetime, channel: str,
     check_promotion_source(source)
     promotion_artifacts(source)
     _check_source_channel(source, source_channel)
+    source_sequence = source.get("sequence")
+    if not _is_uint64_positive(source_sequence):
+        raise Refusal("the source catalog has no positive sequence within uint64 range")
     sequence = int(now.timestamp())
-    if sequence <= source["sequence"]:
-        raise Refusal(f"sequence {sequence} does not follow the source catalog's {source['sequence']}")
+    if not _is_uint64_positive(sequence):
+        raise Refusal(f"sequence {sequence} is not a positive integer within uint64 range")
+    if sequence <= source_sequence:
+        raise Refusal(f"sequence {sequence} does not follow the source catalog's {source_sequence}")
     promoted = json.loads(json.dumps(source))
     promoted["sequence"] = sequence
     promoted["issuedAt"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -974,7 +1021,11 @@ def check_same_pins(source: dict, promoted: dict, channel: str) -> None:
         changed = sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
         allowed = f"{', '.join(PROMOTION_FIELDS[:-1])} and {PROMOTION_FIELDS[-1]}"
         raise Refusal(f"the promoted catalog changes more than {allowed}: {', '.join(changed)}")
-    if type(promoted.get("sequence")) is not int or promoted["sequence"] <= source["sequence"]:
+    source_sequence = source.get("sequence")
+    if not _is_uint64_positive(source_sequence):
+        raise Refusal("the source catalog has no positive sequence within uint64 range")
+    promoted_sequence = promoted.get("sequence")
+    if not _is_uint64_positive(promoted_sequence) or promoted_sequence <= source_sequence:
         raise Refusal("the promoted catalog's sequence does not follow its source's")
     check_promoted_models(source, promoted, channel)
     if promoted.get("channel") != channel:
@@ -1050,7 +1101,12 @@ def check_promotion_mode(channel: str, real: bool, confirm: str | None, source_s
 
 class HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, new_url):
-        if urllib.parse.urlsplit(new_url).scheme != "https":
+        try:
+            parsed = urllib.parse.urlsplit(new_url)
+            _ = parsed.port
+        except ValueError:
+            raise Refusal(f"refusing a redirect to a malformed URL: {new_url}") from None
+        if parsed.scheme != "https":
             raise Refusal(f"refusing a redirect to a non-https URL: {new_url}")
         return super().redirect_request(request, fp, code, message, headers, new_url)
 
@@ -1285,8 +1341,8 @@ def verify_envelope(data: bytes, trust_root: bytes, openssl: str | None = None) 
         raise Refusal(f"the signed catalog is not JSON: {error}") from None
     if not isinstance(document, dict) or not _is_supported_schema(document.get("schemaVersion")):
         raise Refusal("the signed catalog is not a schema 4 or 5 catalog")
-    if type(document.get("sequence")) is not int or document["sequence"] <= 0:
-        raise Refusal("the signed catalog has no positive sequence")
+    if not _is_uint64_positive(document.get("sequence")):
+        raise Refusal("the signed catalog has no positive sequence within uint64 range")
     return document
 
 
@@ -1418,7 +1474,11 @@ class R2CatalogHost:
     these keys (only images, engines and apps are immutable)."""
 
     def __init__(self, endpoint: r2_s3.Endpoint, base: str):
-        parsed = urllib.parse.urlsplit(base)
+        try:
+            parsed = urllib.parse.urlsplit(base)
+            _ = parsed.port
+        except ValueError:
+            raise Refusal(f"invalid catalog base: {base}") from None
         if parsed.scheme != "https" or not parsed.hostname or parsed.query or not parsed.path.strip("/"):
             raise Refusal(f"invalid catalog base: {base}")
         self.endpoint = endpoint
@@ -1530,9 +1590,11 @@ def command_prepare(arguments) -> None:
     installer = load_json(arguments.installer, "installer")
     sequence = None
     if arguments.sequence:
-        if not re.fullmatch(r"[1-9][0-9]*", arguments.sequence):
-            raise Refusal(f"--sequence must be a positive integer, not {arguments.sequence!r}")
+        if len(arguments.sequence) > 20 or not re.fullmatch(r"[1-9][0-9]*\Z", arguments.sequence):
+            raise Refusal(f"--sequence must be a positive integer within uint64 range, not {arguments.sequence!r}")
         sequence = int(arguments.sequence)
+        if not _is_uint64_positive(sequence):
+            raise Refusal(f"--sequence must be a positive integer within uint64 range, not {arguments.sequence!r}")
     catalog = build_catalog(
         channel,
         arguments.image,
@@ -1677,7 +1739,7 @@ def command_promote(arguments) -> None:
     check_repository()
     source_channel, channel = check_promotion_channels(arguments.source, arguments.channel)
     expected = arguments.source_sha256 or None
-    if expected is not None and not SHA256.match(expected):
+    if expected is not None and not SHA256.fullmatch(expected):
         raise Refusal("--source-sha256 must be 64 lowercase hex digits")
     check_promotion_mode(channel, arguments.real, arguments.confirm, expected)
     now = (
@@ -1814,7 +1876,7 @@ def command_tombstone(arguments) -> None:
         else channel
     )
     expected = arguments.source_sha256 or None
-    if expected is not None and not SHA256.match(expected):
+    if expected is not None and not SHA256.fullmatch(expected):
         raise Refusal("--source-sha256 must be 64 lowercase hex digits")
     now = (
         datetime.datetime.strptime(arguments.now, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
@@ -1841,9 +1903,11 @@ def command_tombstone(arguments) -> None:
         raise Refusal(f"the source {source_channel} catalog is sha256 {source_sha256}, not the pinned {expected}")
     sequence = None
     if arguments.sequence:
-        if not re.fullmatch(r"[1-9][0-9]*", arguments.sequence):
-            raise Refusal(f"--sequence must be a positive integer, not {arguments.sequence!r}")
+        if len(arguments.sequence) > 20 or not re.fullmatch(r"[1-9][0-9]*\Z", arguments.sequence):
+            raise Refusal(f"--sequence must be a positive integer within uint64 range, not {arguments.sequence!r}")
         sequence = int(arguments.sequence)
+        if not _is_uint64_positive(sequence):
+            raise Refusal(f"--sequence must be a positive integer within uint64 range, not {arguments.sequence!r}")
     tombstone = build_tombstone_catalog(
         source,
         channel,
