@@ -43,7 +43,7 @@ CHANNELS = ("edge", "rc", "stable")
 # The qualifications a catalog shows with a warning. Only edge publishes one.
 NOTED = ("developer", "edge")
 DEVICE_IDENTIFIER = re.compile(r"^apple,[0-9a-z]+$")
-INSTALLER_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+INSTALLER_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 RECORD_KEYS = {"qualified", "refused", "note", "app_minimum"}
 
 
@@ -222,15 +222,69 @@ def private_coverage_errors(identifiers: list[str], path: Path = MANIFEST) -> li
     return errors
 
 
-def app_minimum_errors(channel_minimum: str | None, identifiers: list[str],
-                       path: Path = MANIFEST) -> list[str]:
-    """Why CHANNEL_MINIMUM (the catalog's installer.minimumVersion) is too old
-    for IDENTIFIERS: a catalog may not offer a Mac that the oldest app it
-    admits would refuse."""
+def app_minimum_errors(
+    channel_minimum: str | None,
+    identifiers: list[str],
+    path: Path = MANIFEST,
+    model_minimums: dict[str, object] | None = None,
+    schema_version: int | None = None,
+    latest_version: object = None,
+) -> list[str]:
+    """Why CHANNEL_MINIMUM (and, on Schema 5+, per-board minimumInstallerVersion)
+    is too old for IDENTIFIERS: a catalog may not offer a Mac that the oldest
+    app it admits would refuse."""
     minimums = app_minimums(path)
     needed = {
         identifier: minimums[identifier] for identifier in identifiers if identifier in minimums
     }
+
+    def parts(version: str) -> tuple[int, ...]:
+        return tuple(int(piece) for piece in version.split("."))
+
+    if schema_version is not None and not isinstance(schema_version, bool) and isinstance(schema_version, int) and schema_version >= 5:
+        errors: list[str] = []
+        valid_channel_min: str | None = None
+        if channel_minimum is not None:
+            if not isinstance(channel_minimum, str) or not INSTALLER_VERSION.fullmatch(channel_minimum):
+                errors.append(f"the catalog's minimum version {channel_minimum} is not an X.Y.Z version")
+            else:
+                valid_channel_min = channel_minimum
+        valid_latest: str | None = None
+        if isinstance(latest_version, str) and INSTALLER_VERSION.fullmatch(latest_version):
+            valid_latest = latest_version
+        valid_model_mins: dict[str, str] = {}
+        for identifier, value in sorted((model_minimums or {}).items()):
+            if not isinstance(value, str) or not INSTALLER_VERSION.fullmatch(value):
+                errors.append(f"{identifier} minimumInstallerVersion {value!r} is not an X.Y.Z version")
+                continue
+            if channel_minimum is None:
+                errors.append(
+                    f"{identifier} sets minimumInstallerVersion, so the catalog must name an installer block"
+                )
+            elif valid_latest is not None and parts(value) > parts(valid_latest):
+                errors.append(
+                    f"{identifier} minimumInstallerVersion {value} is newer than installer.latestVersion {valid_latest}"
+                )
+            valid_model_mins[identifier] = value
+        for identifier, version in sorted(needed.items()):
+            candidates = [
+                candidate
+                for candidate in (valid_channel_min, valid_model_mins.get(identifier))
+                if candidate is not None
+            ]
+            if not candidates:
+                if channel_minimum is None:
+                    errors.append(
+                        f"{identifier} needs app {version} or newer, but the catalog names no minimum version"
+                    )
+                continue
+            effective = max(candidates, key=parts)
+            if parts(effective) < parts(version):
+                errors.append(
+                    f"{identifier} needs app {version} or newer, but the catalog admits {effective}"
+                )
+        return errors
+
     if not needed:
         return []
     if channel_minimum is None:
@@ -240,9 +294,6 @@ def app_minimum_errors(channel_minimum: str | None, identifiers: list[str],
         ]
     if not isinstance(channel_minimum, str) or not INSTALLER_VERSION.fullmatch(channel_minimum):
         return [f"the catalog's minimum version {channel_minimum} is not an X.Y.Z version"]
-
-    def parts(version: str) -> tuple[int, ...]:
-        return tuple(int(piece) for piece in version.split("."))
 
     return [
         f"{identifier} needs app {version} or newer, but the catalog admits {channel_minimum}"
@@ -293,6 +344,14 @@ def note_errors(models: list[dict], channel: str, path: Path = MANIFEST) -> list
     return errors
 
 
+def _model_minimums(models: list[dict]) -> dict[str, object]:
+    return {
+        model["deviceIdentifier"]: model["minimumInstallerVersion"]
+        for model in models
+        if "minimumInstallerVersion" in model
+    }
+
+
 def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> list[str]:
     """Why CHANNEL may not serve CATALOG. Narrower than catalog_errors: the
     catalog may offer fewer Macs than CHANNEL does, so a rollback to an older
@@ -300,8 +359,20 @@ def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> li
     check_channel(channel)
     if not isinstance(catalog, dict):
         return ["the catalog is not a JSON object"]
+    schema_version = catalog.get("schemaVersion")
+    is_schema_5_plus = (
+        isinstance(schema_version, int) and not isinstance(schema_version, bool) and schema_version >= 5
+    )
     declared = catalog.get("channel")
-    errors = [] if declared in (None, channel) else [f"the catalog is signed for {declared}, not {channel}"]
+    if is_schema_5_plus:
+        if declared is None:
+            errors = [f"a schema {schema_version} catalog must declare channel {channel}"]
+        elif declared != channel:
+            errors = [f"the catalog is signed for {declared}, not {channel}"]
+        else:
+            errors = []
+    else:
+        errors = [] if declared in (None, channel) else [f"the catalog is signed for {declared}, not {channel}"]
     models = catalog.get("models")
     malformed = model_errors(models)
     if malformed:
@@ -313,7 +384,19 @@ def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> li
     ]
     installer = catalog.get("installer")
     minimum = installer.get("minimumVersion") if isinstance(installer, dict) else None
-    return errors + note_errors(models, channel, path) + app_minimum_errors(minimum, identifiers, path)
+    latest = installer.get("latestVersion") if isinstance(installer, dict) else None
+    return (
+        errors
+        + note_errors(models, channel, path)
+        + app_minimum_errors(
+            minimum,
+            identifiers,
+            path,
+            model_minimums=_model_minimums(models),
+            schema_version=schema_version,
+            latest_version=latest,
+        )
+    )
 
 
 def catalog_errors(catalog: dict, channel: str | None = None,
@@ -323,19 +406,32 @@ def catalog_errors(catalog: dict, channel: str | None = None,
     used, which a catalog published before that field existed does not have."""
     if not isinstance(catalog, dict):
         return ["the catalog is not a JSON object"]
+    schema_version = catalog.get("schemaVersion")
+    is_schema_5_plus = (
+        isinstance(schema_version, int) and not isinstance(schema_version, bool) and schema_version >= 5
+    )
+    explicit_channel = channel
     if channel is None:
         channel = catalog.get("channel")
     if channel is not None and channel not in CHANNELS:
         return [f"{channel} is not one of {', '.join(CHANNELS)}"]
+    channel_errors: list[str] = []
+    if is_schema_5_plus and explicit_channel is not None and catalog.get("channel") != explicit_channel:
+        declared = catalog.get("channel")
+        if declared is None:
+            channel_errors.append(f"a schema {schema_version} catalog must declare channel {explicit_channel}")
+        else:
+            channel_errors.append(f"the catalog is signed for {declared}, not {explicit_channel}")
     models = catalog.get("models")
     malformed = model_errors(models)
     if malformed:
-        return malformed
+        return channel_errors + malformed
     if not models:
-        return []
+        return channel_errors
     enabled = [model["deviceIdentifier"] for model in models]
     installer = catalog.get("installer")
     minimum = installer.get("minimumVersion") if isinstance(installer, dict) else None
+    latest = installer.get("latestVersion") if isinstance(installer, dict) else None
     # A catalog that names no channel is a private or developer one, not
     # something a channel URL serves, so it is judged by the private rules.
     coverage = (
@@ -344,7 +440,19 @@ def catalog_errors(catalog: dict, channel: str | None = None,
         else private_coverage_errors(enabled, path)
     )
     shown = note_errors(models, channel, path) if channel is not None else []
-    return coverage + shown + app_minimum_errors(minimum, enabled, path)
+    return (
+        channel_errors
+        + coverage
+        + shown
+        + app_minimum_errors(
+            minimum,
+            enabled,
+            path,
+            model_minimums=_model_minimums(models),
+            schema_version=schema_version,
+            latest_version=latest,
+        )
+    )
 
 
 def main(arguments: list[str]) -> int:

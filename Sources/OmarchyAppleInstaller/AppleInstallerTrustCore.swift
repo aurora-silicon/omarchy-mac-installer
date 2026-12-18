@@ -95,14 +95,20 @@ public struct AppleInstallerTrustCore: Sendable {
     trustRoot: AppOwnedTrustRoot,
     now: Date,
     expectedChannel: String?,
-    previouslyAccepted: AcceptedCatalogIdentity? = nil
+    previouslyAccepted: AcceptedCatalogIdentity? = nil,
+    isSealedCatalog: Bool = false,
+    currentInstallerVersion: InstallerVersion? = nil,
+    installerVersionPolicy: InstallerVersionPolicy = .skipWhenUnknown
   ) throws -> ValidatedSupportCatalog {
     let catalog = try SignedSupportCatalogVerifier().verify(
       payload: payload,
       signature: signature,
       publicKey: trustRoot.rawRepresentation,
       now: now,
-      expectedChannel: expectedChannel
+      expectedChannel: expectedChannel,
+      isSealedCatalog: isSealedCatalog,
+      currentInstallerVersion: currentInstallerVersion,
+      installerVersionPolicy: installerVersionPolicy
     )
     let payloadDigest = SHA256Digest(hashing: payload).rawValue
     let candidate = try AcceptedCatalogIdentity(
@@ -233,6 +239,10 @@ public struct ValidatedSupportCatalog: Sendable {
     self.acceptedIdentity = acceptedIdentity
   }
 
+  public var schemaVersion: Int {
+    catalog.schemaVersion
+  }
+
   public var sequence: UInt64 {
     acceptedIdentity.sequence
   }
@@ -242,9 +252,14 @@ public struct ValidatedSupportCatalog: Sendable {
   }
 
   /// The channel the catalog was signed for, or nil for one published before
-  /// the field existed.
+  /// the field existed (or a sealed developer/offline catalog).
   public var channel: String? {
     catalog.channel
+  }
+
+  /// Optional declarative hardware profiles declared on Schema 5+.
+  public var hardwareProfiles: HardwareProfilesCatalog? {
+    catalog.hardwareProfiles
   }
 
   /// Every model identifier the signed catalog admits, sorted.
@@ -257,6 +272,37 @@ public struct ValidatedSupportCatalog: Sendable {
       return .unsupported(deviceIdentifier: deviceIdentifier)
     }
     return .admitted(record)
+  }
+
+  /// Effective minimum installer version for `deviceIdentifier`:
+  /// `max(topLevel.minimumVersion, model.minimumInstallerVersion)`.
+  public func effectiveMinimumInstallerVersion(
+    for deviceIdentifier: String
+  ) -> InstallerVersion? {
+    let topLevel = catalog.installerCompatibility?.minimumVersion
+    let perBoard = catalog.record(for: deviceIdentifier)?.minimumInstallerVersion
+    switch (topLevel, perBoard) {
+    case (let top?, let board?):
+      return max(top, board)
+    case (let top?, nil):
+      return top
+    case (nil, let board?):
+      return board
+    case (nil, nil):
+      return nil
+    }
+  }
+
+  /// Resolves a board's declarative hardware profile intersected with the
+  /// compiled capability ceiling (returns `nil` for any board not admitted
+  /// in `models`).
+  public func resolvedHardwareProfile(
+    for deviceIdentifier: String
+  ) -> ResolvedBoardHardwareProfile? {
+    CompiledHardwareCapabilityCeiling.resolve(
+      deviceIdentifier: deviceIdentifier,
+      in: self
+    )
   }
 }
 

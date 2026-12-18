@@ -380,6 +380,10 @@
     public static let channelUnverified = "Couldn’t verify"
     public static let channelMenuCheckAgain = "Check Channels Again"
 
+    public static func channelInstallerOutdated(minimumVersion: InstallerVersion) -> String {
+      "Requires installer \(minimumVersion)"
+    }
+
     public static func badge(for channel: ReleaseChannel) -> String {
       switch channel {
       case .stable: channelStable
@@ -400,6 +404,8 @@
         case .none, .available: nil
         case .noRelease: channelNoMacRelease
         case .modelUnavailable: channelModelUnavailable
+        case .installerOutdated(let minimumVersion, _):
+          channelInstallerOutdated(minimumVersion: minimumVersion)
         case .checkFailed(.network): channelUnreachable
         case .checkFailed(.verification): channelUnverified
         }
@@ -1079,6 +1085,17 @@
             actionURL: downloadURL,
             actionTitle: downloadInstaller
           )
+        case .installerVersionUnavailable(let minimum, let downloadURL):
+          return FailureDisplay(
+            headline: "This installer’s version couldn’t be verified",
+            plainDetail:
+              "This release requires installer \(minimum) or later, and this build doesn’t report a valid release version. Installation cannot continue and no disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Download the latest \(windowTitle) and open it.",
+            actionURL: downloadURL,
+            actionTitle: downloadInstaller
+          )
         case .hostBlocked(let reason):
           return FailureDisplay(
             headline: "This Mac isn’t supported yet",
@@ -1173,13 +1190,101 @@
       }
 
       if let catalog = error as? SupportCatalogError {
-        return FailureDisplay(
-          headline: "The support catalog couldn’t be verified",
-          plainDetail:
-            "The catalog did not meet the installer’s signature or version requirements. Installation cannot continue.",
-          technicalDetail: String(describing: catalog),
-          remedy: "Try again later, or download the latest installer."
-        )
+        switch catalog {
+        case .installerOutdated(let current, let minimum, let downloadURL):
+          return FailureDisplay(
+            headline: "This installer is out of date",
+            plainDetail:
+              "This release requires installer \(minimum) or later. You’re using \(current).",
+            technicalDetail: String(describing: catalog),
+            remedy:
+              "Download the latest \(windowTitle) and open it.",
+            actionURL: downloadURL,
+            actionTitle: downloadInstaller
+          )
+        case .installerVersionUnavailable(let minimum, let downloadURL):
+          return FailureDisplay(
+            headline: "This installer’s version couldn’t be verified",
+            plainDetail:
+              "This release requires installer \(minimum) or later, and this build doesn’t report a valid release version. Installation cannot continue and no disk changes were made.",
+            technicalDetail: String(describing: catalog),
+            remedy:
+              "Download the latest \(windowTitle) and open it.",
+            actionURL: downloadURL,
+            actionTitle: downloadInstaller
+          )
+        default:
+          return FailureDisplay(
+            headline: "The support catalog couldn’t be verified",
+            plainDetail:
+              "The catalog did not meet the installer’s signature or version requirements. Installation cannot continue.",
+            technicalDetail: String(describing: catalog),
+            remedy: "Try again later, or download the latest installer."
+          )
+        }
+      }
+
+      if let sequence = error as? SupportCatalogSequenceError {
+        switch sequence {
+        case .rollback:
+          return FailureDisplay(
+            headline: "The release catalog is older than one already verified",
+            plainDetail:
+              "The release server returned an older catalog than this Mac previously accepted, so the installer stopped to prevent a downgrade. No disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Wait a few minutes for release caches to update, then try again. If this persists, check again later or choose another release channel from the menu bar."
+          )
+        case .sequenceReuse:
+          return FailureDisplay(
+            headline: "The release catalog failed a sequence check",
+            plainDetail:
+              "The release server returned different catalog data under a sequence number this Mac already verified. Installation cannot continue and no disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Try again later, or copy the error details to report this verification error."
+          )
+        case .invalidStoredIdentity:
+          return FailureDisplay(
+            headline: "Saved release verification state is invalid",
+            plainDetail:
+              "The installer couldn’t verify its release catalog sequence record. Installation cannot continue and no disk changes were made.",
+            technicalDetail: technical,
+            remedy: "Try again later, or download the latest \(windowTitle)."
+          )
+        }
+      }
+
+      if let storeError = error as? AcceptedCatalogIdentityStoreError {
+        switch storeError {
+        case .unsafeDirectory:
+          return FailureDisplay(
+            headline: "The installer’s state folder couldn’t be verified",
+            plainDetail:
+              "The folder storing verified release history doesn’t meet the installer’s safety checks. Installation cannot continue and no disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Check permissions on the installer’s Application Support folder or copy the error details for support."
+          )
+        case .unsafeState:
+          return FailureDisplay(
+            headline: "Saved release history couldn’t be verified",
+            plainDetail:
+              "The file recording previously verified release catalogs couldn’t be trusted or read safely, so the installer stopped rather than skipping rollback protection. No disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Copy the error details before repairing or removing the installer’s saved catalog state, then reopen \(windowTitle)."
+          )
+        case .writeFailed:
+          return FailureDisplay(
+            headline: "Couldn’t save verified release state",
+            plainDetail:
+              "The installer verified the release catalog but couldn’t record its sequence safely on disk. Installation has not started and no disk changes were made.",
+            technicalDetail: technical,
+            remedy:
+              "Check that your home folder has free disk space and write permissions, then try again."
+          )
+        }
       }
 
       return FailureDisplay(

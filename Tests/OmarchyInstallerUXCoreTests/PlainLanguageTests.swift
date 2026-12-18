@@ -130,6 +130,14 @@
           .rc, availability: .modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
         "Release candidate — Not available for this Mac")
       XCTAssertEqual(
+        PlainLanguage.channelMenuItem(
+          .edge,
+          availability: .installerOutdated(
+            minimumVersion: InstallerVersion("2.6.0")!,
+            downloadURL: URL(string: "https://mac.omarchy.org/v1/installer/Omarchy-2.6.0.dmg")!
+          )),
+        "Edge — Requires installer 2.6.0")
+      XCTAssertEqual(
         PlainLanguage.channelMenuItem(.rc, availability: .checkFailed(.network)),
         "Release candidate — Couldn’t load")
       XCTAssertEqual(
@@ -143,6 +151,13 @@
       }
       XCTAssertFalse(enabled(.stable, .noRelease))
       XCTAssertFalse(enabled(.rc, .modelUnavailable(supportedDeviceIdentifiers: [])))
+      XCTAssertTrue(
+        enabled(
+          .rc,
+          .installerOutdated(
+            minimumVersion: InstallerVersion("2.6.0")!,
+            downloadURL: URL(string: "https://mac.omarchy.org/v1/installer/Omarchy-2.6.0.dmg")!
+          )))
       XCTAssertTrue(enabled(.rc, .checkFailed(.network)))
       XCTAssertTrue(enabled(.rc, .checkFailed(.verification)))
       XCTAssertTrue(enabled(.rc, .available))
@@ -302,6 +317,14 @@
         return qualified == nil || qualified == "developer" ? nil : identifier
       }
       XCTAssertTrue(offered.contains("apple,j616s"))
+      // Every Mac in supported-models.json (stable, rc, edge, developer, and
+      // refused — including apple,j575d) has a friendly name in MacModelNames.
+      for identifier in macs.keys.sorted() {
+        XCTAssertNotNil(MacModelNames.name(for: identifier), identifier)
+      }
+      XCTAssertEqual(MacModelNames.name(for: "apple,j575d"), "Mac Studio (M3 Ultra, 2025)")
+      XCTAssertEqual(MacModelNames.entry(for: "apple,j575d")?.chipGeneration, "M3")
+      XCTAssertEqual(MacModelNames.entry(for: "apple,j575d")?.family, "Mac Studio")
       for identifier in identifiers.union(offered) {
         XCTAssertNotNil(MacModelNames.name(for: identifier), identifier)
       }
@@ -461,6 +484,61 @@
       XCTAssertEqual(failure.actionURL, url)
       XCTAssertEqual(failure.actionTitle, PlainLanguage.downloadInstaller)
       XCTAssertFalse(failure.retryRecoveryAvailable)
+    }
+
+    func testPreambleOutdatedAndUnknownVersionErrorsOfferTheDownloadLink() {
+      let url = URL(string: "https://mac.omarchy.org/v1/installer/Omarchy-3.0.0.dmg")!
+      let fromCatalog = PlainLanguage.failure(
+        for: SupportCatalogError.installerOutdated(
+          current: InstallerVersion("2.5.0")!,
+          minimum: InstallerVersion("3.0.0")!,
+          downloadURL: url
+        )
+      )
+      XCTAssertEqual(fromCatalog.headline, "This installer is out of date")
+      XCTAssertTrue(fromCatalog.plainDetail.contains("3.0.0"))
+      XCTAssertTrue(fromCatalog.plainDetail.contains("2.5.0"))
+      XCTAssertEqual(fromCatalog.actionURL, url)
+      XCTAssertEqual(fromCatalog.actionTitle, PlainLanguage.downloadInstaller)
+
+      for unavailable in [
+        InstallerAssetPreparationError.installerVersionUnavailable(
+          minimum: InstallerVersion("2.5.0")!,
+          downloadURL: url
+        ) as any Error,
+        SupportCatalogError.installerVersionUnavailable(
+          minimum: InstallerVersion("2.5.0")!,
+          downloadURL: url
+        ) as any Error,
+      ] {
+        let display = PlainLanguage.failure(for: unavailable)
+        XCTAssertEqual(display.headline, "This installer’s version couldn’t be verified")
+        XCTAssertTrue(display.plainDetail.contains("2.5.0"))
+        XCTAssertEqual(display.actionURL, url)
+        XCTAssertEqual(display.actionTitle, PlainLanguage.downloadInstaller)
+      }
+    }
+
+    func testCatalogSequenceAndIdentityStoreErrorsHaveDedicatedPlainLanguageMessages() {
+      let genericHeadline = PlainLanguage.failure(for: InstallerAppErrorStub.unknown).headline
+      let errors: [any Error] = [
+        SupportCatalogSequenceError.rollback(stored: 20, candidate: 19),
+        SupportCatalogSequenceError.sequenceReuse(20),
+        SupportCatalogSequenceError.invalidStoredIdentity,
+        AcceptedCatalogIdentityStoreError.unsafeDirectory,
+        AcceptedCatalogIdentityStoreError.unsafeState,
+        AcceptedCatalogIdentityStoreError.writeFailed,
+      ]
+      var headlines = Set<String>()
+      for error in errors {
+        let display = PlainLanguage.failure(for: error)
+        XCTAssertNotEqual(display.headline, genericHeadline, "\(error)")
+        XCTAssertFalse(display.plainDetail.isEmpty, "\(error)")
+        XCTAssertNotNil(display.remedy, "\(error)")
+        XCTAssertEqual(display.technicalDetail, String(describing: error))
+        headlines.insert(display.headline)
+      }
+      XCTAssertEqual(headlines.count, errors.count)
     }
 
     func testFailuresWithoutAnActionCarryNoLink() {

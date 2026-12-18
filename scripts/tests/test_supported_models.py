@@ -458,5 +458,96 @@ class ManifestValidationTests(unittest.TestCase):
         self.assertRefused({}, "macs maps each Mac to a record")
 
 
+class SchemaFiveCatalogValidationTests(unittest.TestCase):
+    MACS = {
+        "apple,j274": {"qualified": "stable"},
+        "apple,j700": {"qualified": "stable", "app_minimum": "2.3.17"},
+        "apple,j616s": {"qualified": "edge", "note": "edge only", "app_minimum": "2.6.0"},
+    }
+
+    def setUp(self) -> None:
+        self.path = write(self.MACS)
+
+    def _edge_models(self, board_minimums: dict[str, str] | None = None) -> list[dict]:
+        notes = supported_models.notes(self.path)
+        minimums = board_minimums if board_minimums is not None else supported_models.app_minimums(self.path)
+        models = []
+        for identifier in supported_models.boards_for("edge", self.path):
+            model = {"deviceIdentifier": identifier, "status": "enabled"}
+            if identifier in notes:
+                model["previewNote"] = notes[identifier]
+            if identifier in minimums:
+                model["minimumInstallerVersion"] = minimums[identifier]
+            models.append(model)
+        return models
+
+    def test_schema_5_allows_lower_top_level_minimum_when_per_board_floor_covers_board(self) -> None:
+        # Top-level minimum is 2.5.0 while j616s carries per-board 2.6.0 (and latestVersion is 2.6.0).
+        catalog = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.6.0"},
+            "models": self._edge_models(),
+        }
+        self.assertEqual(supported_models.catalog_errors(catalog, path=self.path), [])
+        self.assertEqual(supported_models.destination_errors(catalog, "edge", path=self.path), [])
+
+    def test_schema_5_refuses_per_board_minimum_below_app_minimum(self) -> None:
+        catalog = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.6.0"},
+            "models": self._edge_models({"apple,j700": "2.3.17", "apple,j616s": "2.5.9"}),
+        }
+        errors = supported_models.catalog_errors(catalog, path=self.path)
+        self.assertIn("apple,j616s needs app 2.6.0 or newer, but the catalog admits 2.5.9", errors)
+
+    def test_schema_5_refuses_per_board_minimum_newer_than_latest_version(self) -> None:
+        catalog = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.5.5"},
+            "models": self._edge_models(),
+        }
+        errors = supported_models.catalog_errors(catalog, path=self.path)
+        self.assertTrue(
+            any("newer than installer.latestVersion 2.5.5" in error for error in errors), errors
+        )
+
+    def test_schema_5_refuses_malformed_minimum_installer_version_and_missing_installer(self) -> None:
+        malformed = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.6.0"},
+            "models": self._edge_models({"apple,j616s": "v2.6.0"}),
+        }
+        self.assertTrue(
+            any("is not an X.Y.Z version" in e for e in supported_models.catalog_errors(malformed, path=self.path))
+        )
+        no_installer = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "models": self._edge_models(),
+        }
+        self.assertTrue(
+            any("must name an installer block" in e for e in supported_models.catalog_errors(no_installer, path=self.path))
+        )
+
+    def test_schema_5_requires_channel_on_destination_and_explicit_channel_checks(self) -> None:
+        unnamed = {
+            "schemaVersion": 5,
+            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.6.0"},
+            "models": self._edge_models(),
+        }
+        self.assertIn(
+            "a schema 5 catalog must declare channel edge",
+            supported_models.destination_errors(unnamed, "edge", path=self.path),
+        )
+        self.assertIn(
+            "a schema 5 catalog must declare channel edge",
+            supported_models.catalog_errors(unnamed, channel="edge", path=self.path),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
