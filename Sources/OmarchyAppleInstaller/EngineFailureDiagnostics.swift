@@ -224,7 +224,7 @@
       // line-scoped fallback below never needs to cross a newline.
       text = text.replacingOccurrences(
         of:
-          #"(?i)(["'][A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[A-Za-z0-9_-]*["'][ \t\n]*:[ \t\n]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z0-9._~+/=-]+)"#,
+          #"(?i)(["'][^"'\n]*(?:password|passwd|passphrase|secret|token|credential|api[_-]?key|authorization|bearer|cookie)[^"'\n]*["'][ \t\n]*:[ \t\n]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[(?:[^\]"']|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')*\]|[A-Za-z0-9._~+/=-]+)"#,
         with: #"$1"\#(redaction)""#,
         options: .regularExpression
       )
