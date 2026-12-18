@@ -11,17 +11,20 @@
     public let minimumPreferredSizeBytes: UInt64
     public let minimumNoGuardSizeBytes: UInt64?
     public let currentSizeBytes: UInt64?
+    public let containerCurrentSizeBytes: UInt64?
     public let maximumSizeBytes: UInt64?
 
     public init(
       minimumPreferredSizeBytes: UInt64,
       minimumNoGuardSizeBytes: UInt64? = nil,
       currentSizeBytes: UInt64? = nil,
+      containerCurrentSizeBytes: UInt64? = nil,
       maximumSizeBytes: UInt64? = nil
     ) {
       self.minimumPreferredSizeBytes = minimumPreferredSizeBytes
       self.minimumNoGuardSizeBytes = minimumNoGuardSizeBytes
       self.currentSizeBytes = currentSizeBytes
+      self.containerCurrentSizeBytes = containerCurrentSizeBytes
       self.maximumSizeBytes = maximumSizeBytes
     }
   }
@@ -135,6 +138,14 @@
     }
   }
 
+  /// Whether an APFS OS installation's `/Library` and `SystemVersion*.plist`
+  /// were directly observed (mounted/booted) or left uninspected because the
+  /// System volume was unmounted during a read-only probe.
+  public enum StorageAPFSOSInspectionState: Equatable, Sendable {
+    case verifiedMounted
+    case unmountedUnverified
+  }
+
   /// One OS or macOS stub discovered inside an APFS container.
   public struct StorageAPFSOSInstallation: Equatable, Sendable {
     public let volumeGroupUUID: String
@@ -143,6 +154,7 @@
     public let version: String?
     public let systemVolumeIdentifier: String
     public let dataVolumeIdentifier: String
+    public let inspectionState: StorageAPFSOSInspectionState
 
     public init(
       volumeGroupUUID: String,
@@ -150,7 +162,8 @@
       isStub: Bool,
       version: String?,
       systemVolumeIdentifier: String,
-      dataVolumeIdentifier: String
+      dataVolumeIdentifier: String,
+      inspectionState: StorageAPFSOSInspectionState = .verifiedMounted
     ) {
       self.volumeGroupUUID = volumeGroupUUID
       self.label = label
@@ -158,6 +171,15 @@
       self.version = version
       self.systemVolumeIdentifier = systemVolumeIdentifier
       self.dataVolumeIdentifier = dataVolumeIdentifier
+      self.inspectionState = inspectionState
+    }
+
+    public var isVerifiedStub: Bool {
+      inspectionState == .verifiedMounted && isStub
+    }
+
+    public var isUnmountedUnverified: Bool {
+      inspectionState == .unmountedUnverified
     }
   }
 
@@ -317,6 +339,14 @@
         ? macOSPhysicalStoreSizeBytes - macOSContainerCeilingBytes : 0
     }
 
+    /// Shrinkable headroom relative to `MinimumSizeNoGuard` when reported by
+    /// `diskutil apfs resizeContainer limits -plist`.
+    public var noGuardShrinkableBytes: UInt64? {
+      macOSResizeLimits.minimumNoGuardSizeBytes.map { minimum in
+        macOSContainerSizeBytes > minimum ? macOSContainerSizeBytes - minimum : 0
+      }
+    }
+
     public var macOSContainer: StorageAPFSContainer? {
       containers.first { $0.physicalStoreIdentifier == macOSPhysicalStoreIdentifier }
     }
@@ -393,7 +423,7 @@
     /// greater than `freeSpaceThresholdBytes` (16 MiB), matching
     /// upstream `DiskUtil.get_partitions`.
     public var diskSegments: [StorageDiskSegment] {
-      guard let range = usableGPTRange else {
+      guard !partitions.isEmpty, let range = usableGPTRange else {
         return partitions.map { .partition($0) }
       }
       var segments = [StorageDiskSegment]()
@@ -431,8 +461,16 @@
 
     /// Recognizes complete 4-partition installs matching
     /// `omarchy_planner.py:collect_existing_installs`.
+    ///
+    /// When `includeUnmountedStubCandidates` is false (default for exact
+    /// inventory parity), only mounted-verified stubs match. When true (used
+    /// for existing-install refusal recognition on live Macs where Omarchy's
+    /// stub container is not mounted at boot), unmounted APFS volume groups
+    /// matching `osLabel` and followed by `EFI - OMARC` + two Linux partitions
+    /// are also recognized.
     public func completeExistingInstalls(
-      osLabel: String = "Omarchy"
+      osLabel: String = "Omarchy",
+      includeUnmountedStubCandidates: Bool = false
     ) -> [RecognizedExistingInstall] {
       guard !osLabel.isEmpty else {
         return []
@@ -448,8 +486,11 @@
         else {
           continue
         }
-        let matchingStubs = container.osInstallations.filter {
-          $0.isStub && $0.label == osLabel
+        let matchingStubs = container.osInstallations.filter { install in
+          let matchesStub =
+            install.isVerifiedStub
+            || (includeUnmountedStubCandidates && install.isUnmountedUnverified)
+          return matchesStub && install.label == osLabel
         }
         guard matchingStubs.count == 1 else {
           continue
@@ -507,7 +548,10 @@
           topology: trappedTopology
         )
       }
-      let complete = completeExistingInstalls(osLabel: osLabel)
+      let complete = completeExistingInstalls(
+        osLabel: osLabel,
+        includeUnmountedStubCandidates: true
+      )
       if !complete.isEmpty {
         return .completeInstalls(complete)
       }
@@ -529,11 +573,13 @@
         return .bareStub(partition: middle[0], volumeName: bareVolumeName)
       }
       let hasPartialMarkers = middle.contains { partition in
-        if partition.contentType == "EFI" || partition.contentType == Self.linuxFilesystemType {
+        if partition.contentType == "EFI" && partition.volumeName == Self.replaceESPLabel {
           return true
         }
         if let container = container(forPhysicalStore: partition.identifier) {
-          if container.osInstallations.contains(where: { $0.isStub }) {
+          if container.osInstallations.contains(where: {
+            ($0.isVerifiedStub || $0.isUnmountedUnverified) && $0.label == osLabel
+          }) {
             return true
           }
           if bareStubVolumeName(for: partition, expectedLabel: osLabel) != nil {
@@ -785,6 +831,7 @@
       let fileVault = try boolean("FileVault", in: root)
       let rootContainerSize = try unsignedInteger("APFSContainerSize", in: root)
       let rootContainerFree = try unsignedInteger("APFSContainerFree", in: root)
+      let rootVolumeGroupUUID = root["APFSVolumeGroupID"] as? String
 
       let rootLimitsPlist = try propertyList(
         try commands.run(.apfsResizeLimits(rootContainerID)),
@@ -827,10 +874,27 @@
       let isTrapped = physicalStoreSize > rootContainerCeiling
       let maxAllowedMinimum =
         isTrapped ? max(rootContainerSize, physicalStoreSize) : rootContainerSize
+      let noGuardValid =
+        rootLimits.minimumNoGuardSizeBytes.map {
+          $0 > 0 && $0 <= rootLimits.minimumPreferredSizeBytes && $0 <= maxAllowedMinimum
+        } ?? true
+      let currentValid =
+        rootLimits.currentSizeBytes.map {
+          $0 > 0
+            && (isTrapped
+              ? ($0 == rootContainerCeiling || $0 == physicalStoreSize)
+              : $0 == rootContainerCeiling)
+        } ?? true
+      let containerCurrentValid =
+        rootLimits.containerCurrentSizeBytes.map { $0 == rootContainerCeiling } ?? true
       guard rootContainerSize > 0, rootContainerCeiling > 0, physicalStoreSize > 0,
         physicalStoreSize >= rootContainerCeiling,
         rootContainerFree <= rootContainerSize,
-        rootLimits.minimumPreferredSizeBytes <= maxAllowedMinimum
+        rootLimits.minimumPreferredSizeBytes > 0,
+        rootLimits.minimumPreferredSizeBytes <= maxAllowedMinimum,
+        noGuardValid,
+        currentValid,
+        containerCurrentValid
       else {
         throw AppleSiliconHostInspectionError.unsupportedStorage(
           "invalid-apfs-size-relationship"
@@ -848,8 +912,8 @@
           from: rawRootContainer,
           storeIdentifier: physicalStoreName,
           storeUUID: physicalStoreUUID,
-          partitionSize: physicalStoreSize,
           isBootedMacOS: true,
+          bootedVolumeGroupUUID: rootVolumeGroupUUID,
           volumeGroupsByContainer: volumeGroupMap,
           resizeLimits: rootLimits
         )
@@ -906,18 +970,38 @@
       }
       let contentScheme = try string("Content", in: diskEntry)
       let diskSizeBytes = try unsignedInteger("Size", in: diskEntry)
+      guard diskSizeBytes > 0 else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil-disk-size")
+      }
+      if let infoSize = optionalUnsignedInteger("Size", in: diskInfo),
+        infoSize != diskSizeBytes
+      {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse("diskutil-disk-size-mismatch")
+      }
       let deviceTreePath = (diskInfo["DeviceTreePath"] as? String) ?? ""
-      let rawPartitions = (diskEntry["Partitions"] as? [[String: Any]]) ?? []
+      guard let rawPartitions = diskEntry["Partitions"] as? [[String: Any]],
+        !rawPartitions.isEmpty
+      else {
+        throw AppleSiliconHostInspectionError.invalidCommandResponse(
+          "diskutil-list-internal-physical.Partitions"
+        )
+      }
       guard rawPartitions.count <= 32 else {
         throw AppleSiliconHostInspectionError.unsupportedStorage("too-many-partitions")
       }
 
       var partitions = [StoragePartition]()
+      var seenPartitionIdentifiers = Set<String>()
       for rawPartition in rawPartitions {
         let partName = try string("DeviceIdentifier", in: rawPartition)
         guard let partID = APFSVolumeIdentifier(partName) else {
           throw AppleSiliconHostInspectionError.invalidCommandResponse(
             "diskutil-partition-identifier"
+          )
+        }
+        guard seenPartitionIdentifiers.insert(partName).inserted else {
+          throw AppleSiliconHostInspectionError.invalidCommandResponse(
+            "diskutil-duplicate-partition"
           )
         }
         let info: [String: Any]
@@ -952,9 +1036,21 @@
       }
       partitions.sort { $0.offsetBytes < $1.offsetBytes }
       guard zip(partitions, partitions.dropFirst()).allSatisfy({ $0.endBytes <= $1.offsetBytes }),
-        partitions.last.map({ $0.endBytes <= diskSizeBytes }) ?? true
+        partitions.last.map({ $0.endBytes <= diskSizeBytes }) ?? false
       else {
         throw AppleSiliconHostInspectionError.unsupportedStorage("overlapping-partitions")
+      }
+      guard
+        partitions.contains(where: {
+          $0.identifier == physicalStoreName && $0.contentType == "Apple_APFS"
+        })
+      else {
+        throw AppleSiliconHostInspectionError.unsupportedStorage("missing-macos-physical-store")
+      }
+      if contentScheme == "GUID_partition_scheme" {
+        guard partitions[0].contentType == "Apple_APFS_ISC" else {
+          throw AppleSiliconHostInspectionError.unsupportedStorage("missing-apple-apfs-isc")
+        }
       }
 
       let isEdu128GB = diskSizeBytes < 150 * 1024 * 1024 * 1024
@@ -975,8 +1071,8 @@
           from: raw,
           storeIdentifier: partition.identifier,
           storeUUID: partition.uuid,
-          partitionSize: partition.sizeBytes,
           isBootedMacOS: isBootedMacOS,
+          bootedVolumeGroupUUID: rootVolumeGroupUUID,
           volumeGroupsByContainer: volumeGroupMap,
           resizeLimits: isBootedMacOS ? rootLimits : nil
         )
@@ -1065,6 +1161,9 @@
       container: StorageAPFSContainer,
       isEdu128GB: Bool
     ) -> Bool {
+      if container.osInstallations.contains(where: { $0.isUnmountedUnverified }) {
+        return false
+      }
       let hasNonStubOS = container.osInstallations.contains { $0.version != nil && !$0.isStub }
       if hasNonStubOS {
         return true
@@ -1111,8 +1210,8 @@
       from raw: [String: Any],
       storeIdentifier: String,
       storeUUID: String,
-      partitionSize: UInt64,
       isBootedMacOS: Bool,
+      bootedVolumeGroupUUID: String?,
       volumeGroupsByContainer: [String: [ParsedVolumeGroup]],
       resizeLimits: APFSResizeLimits?
     ) throws -> StorageAPFSContainer {
@@ -1137,8 +1236,14 @@
         }
       }
 
+      var seenVolumeIdentifiers = Set<String>()
       let volumes: [StorageAPFSVolume] = try rawVolumes.map { item in
         let devID = try string("DeviceIdentifier", in: item)
+        guard seenVolumeIdentifiers.insert(devID).inserted else {
+          throw AppleSiliconHostInspectionError.invalidCommandResponse(
+            "diskutil-apfs-duplicate-volume"
+          )
+        }
         let volUUID = try string("APFSVolumeUUID", in: item)
         let name = (item["Name"] as? String) ?? ""
         let roles = (item["Roles"] as? [String]) ?? []
@@ -1167,11 +1272,11 @@
         )
       }
 
-      let osInstallations = synthesizeOSInstallations(
+      let osInstallations = try synthesizeOSInstallations(
         volumes: volumes,
         volumeGroups: volumeGroups,
-        partitionSize: partitionSize,
-        isBootedMacOS: isBootedMacOS
+        isBootedMacOS: isBootedMacOS,
+        bootedVolumeGroupUUID: bootedVolumeGroupUUID
       )
 
       return StorageAPFSContainer(
@@ -1191,15 +1296,23 @@
     private func synthesizeOSInstallations(
       volumes: [StorageAPFSVolume],
       volumeGroups: [StorageAPFSVolumeGroup],
-      partitionSize: UInt64,
-      isBootedMacOS: Bool
-    ) -> [StorageAPFSOSInstallation] {
+      isBootedMacOS: Bool,
+      bootedVolumeGroupUUID: String?
+    ) throws -> [StorageAPFSOSInstallation] {
       let preboots = volumes.filter { $0.roles == ["Preboot"] }
       let recoveries = volumes.filter { $0.roles == ["Recovery"] }
       guard preboots.count == 1, recoveries.count == 1 else {
         return []
       }
-      let volumeByIdentifier = Dictionary(uniqueKeysWithValues: volumes.map { ($0.identifier, $0) })
+      var volumeByIdentifier = [String: StorageAPFSVolume]()
+      for volume in volumes {
+        guard volumeByIdentifier[volume.identifier] == nil else {
+          throw AppleSiliconHostInspectionError.invalidCommandResponse(
+            "diskutil-apfs-duplicate-volume"
+          )
+        }
+        volumeByIdentifier[volume.identifier] = volume
+      }
       var installations = [StorageAPFSOSInstallation]()
       for group in volumeGroups {
         guard let sysID = group.systemVolumeIdentifier,
@@ -1209,24 +1322,27 @@
         else {
           continue
         }
+        let isBootedGroup =
+          isBootedMacOS
+          && (bootedVolumeGroupUUID == nil
+            || group.uuid.caseInsensitiveCompare(bootedVolumeGroupUUID!) == .orderedSame)
         let isStub: Bool
         let version: String?
-        if isBootedMacOS {
+        let inspectionState: StorageAPFSOSInspectionState
+        if isBootedGroup {
           isStub = false
           version = operatingSystemVersion()
+          inspectionState = .verifiedMounted
         } else if let mountPoint = system.mountPoint {
           isStub = !mountedVolumes.hasLibraryDirectory(atMountPoint: mountPoint)
-          version =
-            mountedVolumes.productVersion(atMountPoint: mountPoint) ?? (isStub ? "stub" : "macos")
+          version = mountedVolumes.productVersion(atMountPoint: mountPoint)
+          inspectionState = .verifiedMounted
         } else {
-          let matchesStubSize = StorageTopology.stubSizeRanges.contains {
-            $0.contains(partitionSize)
-          }
-          let tinySystem = system.capacityInUseBytes.map {
-            $0 < StorageTopology.stubMaximumSystemUsageBytes
-          }
-          isStub = matchesStubSize || (tinySystem == true)
-          version = isStub ? "stub" : "macos"
+          // Read-only probe never mounts unmounted APFS System volumes and
+          // never guesses stub status or version from partition size or usage.
+          isStub = false
+          version = nil
+          inspectionState = .unmountedUnverified
         }
         installations.append(
           StorageAPFSOSInstallation(
@@ -1235,7 +1351,8 @@
             isStub: isStub,
             version: version,
             systemVolumeIdentifier: sysID,
-            dataVolumeIdentifier: dataID
+            dataVolumeIdentifier: dataID,
+            inspectionState: inspectionState
           )
         )
       }
@@ -1294,14 +1411,14 @@
     private func parseResizeLimits(_ plist: [String: Any]) throws -> APFSResizeLimits {
       let preferred = try unsignedInteger("MinimumSizePreferred", in: plist)
       let noGuard = optionalUnsignedInteger("MinimumSizeNoGuard", in: plist)
-      let current =
-        optionalUnsignedInteger("CurrentSize", in: plist)
-        ?? optionalUnsignedInteger("ContainerCurrentSize", in: plist)
+      let current = optionalUnsignedInteger("CurrentSize", in: plist)
+      let containerCurrent = optionalUnsignedInteger("ContainerCurrentSize", in: plist)
       let maximum = optionalUnsignedInteger("MaximumSize", in: plist)
       return APFSResizeLimits(
         minimumPreferredSizeBytes: preferred,
         minimumNoGuardSizeBytes: noGuard,
         currentSizeBytes: current,
+        containerCurrentSizeBytes: containerCurrent,
         maximumSizeBytes: maximum
       )
     }

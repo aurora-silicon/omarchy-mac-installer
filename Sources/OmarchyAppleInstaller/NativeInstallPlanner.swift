@@ -145,23 +145,20 @@
       defer { IOObjectRelease(chosen) }
 
       guard let compatibleData = copyDataProperty(root, key: "compatible"),
-        let deviceClass = firstNullTerminatedString(compatibleData)?.lowercased(),
+        let deviceClass = Self.parsePrintableASCII(compatibleData)?.lowercased(),
         !deviceClass.isEmpty
       else {
         throw AppleSiliconHostInspectionError.invalidHardwareProperty("compatible")
       }
 
       guard let chipData = copyDataProperty(chosen, key: "chip-id"),
-        chipData.count >= 4
+        let chipID = Self.parseChipID(chipData)
       else {
         throw AppleSiliconHostInspectionError.invalidHardwareProperty("chip-id")
       }
-      let chipID = chipData.withUnsafeBytes { raw in
-        UInt32(littleEndian: raw.load(as: UInt32.self))
-      }
 
       guard let firmwareData = copyDataProperty(chosen, key: "system-firmware-version"),
-        let systemFirmware = firstNullTerminatedString(firmwareData),
+        let systemFirmware = Self.parsePrintableASCII(firmwareData),
         !systemFirmware.isEmpty
       else {
         throw AppleSiliconHostInspectionError.invalidHardwareProperty("system-firmware-version")
@@ -183,6 +180,30 @@
       )
     }
 
+    /// Alignment-safe parser for the exact 4-byte little-endian `chip-id`
+    /// property in `IODeviceTree:/chosen`.
+    static func parseChipID(_ data: Data) -> UInt32? {
+      guard data.count == 4 else { return nil }
+      let start = data.startIndex
+      let b0 = UInt32(data[start])
+      let b1 = UInt32(data[data.index(after: start)])
+      let b2 = UInt32(data[data.index(start, offsetBy: 2)])
+      let b3 = UInt32(data[data.index(start, offsetBy: 3)])
+      return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+
+    /// Strict NUL-terminated printable ASCII parser for `compatible` and
+    /// `system-firmware-version` device-tree properties.
+    static func parsePrintableASCII(_ data: Data) -> String? {
+      let bytes = data.prefix { $0 != 0 }
+      guard !bytes.isEmpty,
+        bytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7F })
+      else {
+        return nil
+      }
+      return String(bytes: bytes, encoding: .ascii)
+    }
+
     private func copyDataProperty(_ entry: io_registry_entry_t, key: String) -> Data? {
       guard
         let unmanaged = IORegistryEntryCreateCFProperty(
@@ -199,12 +220,6 @@
         return Data(string.utf8)
       }
       return nil
-    }
-
-    private func firstNullTerminatedString(_ data: Data) -> String? {
-      let bytes = data.prefix { $0 != 0 }
-      guard !bytes.isEmpty else { return nil }
-      return String(decoding: bytes, as: UTF8.self)
     }
 
     private func readPlistString(at path: String, key: String) -> String? {
@@ -605,7 +620,7 @@
   /// unique `apple-silicon-full-os` target.
   public struct InstallerPayloadMetadata: Equatable, Sendable {
     public static let targetIdentifier = "apple-silicon-full-os"
-    public static let maximumMetadataBytes = 1_048_576
+    public static let maximumMetadataBytes = 65_536
 
     public struct PartitionSpec: Equatable, Sendable {
       public let name: String
@@ -624,15 +639,35 @@
     public let defaultOSName: String
     public let supportedFirmware: [String]?
     public let partitions: [PartitionSpec]
+    public let allowedDeviceClasses: [String]?
+    public let excludedDeviceClasses: [String]
 
     public init(
       defaultOSName: String,
       supportedFirmware: [String]?,
-      partitions: [PartitionSpec]
+      partitions: [PartitionSpec],
+      allowedDeviceClasses: [String]? = nil,
+      excludedDeviceClasses: [String] = []
     ) {
       self.defaultOSName = defaultOSName
       self.supportedFirmware = supportedFirmware
       self.partitions = partitions
+      self.allowedDeviceClasses = allowedDeviceClasses
+      self.excludedDeviceClasses = excludedDeviceClasses
+    }
+
+    /// Enforces `omarchy_asahi.py:1598-1602` (`allowed_device_classes` /
+    /// `excluded_device_classes`) against the host device class.
+    public func validateDeviceQualification(deviceClass: String) throws {
+      let board = deviceClass.lowercased()
+      if let allowed = allowedDeviceClasses,
+        !allowed.contains(where: { $0.lowercased() == board })
+      {
+        throw NativePlanningError.imageNotQualifiedForDevice(board)
+      }
+      if excludedDeviceClasses.contains(where: { $0.lowercased() == board }) {
+        throw NativePlanningError.imageNotQualifiedForDevice(board)
+      }
     }
 
     /// Matches `Engine/installer_data.json` bundled in the locked validation
@@ -681,6 +716,7 @@
       var status = stat()
       guard fstat(fd, &status) == 0,
         (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_mode & 0o022 == 0,
         status.st_size > 0,
         status.st_size <= maximumMetadataBytes
       else {
@@ -696,7 +732,11 @@
     }
 
     public static func parse(_ data: Data) throws -> InstallerPayloadMetadata {
+      guard !data.isEmpty, data.count <= maximumMetadataBytes else {
+        throw NativePlanningError.invalidMetadata("metadata is invalid")
+      }
       guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        Set(object.keys) == ["os_list"],
         let osList = object["os_list"] as? [[String: Any]]
       else {
         throw NativePlanningError.invalidMetadata("missing os_list")
@@ -716,13 +756,31 @@
         throw NativePlanningError.invalidMetadata("missing default_os_name")
       }
       let supportedFW: [String]?
-      if let rawFW = template["supported_fw"] {
+      if let rawFW = template["supported_fw"], !(rawFW is NSNull) {
         guard let list = rawFW as? [String] else {
           throw NativePlanningError.invalidMetadata("invalid supported_fw")
         }
         supportedFW = list
       } else {
         supportedFW = nil
+      }
+      let allowedDeviceClasses: [String]?
+      if let rawAllowed = template["allowed_device_classes"], !(rawAllowed is NSNull) {
+        guard let list = rawAllowed as? [String] else {
+          throw NativePlanningError.invalidMetadata("invalid allowed_device_classes")
+        }
+        allowedDeviceClasses = list
+      } else {
+        allowedDeviceClasses = nil
+      }
+      let excludedDeviceClasses: [String]
+      if let rawExcluded = template["excluded_device_classes"], !(rawExcluded is NSNull) {
+        guard let list = rawExcluded as? [String] else {
+          throw NativePlanningError.invalidMetadata("invalid excluded_device_classes")
+        }
+        excludedDeviceClasses = list
+      } else {
+        excludedDeviceClasses = []
       }
       guard let rawPartitions = template["partitions"] as? [[String: Any]],
         !rawPartitions.isEmpty
@@ -744,7 +802,9 @@
       return InstallerPayloadMetadata(
         defaultOSName: defaultOSName,
         supportedFirmware: supportedFW,
-        partitions: partitions
+        partitions: partitions,
+        allowedDeviceClasses: allowedDeviceClasses,
+        excludedDeviceClasses: excludedDeviceClasses
       )
     }
 
@@ -802,6 +862,9 @@
     case inconsistentResizeMetrics(String)
     case trappedMacOSContainer(partitionSizeBytes: UInt64, containerCeilingBytes: UInt64)
     case unsupportedDevice(String)
+    case imageNotQualifiedForDevice(String)
+    case unverifiedUnmountedOSContainer(partitionIdentifier: String)
+    case incompleteExistingInstall(String)
     case invalidPlanRequest(String)
   }
 
@@ -852,10 +915,71 @@
       self.partAlignmentBytes = partAlignmentBytes
     }
 
+    /// Maps native firmware and planning errors to the exact `EngineFailureNotice`
+    /// reasons rendered by `PlainLanguage.engineFailure(_:technicalDetail:)`.
+    public static func engineFailureNotice(for error: any Error) -> EngineFailureNotice? {
+      if let firmwareError = error as? FirmwareEligibilityError {
+        switch firmwareError {
+        case .systemFirmwareOlderThanMacOS(let version):
+          return EngineFailureNotice(
+            reason: .macOSUpdateRequired,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary:
+              "omarchy_firmware.FirmwareRequirementError: system firmware is older than macOS \(version)"
+          )
+        case .noFittingFirmware, .unreadableFirmwareVersion:
+          return EngineFailureNotice(
+            reason: .unclassified,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary:
+              "omarchy_firmware.FirmwareRequirementError: \(firmwareError.engineErrorMessage)"
+          )
+        case .unsupportedDevice:
+          return EngineFailureNotice(
+            reason: .deviceUnsupported,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary: "omarchy_execution.ExecutionAdmissionError: device is explicitly unsupported"
+          )
+        }
+      }
+      if let planningError = error as? NativePlanningError {
+        switch planningError {
+        case .inconsistentResizeMetrics:
+          return EngineFailureNotice(
+            reason: .inconsistentMacOSResizeMetrics,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary: "omarchy_planner.PlanningError: inconsistent macOS resize metrics"
+          )
+        case .imageNotQualifiedForDevice:
+          return EngineFailureNotice(
+            reason: .unclassified,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary: "omarchy_asahi.AsahiAdapterError: this image is not qualified for this Mac"
+          )
+        case .incompleteExistingInstall(let detail):
+          return EngineFailureNotice(
+            reason: .unclassified,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary: detail
+          )
+        default:
+          return nil
+        }
+      }
+      return nil
+    }
+
     public func inspect(
       topology: StorageTopology?,
       firmware: HostFirmwareProfile,
-      metadata: InstallerPayloadMetadata = .bundledDefault
+      metadata: InstallerPayloadMetadata = .bundledDefault,
+      requireFirmwareEligibility: Bool = false
     ) throws -> NativeInspectionOutput {
       let deviceIdentifier = try firmware.normalizedDeviceIdentifier()
       let supported = firmwareCatalog.isSupported(host: firmware, expert: false)
@@ -891,6 +1015,16 @@
         )
       }
 
+      if requireFirmwareEligibility {
+        try metadata.validateDeviceQualification(deviceClass: firmware.deviceClass)
+        let (minver, available) = try firmwareCatalog.availableIPSWs(
+          host: firmware,
+          supportedFirmware: metadata.supportedFirmware,
+          expert: false
+        )
+        try firmwareCatalog.requireAvailable(minver: minver, available: available)
+      }
+
       guard let topology else {
         throw NativePlanningError.topologyUnavailable
       }
@@ -899,6 +1033,19 @@
           partitionSizeBytes: topology.macOSPhysicalStoreSizeBytes,
           containerCeilingBytes: topology.macOSContainerCeilingBytes
         )
+      }
+
+      // Never guess stub/version for unmounted non-booted APFS OS containers:
+      // root execution mounts them in `osenum.py`, so guessing could diverge
+      // on `can_resize` and `layout_digest`.
+      for partition in topology.partitions where partition.contentType == "Apple_APFS" {
+        if let container = topology.container(forPhysicalStore: partition.identifier),
+          container.osInstallations.contains(where: { $0.isUnmountedUnverified })
+        {
+          throw NativePlanningError.unverifiedUnmountedOSContainer(
+            partitionIdentifier: partition.identifier
+          )
+        }
       }
 
       let stubSize = firmwareCatalog.stubSizeBytes(
@@ -1200,7 +1347,7 @@
             partitionSizeBytes: partition.sizeBytes,
             totalBytes: container.capacityCeilingBytes,
             freeBytes: container.capacityFreeBytes,
-            preferredMinimumBytes: limits.minimumPreferredSizeBytes
+            limits: limits
           )
           candidates.append(
             EngineInstallCandidate(
@@ -1262,14 +1409,24 @@
       partitionSizeBytes: UInt64,
       totalBytes: UInt64,
       freeBytes: UInt64,
-      preferredMinimumBytes: UInt64
+      limits: APFSResizeLimits
     ) throws -> UInt64 {
+      let preferredMinimumBytes = limits.minimumPreferredSizeBytes
+      let noGuardValid =
+        limits.minimumNoGuardSizeBytes.map {
+          $0 > 0 && $0 <= preferredMinimumBytes && $0 <= totalBytes
+        } ?? true
+      let currentValid = limits.currentSizeBytes.map { $0 == totalBytes } ?? true
+      let containerCurrentValid = limits.containerCurrentSizeBytes.map { $0 == totalBytes } ?? true
       guard totalBytes > 0,
         totalBytes == partitionSizeBytes,
         totalBytes <= diskSizeBytes,
         freeBytes <= totalBytes,
         preferredMinimumBytes > 0,
         preferredMinimumBytes <= totalBytes,
+        noGuardValid,
+        currentValid,
+        containerCurrentValid,
         partAlignmentBytes > 0
       else {
         throw NativePlanningError.inconsistentResizeMetrics("inconsistent macOS resize metrics")

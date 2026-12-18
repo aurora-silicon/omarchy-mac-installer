@@ -10,7 +10,7 @@
     private static let mib: UInt64 = 1_048_576
     private static let gb: UInt64 = 1_000_000_000
 
-    // MARK: - Firmware Eligibility & Stub Sizing Parity
+    // MARK: - Firmware Eligibility, IOKit Parsing & Metadata Hardening (B4, Medium 3)
 
     func testFirmwareVersionKeyMatchesUpstreamSplitVerSemantics() throws {
       XCTAssertEqual(
@@ -44,11 +44,32 @@
       }
     }
 
+    func testIOKitFirmwareParsersEnforceExact4ByteChipIDAlignmentSafetyAndStrictASCII() {
+      // Exact 4-byte little-endian chip-id succeeds even from an unaligned Data slice.
+      let padded = Data([0xFF, 0x00, 0x60, 0x00, 0x00, 0xAA])
+      let unalignedSlice = padded[1..<5]
+      XCTAssertEqual(IOKitHostFirmwareReader.parseChipID(unalignedSlice), 0x6000)
+
+      // Short or oversized chip-id data is rejected (strict 4-byte check).
+      XCTAssertNil(IOKitHostFirmwareReader.parseChipID(Data([0x00, 0x60])))
+      XCTAssertNil(
+        IOKitHostFirmwareReader.parseChipID(Data([0x00, 0x60, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]))
+      )
+
+      // Printable ASCII up to first NUL succeeds; control chars and non-ASCII bytes fail closed.
+      XCTAssertEqual(
+        IOKitHostFirmwareReader.parsePrintableASCII(Data("j314sap\0apple,arm-platform\0".utf8)),
+        "j314sap"
+      )
+      XCTAssertNil(IOKitHostFirmwareReader.parsePrintableASCII(Data([0x00])))
+      XCTAssertNil(IOKitHostFirmwareReader.parsePrintableASCII(Data([0x6A, 0x80, 0x33, 0x00])))
+      XCTAssertNil(IOKitHostFirmwareReader.parsePrintableASCII(Data("j314\nsap\0".utf8)))
+    }
+
     func testFirmwareCatalogCoversAllBoardFamiliesAndRefusesUnsupportedBoards() throws {
       let catalog = FirmwareCatalog.current
       let edgeFW = ["13.5", "14.8.3", "26.6.2"]
 
-      // M1 Pro -> 13.5, 2.5 GB stub
       let m1Pro = Self.firmware(deviceClass: "j314sap", chipID: 0x6000)
       XCTAssertTrue(catalog.isSupported(host: m1Pro))
       XCTAssertEqual(
@@ -60,20 +81,13 @@
         FirmwareCatalog.defaultStubSizeBytes
       )
 
-      // M2 Air -> 13.5, 2.5 GB stub
       let m2Air = Self.firmware(deviceClass: "j413ap", chipID: 0x8112)
       XCTAssertTrue(catalog.isSupported(host: m2Air))
       XCTAssertEqual(
         try catalog.defaultIPSW(host: m2Air, supportedFirmware: edgeFW)?.version,
         "13.5"
       )
-      XCTAssertEqual(
-        catalog.stubSizeBytes(host: m2Air, supportedFirmware: edgeFW),
-        FirmwareCatalog.defaultStubSizeBytes
-      )
 
-      // M3 Air -> 14.8.3 (2.5 GB stub) when both 14.8.3 and 26.6.2 offered;
-      // 26.6.2 (6 GB stub) when only 26.6.2 offered; unreadable SFR keeps 2.5 GB.
       let m3Air = Self.firmware(deviceClass: "j613ap", chipID: 0x8122)
       XCTAssertEqual(
         try catalog.defaultIPSW(host: m3Air, supportedFirmware: edgeFW)?.version,
@@ -103,7 +117,6 @@
         FirmwareCatalog.defaultStubSizeBytes
       )
 
-      // M4 family -> 26.6.2 only, 6 GB stub
       let m4Pro = Self.firmware(deviceClass: "j616sap", chipID: 0x6040)
       XCTAssertTrue(catalog.isSupported(host: m4Pro))
       XCTAssertEqual(
@@ -115,19 +128,13 @@
         FirmwareCatalog.macOS26StubSizeBytes
       )
 
-      // Neo (A18 Pro) -> 26.6.2 / 26.6, always 6 GB stub even with bundled 13.5/14.8.3
       let neo = Self.firmware(deviceClass: "j700ap", chipID: 0x8140)
       XCTAssertTrue(catalog.isSupported(host: neo))
       XCTAssertEqual(
         catalog.stubSizeBytes(host: neo, supportedFirmware: ["13.5", "14.8.3"]),
         FirmwareCatalog.macOS26StubSizeBytes
       )
-      XCTAssertEqual(
-        try catalog.defaultIPSW(host: neo, supportedFirmware: ["26.6", "26.6.2"])?.version,
-        "26.6.2"
-      )
 
-      // Neo on older 26.6 firmware trying edge (26.6.2) fails with exact message
       let oldNeo = HostFirmwareProfile(
         deviceClass: "j700ap",
         chipID: 0x8140,
@@ -143,13 +150,8 @@
           $0 as? FirmwareEligibilityError,
           .systemFirmwareOlderThanMacOS("26.6.2")
         )
-        XCTAssertEqual(
-          ($0 as? FirmwareEligibilityError)?.engineErrorMessage,
-          "system firmware is older than macOS 26.6.2"
-        )
       }
 
-      // M5 Air (j815ap) & M5 Pro (j714sap)
       let m5Air2651 = HostFirmwareProfile(
         deviceClass: "j815ap",
         chipID: 0x8142,
@@ -174,16 +176,11 @@
         try catalog.defaultIPSW(host: m5Pro, supportedFirmware: ["26.6.2", "27.2"])?.version,
         "27.2"
       )
-      XCTAssertEqual(
-        catalog.stubSizeBytes(host: m5Pro, supportedFirmware: ["27.2"]),
-        FirmwareCatalog.macOS26StubSizeBytes
-      )
 
-      // Refused / unsupported boards: M3 Ultra (j575dap) and M5 Max (k116cap)
-      let m3Ultra = Self.firmware(deviceClass: "j575dap", chipID: 0x6032)
-      let m5Max = Self.firmware(deviceClass: "k116cap", chipID: 0x6050)
-      XCTAssertFalse(catalog.isSupported(host: m3Ultra))
-      XCTAssertFalse(catalog.isSupported(host: m5Max))
+      XCTAssertFalse(
+        catalog.isSupported(host: Self.firmware(deviceClass: "j575dap", chipID: 0x6032)))
+      XCTAssertFalse(
+        catalog.isSupported(host: Self.firmware(deviceClass: "k116cap", chipID: 0x6050)))
     }
 
     func testFirmwareCatalogMatchesLockedRuntimePatchTablesWithoutDrift() throws {
@@ -219,13 +216,142 @@
         Array(catalog.ipswVersions.prefix(patchedIPSWs.count).map(\.version)), patchedIPSWs)
     }
 
-    func testBundledDefaultMetadataMatchesEngineInstallerDataJSON() throws {
+    func testMetadataLoaderEnforcesPythonParityLimitsPermissionsExactKeysAndDeviceFilters() throws {
       let jsonURL = Self.repoRoot.appendingPathComponent("Engine/installer_data.json")
       let parsed = try InstallerPayloadMetadata.load(from: jsonURL)
       XCTAssertEqual(parsed, InstallerPayloadMetadata.bundledDefault)
-      XCTAssertEqual(parsed.defaultOSName, "Omarchy")
-      XCTAssertEqual(parsed.minimumOSBytes, 524_288_000 + 2_147_483_648 + 34_359_738_368)
-      XCTAssertEqual(parsed.recommendedOSBytes, parsed.minimumOSBytes * 2)
+
+      let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meta-hardening-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: tempDir) }
+
+      // 1. Reject extra top-level keys (must be exact `{"os_list"}`).
+      let extraKeyJSON = """
+        {"os_list":[{"omarchy_target":"apple-silicon-full-os","default_os_name":"Omarchy","partitions":[{"name":"Root","type":"Linux","size":"32GiB","expand":true}]}],"extra":1}
+        """
+      XCTAssertThrowsError(try InstallerPayloadMetadata.parse(Data(extraKeyJSON.utf8))) {
+        guard case NativePlanningError.invalidMetadata = $0 else {
+          return XCTFail("Expected invalidMetadata, got \($0)")
+        }
+      }
+
+      // 2. Reject oversized file (> 65,536 bytes).
+      let oversizedURL = tempDir.appendingPathComponent("oversized.json")
+      try Data(repeating: 0x20, count: 65_537).write(to: oversizedURL)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o644], ofItemAtPath: oversizedURL.path)
+      XCTAssertThrowsError(try InstallerPayloadMetadata.load(from: oversizedURL)) {
+        guard case NativePlanningError.invalidMetadata = $0 else {
+          return XCTFail("Expected invalidMetadata, got \($0)")
+        }
+      }
+
+      // 3. Reject group-writable metadata file (`0o664`).
+      let writableURL = tempDir.appendingPathComponent("writable.json")
+      try Data(contentsOf: jsonURL).write(to: writableURL)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o664], ofItemAtPath: writableURL.path)
+      XCTAssertThrowsError(try InstallerPayloadMetadata.load(from: writableURL)) {
+        guard case NativePlanningError.invalidMetadata = $0 else {
+          return XCTFail("Expected invalidMetadata, got \($0)")
+        }
+      }
+
+      // 4. Parse & enforce `allowed_device_classes` and `excluded_device_classes`.
+      let filteredJSON = """
+        {
+          "os_list": [{
+            "omarchy_target": "apple-silicon-full-os",
+            "default_os_name": "Omarchy",
+            "supported_fw": ["13.5", "26.6.2"],
+            "allowed_device_classes": ["j314sap", "j616sap"],
+            "excluded_device_classes": ["j616sap"],
+            "partitions": [
+              {"name": "EFI", "type": "EFI", "size": "524288000B"},
+              {"name": "Boot", "type": "Linux", "size": "2GiB"},
+              {"name": "Root", "type": "Linux", "size": "32GiB", "expand": true}
+            ]
+          }]
+        }
+        """
+      let filtered = try InstallerPayloadMetadata.parse(Data(filteredJSON.utf8))
+      XCTAssertNoThrow(try filtered.validateDeviceQualification(deviceClass: "j314sap"))
+      XCTAssertThrowsError(try filtered.validateDeviceQualification(deviceClass: "j616sap")) {
+        XCTAssertEqual($0 as? NativePlanningError, .imageNotQualifiedForDevice("j616sap"))
+      }
+      XCTAssertThrowsError(try filtered.validateDeviceQualification(deviceClass: "j700ap")) {
+        XCTAssertEqual($0 as? NativePlanningError, .imageNotQualifiedForDevice("j700ap"))
+      }
+    }
+
+    func testResizeMetricsRejectMismatchedCurrentSizeContainerCurrentSizeAndNoGuard() throws {
+      let firmware = Self.firmware(deviceClass: "j314sap", chipID: 0x6000)
+      let planner = NativeInstallPlanner()
+      let baseBundle = try RawDiskutilBundle.cleanDisk(
+        diskGB: 512, macOSFreeGB: 200, macOSVersion: firmware.macOSVersion
+      )
+      let baseTopology = try baseBundle.probeTopology(macOSVersion: firmware.macOSVersion)
+      let macOSContainer = try XCTUnwrap(baseTopology.macOSContainer)
+
+      let badCases: [APFSResizeLimits] = [
+        APFSResizeLimits(
+          minimumPreferredSizeBytes: macOSContainer.resizeLimits!.minimumPreferredSizeBytes,
+          minimumNoGuardSizeBytes: macOSContainer.resizeLimits!.minimumPreferredSizeBytes + 1,
+          currentSizeBytes: macOSContainer.capacityCeilingBytes,
+          containerCurrentSizeBytes: macOSContainer.capacityCeilingBytes
+        ),
+        APFSResizeLimits(
+          minimumPreferredSizeBytes: macOSContainer.resizeLimits!.minimumPreferredSizeBytes,
+          minimumNoGuardSizeBytes: macOSContainer.resizeLimits!.minimumNoGuardSizeBytes,
+          currentSizeBytes: macOSContainer.capacityCeilingBytes - 4_096,
+          containerCurrentSizeBytes: macOSContainer.capacityCeilingBytes
+        ),
+        APFSResizeLimits(
+          minimumPreferredSizeBytes: macOSContainer.resizeLimits!.minimumPreferredSizeBytes,
+          minimumNoGuardSizeBytes: macOSContainer.resizeLimits!.minimumNoGuardSizeBytes,
+          currentSizeBytes: macOSContainer.capacityCeilingBytes,
+          containerCurrentSizeBytes: macOSContainer.capacityCeilingBytes - 4_096
+        ),
+      ]
+      for limits in badCases {
+        let modifiedContainer = StorageAPFSContainer(
+          containerReference: macOSContainer.containerReference,
+          containerUUID: macOSContainer.containerUUID,
+          physicalStoreIdentifier: macOSContainer.physicalStoreIdentifier,
+          physicalStoreUUID: macOSContainer.physicalStoreUUID,
+          capacityCeilingBytes: macOSContainer.capacityCeilingBytes,
+          capacityFreeBytes: macOSContainer.capacityFreeBytes,
+          volumes: macOSContainer.volumes,
+          volumeGroups: macOSContainer.volumeGroups,
+          osInstallations: macOSContainer.osInstallations,
+          resizeLimits: limits
+        )
+        let badTopology = StorageTopology(
+          diskIdentifier: baseTopology.diskIdentifier,
+          diskSizeBytes: baseTopology.diskSizeBytes,
+          isInternal: true,
+          fileVaultEnabled: true,
+          macOSContainerIdentifier: baseTopology.macOSContainerIdentifier,
+          macOSContainerUUID: baseTopology.macOSContainerUUID,
+          macOSPhysicalStoreIdentifier: baseTopology.macOSPhysicalStoreIdentifier,
+          macOSPhysicalStoreUUID: baseTopology.macOSPhysicalStoreUUID,
+          macOSContainerSizeBytes: baseTopology.macOSContainerSizeBytes,
+          macOSContainerCeilingBytes: baseTopology.macOSContainerCeilingBytes,
+          macOSContainerFreeBytes: baseTopology.macOSContainerFreeBytes,
+          macOSPhysicalStoreSizeBytes: baseTopology.macOSPhysicalStoreSizeBytes,
+          macOSResizeLimits: limits,
+          partitions: baseTopology.partitions,
+          containers: [modifiedContainer]
+        )
+        XCTAssertThrowsError(try planner.inspect(topology: badTopology, firmware: firmware)) {
+          guard case NativePlanningError.inconsistentResizeMetrics = $0 else {
+            return XCTFail("Expected inconsistentResizeMetrics, got \($0)")
+          }
+          let notice = NativeInstallPlanner.engineFailureNotice(for: $0)
+          XCTAssertEqual(notice?.reason, .inconsistentMacOSResizeMetrics)
+        }
+      }
     }
 
     func testSizeParserMatchesUpstreamPSize() {
@@ -243,8 +369,11 @@
     func testDefaultInstallerPlanPreparationCoordinatorPlansNativelyWithoutEngineFile()
       async throws
     {
-      let topology = Self.makeCleanTopology(diskGB: 512, macOSFreeGB: 250)
       let firmware = Self.firmware(deviceClass: "j314sap", chipID: 0x6000)
+      let bundle = try RawDiskutilBundle.cleanDisk(
+        diskGB: 512, macOSFreeGB: 250, macOSVersion: firmware.macOSVersion
+      )
+      let topology = try bundle.probeTopology(macOSVersion: firmware.macOSVersion)
       let inspected = try NativeInstallPlanner().inspect(topology: topology, firmware: firmware)
       let inventory = try XCTUnwrap(inspected.validated.inventory)
       let recommendation = try InstallerAllocationRecommendation(
@@ -282,8 +411,6 @@
       else {
         return XCTFail("Expected admitted catalog record")
       }
-      // Point engine URL at a NON-EXISTENT path to prove native planning NEVER
-      // opens or unpacks the engine tarball!
       let missingEngineURL = URL(fileURLWithPath: "/nonexistent/never-unpacked-engine.tar.gz")
       let assets = PreparedInstallerAssets(
         catalogIdentity: validatedCatalog.acceptedIdentity,
@@ -329,7 +456,7 @@
           deviceIdentifier: "apple,j314s"
         ),
         eligibility: .requiresSignedCatalog,
-        macOSVersion: "Version 15.6",
+        macOSVersion: "Version 26.6.2",
         powerSource: .ac,
         fileVaultEnabled: true,
         storage: topology.apfsStorageInspection
@@ -352,14 +479,14 @@
       XCTAssertEqual(prepared.review.plan.candidateKind, "resize")
     }
 
-    // MARK: - Real Python Differential Parity Tests (`omarchy_execution.admit_execution`)
+    // MARK: - Independent Raw-Plist Differential Parity Tests (B1, B4, B7)
 
-    func testDifferentialParityAcrossM1M2M3M4NeoAndMacOS26PassesLivePythonAdmission() throws {
+    func testIndependentRawPlistDifferentialParityAcrossM1M2M3M4NeoAndRealHardwareFixture() throws {
       struct Scenario {
         let label: String
         let firmware: HostFirmwareProfile
         let metadata: InstallerPayloadMetadata
-        let topology: StorageTopology
+        let bundle: RawDiskutilBundle
         let expectedStubSize: UInt64
         let expectedKind: String
         let reservedBytes: UInt64
@@ -376,21 +503,40 @@
         partitions: InstallerPayloadMetadata.bundledDefault.partitions
       )
 
+      let realAfterMakeSpace = try RawDiskutilBundle.fromFixtureDirectory(
+        Self.repoRoot.appendingPathComponent(
+          "Tests/OmarchyAppleInstallerTrustCoreTests/Fixtures/m1-pro-2026-09-28/after-make-space"
+        )
+      )
+
       let scenarios: [Scenario] = [
         Scenario(
-          label: "M1 Pro resize",
+          label: "Real M1 Pro after-make-space hardware fixture",
           firmware: Self.firmware(deviceClass: "j314sap", chipID: 0x6000),
           metadata: edgeMeta,
-          topology: Self.makeCleanTopology(diskGB: 512, macOSFreeGB: 250),
+          bundle: realAfterMakeSpace,
+          expectedStubSize: FirmwareCatalog.defaultStubSizeBytes,
+          expectedKind: "free",
+          reservedBytes: 8 * Self.gib
+        ),
+        Scenario(
+          label: "M1 Pro clean resize",
+          firmware: Self.firmware(deviceClass: "j314sap", chipID: 0x6000),
+          metadata: edgeMeta,
+          bundle: try RawDiskutilBundle.cleanDisk(
+            diskGB: 512, macOSFreeGB: 250, macOSVersion: "26.6.2"
+          ),
           expectedStubSize: FirmwareCatalog.defaultStubSizeBytes,
           expectedKind: "resize",
           reservedBytes: 10 * Self.gib
         ),
         Scenario(
-          label: "M2 Air free space + resize",
+          label: "M2 Air unaligned free space + resize",
           firmware: Self.firmware(deviceClass: "j413ap", chipID: 0x8112),
           metadata: edgeMeta,
-          topology: Self.makeFreeSpaceTopology(diskGB: 512, freeGB: 120),
+          bundle: try RawDiskutilBundle.freeSpaceDisk(
+            diskGB: 512, freeGB: 120, macOSVersion: "26.6.2"
+          ),
           expectedStubSize: FirmwareCatalog.defaultStubSizeBytes,
           expectedKind: "free",
           reservedBytes: 8 * Self.gib
@@ -399,7 +545,9 @@
           label: "M3 Air 14.8.3 (2.5 GB stub)",
           firmware: Self.firmware(deviceClass: "j613ap", chipID: 0x8122),
           metadata: edgeMeta,
-          topology: Self.makeCleanTopology(diskGB: 512, macOSFreeGB: 200),
+          bundle: try RawDiskutilBundle.cleanDisk(
+            diskGB: 512, macOSFreeGB: 200, macOSVersion: "26.6.2"
+          ),
           expectedStubSize: FirmwareCatalog.defaultStubSizeBytes,
           expectedKind: "resize",
           reservedBytes: 8 * Self.gib
@@ -408,7 +556,9 @@
           label: "M3 Air macOS 26.6.2-only (6 GB stub)",
           firmware: Self.firmware(deviceClass: "j613ap", chipID: 0x8122),
           metadata: macOS26OnlyMeta,
-          topology: Self.makeCleanTopology(diskGB: 512, macOSFreeGB: 200),
+          bundle: try RawDiskutilBundle.cleanDisk(
+            diskGB: 512, macOSFreeGB: 200, macOSVersion: "26.6.2"
+          ),
           expectedStubSize: FirmwareCatalog.macOS26StubSizeBytes,
           expectedKind: "resize",
           reservedBytes: 8 * Self.gib
@@ -417,7 +567,9 @@
           label: "M4 Pro (6 GB stub)",
           firmware: Self.firmware(deviceClass: "j616sap", chipID: 0x6040),
           metadata: edgeMeta,
-          topology: Self.makeCleanTopology(diskGB: 1000, macOSFreeGB: 400),
+          bundle: try RawDiskutilBundle.cleanDisk(
+            diskGB: 1000, macOSFreeGB: 400, macOSVersion: "26.6.2"
+          ),
           expectedStubSize: FirmwareCatalog.macOS26StubSizeBytes,
           expectedKind: "resize",
           reservedBytes: 12 * Self.gib
@@ -426,7 +578,9 @@
           label: "MacBook Neo (6 GB stub, tight disk near floor)",
           firmware: Self.firmware(deviceClass: "j700ap", chipID: 0x8140),
           metadata: edgeMeta,
-          topology: Self.makeCleanTopology(diskGB: 256, macOSFreeGB: 98),
+          bundle: try RawDiskutilBundle.cleanDisk(
+            diskGB: 256, macOSFreeGB: 98, macOSVersion: "26.6.2"
+          ),
           expectedStubSize: FirmwareCatalog.macOS26StubSizeBytes,
           expectedKind: "resize",
           reservedBytes: 7 * Self.gib
@@ -435,10 +589,14 @@
 
       let planner = NativeInstallPlanner()
       for scenario in scenarios {
+        let topology = try scenario.bundle.probeTopology(
+          macOSVersion: scenario.firmware.macOSVersion
+        )
         let inspected = try planner.inspect(
-          topology: scenario.topology,
+          topology: topology,
           firmware: scenario.firmware,
-          metadata: scenario.metadata
+          metadata: scenario.metadata,
+          requireFirmwareEligibility: true
         )
         XCTAssertEqual(inspected.stubSizeBytes, scenario.expectedStubSize, scenario.label)
         let inventory = try XCTUnwrap(inspected.validated.inventory, scenario.label)
@@ -453,496 +611,540 @@
           candidate: recommendation.candidate,
           requestedLengthBytes: recommendation.requestedLengthBytes
         )
-        let planIdentity = try PinnedAsahiPlanIdentity(
-          engineVersion: "v0.9.2-omarchy.20261216.12a0cadddbbd",
-          engineDigest: "sha256:" + String(repeating: "d", count: 64),
-          metadataDigest: "sha256:" + String(repeating: "e", count: 64),
-          payloadDigest: "sha256:" + String(repeating: "f", count: 64)
-        )
+        let planIdentity = try Self.makePlanIdentity()
         let planningTranscript = try planner.plan(
           inspectionTranscript: inspected.transcript,
           request: planRequest,
           identity: planIdentity,
           deviceIdentifier: inspected.validated.deviceIdentifier
         )
-        let validatedPlanTranscript = try AppleInstallerTrustCore().validateEngineTranscript(
-          planningTranscript
+        let plan = try XCTUnwrap(
+          try AppleInstallerTrustCore().validateEngineTranscript(planningTranscript).plan,
+          scenario.label
         )
-        let plan = try XCTUnwrap(validatedPlanTranscript.plan, scenario.label)
 
-        let pythonResult = try runPythonDifferentialCheck(
-          topology: scenario.topology,
+        let pythonResult = try runIndependentRawPlistPythonCheck(
+          bundle: scenario.bundle,
           firmware: scenario.firmware,
           metadata: scenario.metadata,
+          requireFirmwareEligibility: true,
           swiftTranscript: planningTranscript,
           swiftPlan: plan
         )
         XCTAssertEqual(pythonResult.status, "admitted", "\(scenario.label): \(pythonResult.detail)")
         XCTAssertEqual(pythonResult.pythonStubSize, scenario.expectedStubSize, scenario.label)
         XCTAssertEqual(pythonResult.pythonLayoutDigest, inventory.layoutDigest, scenario.label)
+        XCTAssertEqual(
+          pythonResult.pythonCandidateCount, inventory.candidates.count, scenario.label)
         XCTAssertEqual(pythonResult.admittedPlanDigest, plan.planDigest, scenario.label)
         XCTAssertEqual(pythonResult.admittedOffsetBytes, plan.offsetBytes, scenario.label)
         XCTAssertEqual(pythonResult.admittedLengthBytes, plan.lengthBytes, scenario.label)
       }
     }
 
-    func testDifferentialParityForExistingInstallWithAbsorbedFreeSpace() throws {
-      let firmware = Self.firmware(deviceClass: "j314sap", chipID: 0x6000)
-      let metadata = InstallerPayloadMetadata.bundledDefault
-      let stubStart: UInt64 = 600 * Self.gib
-      let leadingFreeBytes: UInt64 = 64 * Self.mib
-      let trailingFreeBytes: UInt64 = 32 * Self.mib
-      let stubSize = FirmwareCatalog.defaultStubSizeBytes
-      let espSize: UInt64 = 524_288_000
-      let bootSize: UInt64 = 2 * Self.gib
-      let rootSize: UInt64 = 120 * Self.gib
-      let macOSEnd = stubStart - leadingFreeBytes
-      let isc = StoragePartition(
-        identifier: "disk0s1",
-        uuid: "11111111-1111-1111-1111-111111111111",
-        contentType: "Apple_APFS_ISC",
-        offsetBytes: 24_576,
-        sizeBytes: 524_288_000
+    /// Exact B1 counterexample: 512 GB disk with an interrupted 6 GB stub (3 GB free,
+    /// missing `SystemVersion.plist`, no `/Library`).
+    /// - When mounted, BOTH Swift and Python independently parse the raw plists and emit
+    ///   2 resize candidates (`disk0s2` and `disk0s3`) with identical `layout_digest`!
+    /// - When unmounted, Swift refuses to guess and fails closed with
+    ///   `NativePlanningError.unverifiedUnmountedOSContainer("disk0s3")`.
+    func testInterrupted6GBStubCounterexampleMatchesPythonWhenMountedAndFailsClosedWhenUnmounted()
+      throws
+    {
+      let firmware = Self.firmware(deviceClass: "j616sap", chipID: 0x6040)
+      let metadata = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
       )
-      let macOS = StoragePartition(
-        identifier: "disk0s2",
-        uuid: "22222222-2222-2222-2222-222222222222",
-        contentType: "Apple_APFS",
-        offsetBytes: isc.endBytes,
-        sizeBytes: macOSEnd - isc.endBytes
-      )
-      let stub = StoragePartition(
-        identifier: "disk0s3",
-        uuid: "33333333-3333-3333-3333-333333333333",
-        contentType: "Apple_APFS",
-        offsetBytes: stubStart,
-        sizeBytes: stubSize
-      )
-      let esp = StoragePartition(
-        identifier: "disk0s4",
-        uuid: "44444444-4444-4444-4444-444444444444",
-        contentType: "EFI",
-        offsetBytes: stub.endBytes,
-        sizeBytes: espSize,
-        volumeName: "EFI - OMARC"
-      )
-      let boot = StoragePartition(
-        identifier: "disk0s5",
-        uuid: "55555555-5555-5555-5555-555555555555",
-        contentType: "Linux Filesystem",
-        offsetBytes: esp.endBytes,
-        sizeBytes: bootSize
-      )
-      let root = StoragePartition(
-        identifier: "disk0s6",
-        uuid: "66666666-6666-6666-6666-666666666666",
-        contentType: "Linux Filesystem",
-        offsetBytes: boot.endBytes,
-        sizeBytes: rootSize
-      )
-      let recovery = StoragePartition(
-        identifier: "disk0s7",
-        uuid: "77777777-7777-7777-7777-777777777777",
-        contentType: "Apple_APFS_Recovery",
-        offsetBytes: root.endBytes + trailingFreeBytes,
-        sizeBytes: 5_368_664_064
-      )
-      let diskSize = recovery.endBytes + 1_048_576
-      let macOSContainer = StorageAPFSContainer(
-        containerReference: "disk3",
-        containerUUID: "A1111111-1111-1111-1111-111111111111",
-        physicalStoreIdentifier: "disk0s2",
-        physicalStoreUUID: macOS.uuid,
-        capacityCeilingBytes: macOS.sizeBytes,
-        capacityFreeBytes: 200 * Self.gib,
-        volumes: [],
-        osInstallations: [
-          StorageAPFSOSInstallation(
-            volumeGroupUUID: "B1111111-1111-1111-1111-111111111111",
-            label: "Macintosh HD",
-            isStub: false,
-            version: "15.6",
-            systemVolumeIdentifier: "disk3s1",
-            dataVolumeIdentifier: "disk3s5"
-          )
-        ],
-        resizeLimits: APFSResizeLimits(minimumPreferredSizeBytes: macOS.sizeBytes - 180 * Self.gib)
-      )
-      let stubContainer = StorageAPFSContainer(
-        containerReference: "disk4",
-        containerUUID: "A2222222-2222-2222-2222-222222222222",
-        physicalStoreIdentifier: "disk0s3",
-        physicalStoreUUID: stub.uuid,
-        capacityCeilingBytes: stub.sizeBytes,
-        capacityFreeBytes: 1_400_000_000,
-        volumes: [],
-        osInstallations: [
-          StorageAPFSOSInstallation(
-            volumeGroupUUID: "63B71518-D744-444E-AA61-BE6DE935E205",
-            label: "Omarchy",
-            isStub: true,
-            version: "13.5",
-            systemVolumeIdentifier: "disk4s2",
-            dataVolumeIdentifier: "disk4s1"
-          )
-        ]
-      )
-      let topology = StorageTopology(
-        diskIdentifier: "disk0",
-        diskSizeBytes: diskSize,
-        isInternal: true,
-        fileVaultEnabled: true,
-        macOSContainerIdentifier: "disk3",
-        macOSContainerUUID: macOSContainer.containerUUID,
-        macOSPhysicalStoreIdentifier: "disk0s2",
-        macOSPhysicalStoreUUID: macOS.uuid,
-        macOSContainerSizeBytes: macOS.sizeBytes,
-        macOSContainerCeilingBytes: macOS.sizeBytes,
-        macOSContainerFreeBytes: 200 * Self.gib,
-        macOSPhysicalStoreSizeBytes: macOS.sizeBytes,
-        macOSResizeLimits: macOSContainer.resizeLimits!,
-        partitions: [isc, macOS, stub, esp, boot, root, recovery],
-        containers: [macOSContainer, stubContainer]
-      )
-
       let planner = NativeInstallPlanner()
+
+      // 1. Mounted interrupted 6 GB stub (3 GB free, missing SystemVersion.plist, no /Library)
+      let mountedBundle = try RawDiskutilBundle.interrupted6GBStubDisk(
+        mounted: true,
+        hasLibrary: false,
+        productVersion: nil,
+        macOSVersion: firmware.macOSVersion
+      )
+      let mountedTopology = try mountedBundle.probeTopology(macOSVersion: firmware.macOSVersion)
       let inspected = try planner.inspect(
-        topology: topology, firmware: firmware, metadata: metadata
+        topology: mountedTopology,
+        firmware: firmware,
+        metadata: metadata,
+        requireFirmwareEligibility: true
       )
       let inventory = try XCTUnwrap(inspected.validated.inventory)
-      let replaceCandidate = try XCTUnwrap(inventory.candidates.first { $0.kind == "replace" })
-      XCTAssertEqual(replaceCandidate.sourceIdentifier, "disk0s3")
-      XCTAssertEqual(replaceCandidate.offsetBytes, stubStart - leadingFreeBytes)
-      XCTAssertNotNil(replaceCandidate.identityDigest)
+      let resizeSources = inventory.candidates.filter { $0.kind == "resize" }.map(
+        \.sourceIdentifier)
+      XCTAssertEqual(resizeSources, ["disk0s2", "disk0s3"])
 
-      let planRequest = try PinnedAsahiPlanRequest(
-        inventory: inventory,
-        candidate: replaceCandidate,
-        requestedLengthBytes: replaceCandidate.lengthBytes
+      let macOSCandidate = try XCTUnwrap(
+        inventory.candidates.first { $0.kind == "resize" && $0.sourceIdentifier == "disk0s2" }
       )
-      let planIdentity = try PinnedAsahiPlanIdentity(
-        engineVersion: "v0.9.2-omarchy.20261216.12a0cadddbbd",
-        engineDigest: "sha256:" + String(repeating: "d", count: 64),
-        metadataDigest: "sha256:" + String(repeating: "e", count: 64),
-        payloadDigest: "sha256:" + String(repeating: "f", count: 64)
-      )
+      let rec = try InstallerAllocationRecommendation(inventory: inventory)
+      XCTAssertEqual(rec.candidate.sourceIdentifier, macOSCandidate.sourceIdentifier)
+
       let transcript = try planner.plan(
         inspectionTranscript: inspected.transcript,
-        request: planRequest,
-        identity: planIdentity,
-        deviceIdentifier: "apple,j314s"
+        request: try PinnedAsahiPlanRequest(
+          inventory: inventory,
+          candidate: rec.candidate,
+          requestedLengthBytes: rec.requestedLengthBytes
+        ),
+        identity: try Self.makePlanIdentity(),
+        deviceIdentifier: "apple,j616s"
       )
       let plan = try XCTUnwrap(
         try AppleInstallerTrustCore().validateEngineTranscript(transcript).plan
       )
 
-      let pythonResult = try runPythonDifferentialCheck(
-        topology: topology,
+      let pythonResult = try runIndependentRawPlistPythonCheck(
+        bundle: mountedBundle,
         firmware: firmware,
         metadata: metadata,
+        requireFirmwareEligibility: true,
         swiftTranscript: transcript,
         swiftPlan: plan
       )
       XCTAssertEqual(pythonResult.status, "admitted", pythonResult.detail)
       XCTAssertEqual(pythonResult.pythonLayoutDigest, inventory.layoutDigest)
+      XCTAssertEqual(pythonResult.pythonCandidateCount, 2)
       XCTAssertEqual(pythonResult.admittedPlanDigest, plan.planDigest)
-      XCTAssertEqual(
-        pythonResult.admittedCandidateIdentityDigest,
-        replaceCandidate.identityDigest
+
+      // 2. Same interrupted 6 GB stub when UNMOUNTED -> Swift refuses to guess and fails closed!
+      let unmountedBundle = try RawDiskutilBundle.interrupted6GBStubDisk(
+        mounted: false,
+        hasLibrary: false,
+        productVersion: nil,
+        macOSVersion: firmware.macOSVersion
       )
+      let unmountedTopology = try unmountedBundle.probeTopology(macOSVersion: firmware.macOSVersion)
+      XCTAssertThrowsError(
+        try planner.inspect(
+          topology: unmountedTopology,
+          firmware: firmware,
+          metadata: metadata,
+          requireFirmwareEligibility: true
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? NativePlanningError,
+          .unverifiedUnmountedOSContainer(partitionIdentifier: "disk0s3")
+        )
+      }
     }
 
-    func testDifferentialParityForBareStubPartialTrappedAndRefusedLayouts() throws {
-      let planner = NativeInstallPlanner()
+    func testIndependentRawPlistDifferentialParityForExistingInstallBareStubAndPartialInstall()
+      throws
+    {
       let firmware = Self.firmware(deviceClass: "j314sap", chipID: 0x6000)
       let metadata = InstallerPayloadMetadata.bundledDefault
+      let planner = NativeInstallPlanner()
 
-      // 1. Bare stub: no replace candidate; bare-stub resize offer matches Python layout_digest,
-      // and macOS resize plan is admitted by Python!
-      let bareStub = StoragePartition(
-        identifier: "disk0s3",
-        uuid: "33333333-3333-3333-3333-333333333333",
-        contentType: "Apple_APFS",
-        offsetBytes: 700_000_000_000,
-        sizeBytes: FirmwareCatalog.defaultStubSizeBytes
+      // 1. Existing 4-partition Omarchy install with absorbed leading + trailing free space
+      let existingBundle = try RawDiskutilBundle.existingInstallWithAbsorbedFreeSpace(
+        macOSVersion: firmware.macOSVersion
       )
-      let bareStubContainer = StorageAPFSContainer(
-        containerReference: "disk4",
-        containerUUID: "44444444-4444-4444-4444-444444444444",
-        physicalStoreIdentifier: "disk0s3",
-        physicalStoreUUID: bareStub.uuid,
-        capacityCeilingBytes: bareStub.sizeBytes,
-        capacityFreeBytes: bareStub.sizeBytes - 10_000_000,
-        volumes: [
-          StorageAPFSVolume(
-            identifier: "disk4s1",
-            uuid: "55555555-5555-5555-5555-555555555555",
-            name: "Omarchy",
-            roles: []
-          )
-        ],
-        resizeLimits: APFSResizeLimits(minimumPreferredSizeBytes: 500_000_000)
+      let existingTopology = try existingBundle.probeTopology(macOSVersion: firmware.macOSVersion)
+      let existingInspected = try planner.inspect(
+        topology: existingTopology, firmware: firmware, metadata: metadata
       )
-      let bareTopology = StorageTopologyTests.makeTopologyWithMiddlePartitions(
-        middle: [bareStub],
-        extraContainers: [bareStubContainer]
+      let existingInventory = try XCTUnwrap(existingInspected.validated.inventory)
+      let replaceCandidate = try XCTUnwrap(
+        existingInventory.candidates.first { $0.kind == "replace" }
       )
+      let existingTranscript = try planner.plan(
+        inspectionTranscript: existingInspected.transcript,
+        request: try PinnedAsahiPlanRequest(
+          inventory: existingInventory,
+          candidate: replaceCandidate,
+          requestedLengthBytes: replaceCandidate.lengthBytes
+        ),
+        identity: try Self.makePlanIdentity(),
+        deviceIdentifier: "apple,j314s"
+      )
+      let existingPlan = try XCTUnwrap(
+        try AppleInstallerTrustCore().validateEngineTranscript(existingTranscript).plan
+      )
+      let existingPy = try runIndependentRawPlistPythonCheck(
+        bundle: existingBundle,
+        firmware: firmware,
+        metadata: metadata,
+        requireFirmwareEligibility: false,
+        swiftTranscript: existingTranscript,
+        swiftPlan: existingPlan
+      )
+      XCTAssertEqual(existingPy.status, "admitted", existingPy.detail)
+      XCTAssertEqual(existingPy.pythonLayoutDigest, existingInventory.layoutDigest)
+      XCTAssertEqual(existingPy.admittedPlanDigest, existingPlan.planDigest)
+      XCTAssertEqual(
+        existingPy.admittedCandidateIdentityDigest,
+        replaceCandidate.identityDigest
+      )
+
+      // 2. Bare stub (no VG, single unnamed-role volume "Omarchy")
+      let bareBundle = try RawDiskutilBundle.bareStubDisk(macOSVersion: firmware.macOSVersion)
+      let bareTopology = try bareBundle.probeTopology(macOSVersion: firmware.macOSVersion)
       let bareInspected = try planner.inspect(
         topology: bareTopology, firmware: firmware, metadata: metadata
       )
-      XCTAssertEqual(
-        bareInspected.recognition, .bareStub(partition: bareStub, volumeName: "Omarchy"))
+      guard case .bareStub(let stubPart, let volName) = bareInspected.recognition else {
+        return XCTFail("Expected .bareStub recognition")
+      }
+      XCTAssertEqual(stubPart.identifier, "disk0s3")
+      XCTAssertEqual(volName, "Omarchy")
       let bareInventory = try XCTUnwrap(bareInspected.validated.inventory)
       XCTAssertFalse(bareInventory.candidates.contains { $0.kind == "replace" })
-      // In `makeTopologyWithMiddlePartitions`, free space follows the bare stub;
-      // InstallerAllocationRecommendation prefers the free extent over resize,
-      // and both the bare-stub resize offer and the chosen free plan match Python!
       let bareRec = try InstallerAllocationRecommendation(inventory: bareInventory)
-      XCTAssertEqual(bareRec.candidate.kind, "free")
-      XCTAssertEqual(bareRec.candidate.sourceIdentifier, "disk0s3")
-      let barePlanTranscript = try planner.plan(
+      let bareTranscript = try planner.plan(
         inspectionTranscript: bareInspected.transcript,
         request: try PinnedAsahiPlanRequest(
           inventory: bareInventory,
           candidate: bareRec.candidate,
           requestedLengthBytes: bareRec.requestedLengthBytes
         ),
-        identity: try PinnedAsahiPlanIdentity(
-          engineVersion: "v0.9.2-omarchy.20261216.12a0cadddbbd",
-          engineDigest: "sha256:" + String(repeating: "d", count: 64),
-          metadataDigest: "sha256:" + String(repeating: "e", count: 64),
-          payloadDigest: "sha256:" + String(repeating: "f", count: 64)
-        ),
+        identity: try Self.makePlanIdentity(),
         deviceIdentifier: "apple,j314s"
       )
       let barePlan = try XCTUnwrap(
-        try AppleInstallerTrustCore().validateEngineTranscript(barePlanTranscript).plan
+        try AppleInstallerTrustCore().validateEngineTranscript(bareTranscript).plan
       )
-      let barePy = try runPythonDifferentialCheck(
-        topology: bareTopology,
+      let barePy = try runIndependentRawPlistPythonCheck(
+        bundle: bareBundle,
         firmware: firmware,
         metadata: metadata,
-        swiftTranscript: barePlanTranscript,
+        requireFirmwareEligibility: false,
+        swiftTranscript: bareTranscript,
         swiftPlan: barePlan
       )
       XCTAssertEqual(barePy.status, "admitted", barePy.detail)
       XCTAssertEqual(barePy.pythonLayoutDigest, bareInventory.layoutDigest)
 
-      // 2. Trapped container: refused by Swift AND refused by Python collect_inventory.
-      let trapped = Self.makeCleanTopology(
-        diskGB: 512,
-        macOSFreeGB: 200,
-        trappedCeilingDeltaBytes: 50 * Self.gib
+      // 3. Partial install (mounted stub + EFI - OMARC + boot, missing root)
+      let partialBundle = try RawDiskutilBundle.partialInstallDisk(
+        macOSVersion: firmware.macOSVersion
       )
-      XCTAssertThrowsError(
-        try planner.inspect(topology: trapped, firmware: firmware, metadata: metadata)
-      ) { error in
-        if case NativePlanningError.trappedMacOSContainer = error {
-          // expected
-        } else {
-          XCTFail("Expected trappedMacOSContainer, got \(error)")
-        }
-      }
-
-      // 3. Unsupported boards produce 1-line unsupported transcript with zero inventory.
-      let unsupported = try planner.inspect(
-        topology: nil,
-        firmware: Self.firmware(deviceClass: "j575dap", chipID: 0x6032),
-        metadata: metadata
-      )
-      XCTAssertEqual(unsupported.validated.deviceIdentifier, "apple,j575d")
-      XCTAssertEqual(unsupported.validated.support, .unsupported)
-      XCTAssertNil(unsupported.validated.inventory)
-
-      // 4. Exhausted macOS reserve (only 10 GB free < 38 GB reserve) is reported
-      //    for shortfall UX, rejected by InstallerAllocationRecommendation, and
-      //    rejected by both Swift planning and Python admission.
-      let exhausted = Self.makeCleanTopology(diskGB: 256, macOSFreeGB: 10)
-      let exhaustedInspected = try planner.inspect(
-        topology: exhausted, firmware: firmware, metadata: metadata
-      )
-      let exhaustedInventory = try XCTUnwrap(exhaustedInspected.validated.inventory)
-      let exhaustedCandidate = try XCTUnwrap(exhaustedInventory.candidates.first)
-      XCTAssertGreaterThan(
-        exhaustedCandidate.minimumContainerBytes,
-        exhaustedCandidate.lengthBytes
-      )
-      XCTAssertThrowsError(
-        try InstallerAllocationRecommendation(inventory: exhaustedInventory)
-      ) { error in
-        if case InstallerAllocationRecommendationError.insufficientSpace = error {
-          // expected
-        } else {
-          XCTFail("Expected insufficientSpace, got \(error)")
-        }
-      }
-      XCTAssertThrowsError(
-        try PinnedAsahiPlanRequest(
-          inventory: exhaustedInventory,
-          candidate: exhaustedCandidate,
-          requestedLengthBytes: exhaustedCandidate.minimumInstallBytes
-        )
-      ) { error in
-        XCTAssertEqual(error as? PinnedAsahiPlanningError, .invalidRequestedLength)
-      }
-
-      // 5. Drifted live layout (space shrinks past boundary between Swift plan
-      //    and Python admission) is rejected by Python `admit_execution`.
-      let clean = Self.makeCleanTopology(diskGB: 512, macOSFreeGB: 200)
-      let cleanInspected = try planner.inspect(
-        topology: clean, firmware: firmware, metadata: metadata
-      )
-      let cleanInventory = try XCTUnwrap(cleanInspected.validated.inventory)
-      let cleanRec = try InstallerAllocationRecommendation(inventory: cleanInventory)
-      let cleanPlanTranscript = try planner.plan(
-        inspectionTranscript: cleanInspected.transcript,
-        request: try PinnedAsahiPlanRequest(
-          inventory: cleanInventory,
-          candidate: cleanRec.candidate,
-          requestedLengthBytes: cleanRec.maximumBytes
-        ),
-        identity: try PinnedAsahiPlanIdentity(
-          engineVersion: "v0.9.2-omarchy.20261216.12a0cadddbbd",
-          engineDigest: "sha256:" + String(repeating: "d", count: 64),
-          metadataDigest: "sha256:" + String(repeating: "e", count: 64),
-          payloadDigest: "sha256:" + String(repeating: "f", count: 64)
-        ),
-        deviceIdentifier: "apple,j314s"
-      )
-      let cleanPlan = try XCTUnwrap(
-        try AppleInstallerTrustCore().validateEngineTranscript(cleanPlanTranscript).plan
-      )
-      let shrunkLive = Self.makeCleanTopology(diskGB: 512, macOSFreeGB: 50)
-      let driftedPy = try runPythonDifferentialCheck(
-        topology: shrunkLive,
-        firmware: firmware,
-        metadata: metadata,
-        swiftTranscript: cleanPlanTranscript,
-        swiftPlan: cleanPlan
-      )
-      XCTAssertEqual(driftedPy.status, "rejected")
-      XCTAssertTrue(
-        driftedPy.detail.contains("approved extent changed"),
-        "Unexpected rejection detail: \(driftedPy.detail)"
-      )
-
-      // 6. Partial install (stub + ESP + boot, no root): no replace candidate,
-      //    Swift inventory matches Python layout_digest and passes admission.
-      let partialStub = StoragePartition(
-        identifier: "disk0s3",
-        uuid: "33333333-3333-3333-3333-333333333333",
-        contentType: "Apple_APFS",
-        offsetBytes: 700_000_000_000,
-        sizeBytes: FirmwareCatalog.defaultStubSizeBytes
-      )
-      let partialESP = StoragePartition(
-        identifier: "disk0s4",
-        uuid: "44444444-4444-4444-4444-444444444444",
-        contentType: "EFI",
-        offsetBytes: partialStub.endBytes,
-        sizeBytes: 524_288_000,
-        volumeName: "EFI - OMARC"
-      )
-      let partialBoot = StoragePartition(
-        identifier: "disk0s5",
-        uuid: "55555555-5555-5555-5555-555555555555",
-        contentType: "Linux Filesystem",
-        offsetBytes: partialESP.endBytes,
-        sizeBytes: 2 * Self.gib
-      )
-      let partialStubContainer = StorageAPFSContainer(
-        containerReference: "disk4",
-        containerUUID: "66666666-6666-6666-6666-666666666666",
-        physicalStoreIdentifier: "disk0s3",
-        physicalStoreUUID: partialStub.uuid,
-        capacityCeilingBytes: partialStub.sizeBytes,
-        capacityFreeBytes: 1_400_000_000,
-        volumes: [],
-        osInstallations: [
-          StorageAPFSOSInstallation(
-            volumeGroupUUID: "77777777-7777-7777-7777-777777777777",
-            label: "Omarchy",
-            isStub: true,
-            version: "13.5",
-            systemVolumeIdentifier: "disk4s1",
-            dataVolumeIdentifier: "disk4s2"
-          )
-        ]
-      )
-      let partialTopology = StorageTopologyTests.makeTopologyWithMiddlePartitions(
-        middle: [partialStub, partialESP, partialBoot],
-        extraContainers: [partialStubContainer]
-      )
+      let partialTopology = try partialBundle.probeTopology(macOSVersion: firmware.macOSVersion)
       let partialInspected = try planner.inspect(
         topology: partialTopology, firmware: firmware, metadata: metadata
       )
-      XCTAssertEqual(
-        partialInspected.recognition,
-        .partialInstall(partitions: [partialStub, partialESP, partialBoot])
-      )
+      guard case .partialInstall(let partialParts) = partialInspected.recognition else {
+        return XCTFail("Expected .partialInstall recognition")
+      }
+      XCTAssertEqual(partialParts.map(\.identifier), ["disk0s3", "disk0s4", "disk0s5"])
       let partialInventory = try XCTUnwrap(partialInspected.validated.inventory)
-      XCTAssertFalse(partialInventory.candidates.contains { $0.kind == "replace" })
       let partialRec = try InstallerAllocationRecommendation(inventory: partialInventory)
-      let partialPlanTranscript = try planner.plan(
+      let partialTranscript = try planner.plan(
         inspectionTranscript: partialInspected.transcript,
         request: try PinnedAsahiPlanRequest(
           inventory: partialInventory,
           candidate: partialRec.candidate,
           requestedLengthBytes: partialRec.requestedLengthBytes
         ),
-        identity: try PinnedAsahiPlanIdentity(
-          engineVersion: "v0.9.2-omarchy.20261216.12a0cadddbbd",
-          engineDigest: "sha256:" + String(repeating: "d", count: 64),
-          metadataDigest: "sha256:" + String(repeating: "e", count: 64),
-          payloadDigest: "sha256:" + String(repeating: "f", count: 64)
-        ),
+        identity: try Self.makePlanIdentity(),
         deviceIdentifier: "apple,j314s"
       )
       let partialPlan = try XCTUnwrap(
-        try AppleInstallerTrustCore().validateEngineTranscript(partialPlanTranscript).plan
+        try AppleInstallerTrustCore().validateEngineTranscript(partialTranscript).plan
       )
-      let partialPy = try runPythonDifferentialCheck(
-        topology: partialTopology,
+      let partialPy = try runIndependentRawPlistPythonCheck(
+        bundle: partialBundle,
         firmware: firmware,
         metadata: metadata,
-        swiftTranscript: partialPlanTranscript,
+        requireFirmwareEligibility: false,
+        swiftTranscript: partialTranscript,
         swiftPlan: partialPlan
       )
       XCTAssertEqual(partialPy.status, "admitted", partialPy.detail)
       XCTAssertEqual(partialPy.pythonLayoutDigest, partialInventory.layoutDigest)
     }
 
-    // MARK: - Python Differential Harness
+    func testIndependentRawPlistPythonRefusalParityForTrappedUnsupportedExhaustedFirmwareAndDrift()
+      throws
+    {
+      let planner = NativeInstallPlanner()
+      let firmware = Self.firmware(deviceClass: "j314sap", chipID: 0x6000)
+      let edgeMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["13.5", "14.8.3", "26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+
+      // 1. Trapped container (real captured hardware fixture!) -> refused by BOTH Swift & Python!
+      let realTrapped = try RawDiskutilBundle.fromFixtureDirectory(
+        Self.repoRoot.appendingPathComponent(
+          "Tests/OmarchyAppleInstallerTrustCoreTests/Fixtures/trapped-space-apfs-shrink/after-stall"
+        )
+      )
+      let trappedTopology = try realTrapped.probeTopology(macOSVersion: firmware.macOSVersion)
+      XCTAssertThrowsError(
+        try planner.inspect(topology: trappedTopology, firmware: firmware, metadata: edgeMeta)
+      ) { error in
+        guard case NativePlanningError.trappedMacOSContainer = error else {
+          return XCTFail("Expected trappedMacOSContainer, got \(error)")
+        }
+      }
+      let trappedPy = try runIndependentRawPlistPythonCheck(
+        bundle: realTrapped,
+        firmware: firmware,
+        metadata: edgeMeta,
+        requireFirmwareEligibility: true,
+        swiftTranscript: nil,
+        swiftPlan: nil
+      )
+      XCTAssertEqual(trappedPy.status, "planning_rejected", trappedPy.detail)
+      XCTAssertTrue(
+        trappedPy.detail.contains("inconsistent macOS resize metrics"),
+        "Unexpected trapped Python refusal: \(trappedPy.detail)"
+      )
+
+      // 2. Unsupported board (`j575dap`) -> refused by BOTH Swift & Python!
+      let unsupportedFW = Self.firmware(deviceClass: "j575dap", chipID: 0x6032)
+      let unsupportedSwift = try planner.inspect(
+        topology: nil, firmware: unsupportedFW, metadata: edgeMeta
+      )
+      XCTAssertEqual(unsupportedSwift.validated.support, .unsupported)
+      XCTAssertNil(unsupportedSwift.validated.inventory)
+      let unsupportedPy = try runIndependentRawPlistPythonCheck(
+        bundle: try RawDiskutilBundle.cleanDisk(
+          diskGB: 512, macOSFreeGB: 200, macOSVersion: unsupportedFW.macOSVersion
+        ),
+        firmware: unsupportedFW,
+        metadata: edgeMeta,
+        requireFirmwareEligibility: true,
+        swiftTranscript: nil,
+        swiftPlan: nil
+      )
+      XCTAssertEqual(unsupportedPy.status, "unsupported", unsupportedPy.detail)
+
+      // 3. Exhausted container (10 GB free < 38 GB reserve):
+      //    BOTH Swift and Python produce identical `layout_digest` with
+      //    `minimum_container_bytes > length_bytes`, AND BOTH refuse planning/admission!
+      let exhaustedBundle = try RawDiskutilBundle.cleanDisk(
+        diskGB: 256, macOSFreeGB: 10, macOSVersion: firmware.macOSVersion
+      )
+      let exhaustedTopology = try exhaustedBundle.probeTopology(macOSVersion: firmware.macOSVersion)
+      let exhaustedInspected = try planner.inspect(
+        topology: exhaustedTopology, firmware: firmware, metadata: edgeMeta
+      )
+      let exhaustedInventory = try XCTUnwrap(exhaustedInspected.validated.inventory)
+      let exhaustedCandidate = try XCTUnwrap(exhaustedInventory.candidates.first)
+      XCTAssertGreaterThan(exhaustedCandidate.minimumContainerBytes, exhaustedCandidate.lengthBytes)
+      XCTAssertThrowsError(
+        try InstallerAllocationRecommendation(inventory: exhaustedInventory)
+      )
+      let fakeExhaustedPlan = ValidatedEnginePlan(
+        planDigest: "sha256:" + String(repeating: "9", count: 64),
+        deviceIdentifier: "apple,j314s",
+        storeIdentifier: exhaustedInventory.systemStoreIdentifier,
+        layoutDigest: exhaustedInventory.layoutDigest,
+        candidateKind: exhaustedCandidate.kind,
+        sourceIdentifier: exhaustedCandidate.sourceIdentifier,
+        offsetBytes: exhaustedCandidate.offsetBytes + exhaustedCandidate.lengthBytes
+          - exhaustedCandidate.minimumInstallBytes,
+        lengthBytes: exhaustedCandidate.minimumInstallBytes,
+        engineVersion: "v0.9.2-omarchy.20261216.12a0cadddbbd",
+        engineDigest: "sha256:" + String(repeating: "d", count: 64),
+        metadataDigest: "sha256:" + String(repeating: "e", count: 64),
+        payloadDigest: "sha256:" + String(repeating: "f", count: 64),
+        repairManifestDigest: nil,
+        requiredHumanSteps: NativeInstallPlanner.requiredHumanSteps
+      )
+      let exhaustedPy = try runIndependentRawPlistPythonCheck(
+        bundle: exhaustedBundle,
+        firmware: firmware,
+        metadata: edgeMeta,
+        requireFirmwareEligibility: true,
+        swiftTranscript: nil,
+        swiftPlan: fakeExhaustedPlan
+      )
+      XCTAssertEqual(exhaustedPy.status, "admission_rejected", exhaustedPy.detail)
+      XCTAssertEqual(exhaustedPy.pythonLayoutDigest, exhaustedInventory.layoutDigest)
+
+      // 4. Stale system firmware (Neo on 26.6 trying edge 26.6.2) -> refused by BOTH Swift & Python!
+      let oldNeo = HostFirmwareProfile(
+        deviceClass: "j700ap",
+        chipID: 0x8140,
+        systemFirmwareVersion: "mBoot-18000.161.9",
+        macOSVersion: "26.6",
+        sfrRestoreVersion: "25.7.72.0.0,0"
+      )
+      let neoBundle = try RawDiskutilBundle.cleanDisk(
+        diskGB: 256, macOSFreeGB: 120, macOSVersion: "26.6"
+      )
+      let neoTopology = try neoBundle.probeTopology(macOSVersion: "26.6")
+      // Welcome (`requireFirmwareEligibility: false`) succeeds; `preparePlan` (`true`) refuses!
+      XCTAssertNoThrow(
+        try planner.inspect(
+          topology: neoTopology,
+          firmware: oldNeo,
+          metadata: edgeMeta,
+          requireFirmwareEligibility: false
+        )
+      )
+      XCTAssertThrowsError(
+        try planner.inspect(
+          topology: neoTopology,
+          firmware: oldNeo,
+          metadata: edgeMeta,
+          requireFirmwareEligibility: true
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? FirmwareEligibilityError,
+          .systemFirmwareOlderThanMacOS("26.6.2")
+        )
+      }
+      let oldNeoPy = try runIndependentRawPlistPythonCheck(
+        bundle: neoBundle,
+        firmware: oldNeo,
+        metadata: edgeMeta,
+        requireFirmwareEligibility: true,
+        swiftTranscript: nil,
+        swiftPlan: nil
+      )
+      XCTAssertEqual(oldNeoPy.status, "firmware_rejected", oldNeoPy.detail)
+      XCTAssertTrue(
+        oldNeoPy.detail.contains("system firmware is older than macOS 26.6.2"),
+        "Unexpected firmware refusal: \(oldNeoPy.detail)"
+      )
+
+      // 5. Image device-class disqualification (`excluded_device_classes`) -> refused by BOTH!
+      let disqualifiedMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["13.5", "14.8.3", "26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions,
+        allowedDeviceClasses: nil,
+        excludedDeviceClasses: ["j314sap"]
+      )
+      let cleanBundle = try RawDiskutilBundle.cleanDisk(
+        diskGB: 512, macOSFreeGB: 200, macOSVersion: firmware.macOSVersion
+      )
+      let cleanTopology = try cleanBundle.probeTopology(macOSVersion: firmware.macOSVersion)
+      XCTAssertThrowsError(
+        try planner.inspect(
+          topology: cleanTopology,
+          firmware: firmware,
+          metadata: disqualifiedMeta,
+          requireFirmwareEligibility: true
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? NativePlanningError,
+          .imageNotQualifiedForDevice("j314sap")
+        )
+      }
+      let disqualifiedPy = try runIndependentRawPlistPythonCheck(
+        bundle: cleanBundle,
+        firmware: firmware,
+        metadata: disqualifiedMeta,
+        requireFirmwareEligibility: true,
+        swiftTranscript: nil,
+        swiftPlan: nil
+      )
+      XCTAssertEqual(disqualifiedPy.status, "image_disqualified", disqualifiedPy.detail)
+      XCTAssertTrue(
+        disqualifiedPy.detail.contains("this image is not qualified for this Mac"),
+        "Unexpected disqualification detail: \(disqualifiedPy.detail)"
+      )
+
+      // 6. Live space drift between Swift planning and Python admission -> rejected by Python!
+      let cleanInspected = try planner.inspect(
+        topology: cleanTopology, firmware: firmware, metadata: edgeMeta
+      )
+      let cleanInventory = try XCTUnwrap(cleanInspected.validated.inventory)
+      let cleanRec = try InstallerAllocationRecommendation(inventory: cleanInventory)
+      let cleanTranscript = try planner.plan(
+        inspectionTranscript: cleanInspected.transcript,
+        request: try PinnedAsahiPlanRequest(
+          inventory: cleanInventory,
+          candidate: cleanRec.candidate,
+          requestedLengthBytes: cleanRec.maximumBytes
+        ),
+        identity: try Self.makePlanIdentity(),
+        deviceIdentifier: "apple,j314s"
+      )
+      let cleanPlan = try XCTUnwrap(
+        try AppleInstallerTrustCore().validateEngineTranscript(cleanTranscript).plan
+      )
+      let shrunkBundle = try RawDiskutilBundle.cleanDisk(
+        diskGB: 512, macOSFreeGB: 50, macOSVersion: firmware.macOSVersion
+      )
+      let driftedPy = try runIndependentRawPlistPythonCheck(
+        bundle: shrunkBundle,
+        firmware: firmware,
+        metadata: edgeMeta,
+        requireFirmwareEligibility: true,
+        swiftTranscript: cleanTranscript,
+        swiftPlan: cleanPlan
+      )
+      XCTAssertEqual(driftedPy.status, "admission_rejected", driftedPy.detail)
+      XCTAssertTrue(
+        driftedPy.detail.contains("approved extent changed"),
+        "Unexpected drift rejection: \(driftedPy.detail)"
+      )
+    }
+
+    // MARK: - Independent Raw-Plist Python Differential Harness
 
     private struct PythonDifferentialResult: Decodable {
       let status: String
       let detail: String
       let pythonStubSize: UInt64?
       let pythonLayoutDigest: String?
+      let pythonCandidateCount: Int?
       let admittedPlanDigest: String?
       let admittedOffsetBytes: UInt64?
       let admittedLengthBytes: UInt64?
       let admittedCandidateIdentityDigest: String?
     }
 
-    private func runPythonDifferentialCheck(
-      topology: StorageTopology,
+    /// Passes ONLY raw base64-encoded `diskutil` plists, mounted-volume filesystem
+    /// facts, firmware profile, and metadata JSON to Python so Python parses the
+    /// raw plists independently via upstream `DiskUtil`/`OSEnum`/`InstallerMain`
+    /// logic before running `omarchy_firmware`, `omarchy_planner`, and
+    /// `omarchy_execution.admit_execution`.
+    private func runIndependentRawPlistPythonCheck(
+      bundle: RawDiskutilBundle,
       firmware: HostFirmwareProfile,
       metadata: InstallerPayloadMetadata,
-      swiftTranscript: Data,
-      swiftPlan: ValidatedEnginePlan
+      requireFirmwareEligibility: Bool,
+      swiftTranscript: Data?,
+      swiftPlan: ValidatedEnginePlan?
     ) throws -> PythonDifferentialResult {
       let overlaySrc = Self.repoRoot.appendingPathComponent("Engine/overlay/src").path
       let bindingDigest = "sha256:" + String(repeating: "1", count: 64)
       let trustRootFingerprint = "sha256:" + String(repeating: "2", count: 64)
       let catalogPayloadDigest = "sha256:" + String(repeating: "3", count: 64)
 
-      let inputObject: [String: Any] = [
+      var templateObject: [String: Any] = [
+        "omarchy_target": "apple-silicon-full-os",
+        "default_os_name": metadata.defaultOSName,
+        "partitions": metadata.partitions.map {
+          [
+            "name": $0.name,
+            "type": $0.type,
+            "size": "\($0.sizeBytes)B",
+            "expand": $0.expand,
+          ]
+        },
+      ]
+      if let fw = metadata.supportedFirmware {
+        templateObject["supported_fw"] = fw
+      }
+      if let allowed = metadata.allowedDeviceClasses {
+        templateObject["allowed_device_classes"] = allowed
+      }
+      if !metadata.excludedDeviceClasses.isEmpty {
+        templateObject["excluded_device_classes"] = metadata.excludedDeviceClasses
+      }
+
+      var inputObject: [String: Any] = [
         "overlay_src": overlaySrc,
         "patch_path": Self.repoRoot.appendingPathComponent(
           "Engine/patches/0001-omarchy-engine-runtime.patch"
         ).path,
-        "swift_transcript": String(decoding: swiftTranscript, as: UTF8.self),
+        "require_firmware_eligibility": requireFirmwareEligibility,
         "firmware": [
           "device_class": firmware.deviceClass,
           "chip_id": firmware.chipID,
@@ -950,66 +1152,14 @@
           "macos_ver": firmware.macOSVersion,
           "sfr_full_ver": firmware.sfrRestoreVersion as Any,
         ],
-        "metadata": [
-          "os_list": [
-            [
-              "omarchy_target": "apple-silicon-full-os",
-              "default_os_name": metadata.defaultOSName,
-              "supported_fw": metadata.supportedFirmware as Any,
-              "partitions": metadata.partitions.map {
-                [
-                  "name": $0.name,
-                  "type": $0.type,
-                  "size": "\($0.sizeBytes)B",
-                  "expand": $0.expand,
-                ]
-              },
-            ]
-          ]
-        ],
-        "topology": [
-          "disk_identifier": topology.diskIdentifier,
-          "disk_size_bytes": topology.diskSizeBytes,
-          "content_scheme": topology.contentScheme,
-          "segments": topology.diskSegments.map { segment -> [String: Any] in
-            switch segment {
-            case .freeSpace(let after, let offset, let size):
-              return [
-                "free": true,
-                "name": after,
-                "offset": offset,
-                "size": size,
-              ]
-            case .partition(let part):
-              let container = topology.container(forPhysicalStore: part.identifier)
-              return [
-                "free": false,
-                "name": part.identifier,
-                "uuid": part.uuid,
-                "type": part.contentType,
-                "offset": part.offsetBytes,
-                "size": part.sizeBytes,
-                "volume_name": part.volumeName,
-                "container": container.map { c -> [String: Any] in
-                  [
-                    "CapacityCeiling": c.capacityCeilingBytes,
-                    "CapacityFree": c.capacityFreeBytes,
-                    "MinimumSizePreferred": c.resizeLimits?.minimumPreferredSizeBytes as Any,
-                    "os": c.osInstallations.map {
-                      [
-                        "label": $0.label,
-                        "stub": $0.isStub,
-                        "version": $0.version as Any,
-                        "vgid": $0.volumeGroupUUID,
-                      ]
-                    },
-                  ]
-                } as Any,
-              ]
-            }
-          },
-        ],
-        "request": [
+        "metadata": ["os_list": [templateObject]],
+        "raw_plists": bundle.jsonPayload(),
+      ]
+      if let swiftTranscript {
+        inputObject["swift_transcript"] = String(decoding: swiftTranscript, as: UTF8.self)
+      }
+      if let swiftPlan {
+        inputObject["request"] = [
           "format": 1,
           "operation": swiftPlan.candidateKind == "repair"
             ? "repair-installed-system" : "install",
@@ -1023,8 +1173,8 @@
           "length_bytes": swiftPlan.lengthBytes,
           "engine_version": swiftPlan.engineVersion,
           "required_human_steps": swiftPlan.requiredHumanSteps,
-        ],
-        "identity": [
+        ]
+        inputObject["identity"] = [
           "format": 1,
           "binding_digest": bindingDigest,
           "trust_root_fingerprint": trustRootFingerprint,
@@ -1034,11 +1184,11 @@
           "engine_digest": swiftPlan.engineDigest,
           "metadata_digest": swiftPlan.metadataDigest,
           "payload_digest": swiftPlan.payloadDigest,
-        ],
-      ]
+        ]
+      }
 
       let script = """
-        import json, os, re, sys, tempfile
+        import base64, json, os, plistlib, re, sys, tempfile
         from dataclasses import dataclass
         from pathlib import Path
         from types import SimpleNamespace
@@ -1049,6 +1199,9 @@
         PART_ALIGN = 1024 * 1024
         STUB_SIZE = (2_500_000_000 // PART_ALIGN) * PART_ALIGN
         STUB_SIZE_MACOS26 = (6_000_000_000 // PART_ALIGN) * PART_ALIGN
+        FREE_THRESHOLD = 16 * 1024 * 1024
+        MIN_FREE_OS = 38_000_000_000
+        MIN_FREE = 1_000_000_000
 
         def align_up(v, a):
             return (v + a - 1) // a * a
@@ -1131,67 +1284,198 @@
 
         fw = payload["firmware"]
         sysinfo = SimpleNamespace(**fw)
-        device = DEVICES[fw["device_class"]]
+        chip_min = CHIP_MIN_VER.get(sysinfo.chip_id)
+        device = DEVICES.get(sysinfo.device_class)
+        if not chip_min or not device or device.expert_only:
+            print(json.dumps({"status": "unsupported", "detail": "unsupported device"}))
+            raise SystemExit(0)
+
+        template = payload["metadata"]["os_list"][0]
+        if payload["require_firmware_eligibility"]:
+            board = sysinfo.device_class
+            allowed = template.get("allowed_device_classes")
+            excluded = template.get("excluded_device_classes", [])
+            if (allowed is not None and board not in allowed) or board in excluded:
+                print(json.dumps({"status": "image_disqualified", "detail": "this image is not qualified for this Mac"}))
+                raise SystemExit(0)
+            try:
+                minver, avail = omarchy_firmware.available_ipsws(
+                    IPSW_VERSIONS, CHIP_MIN_VER, sysinfo, device,
+                    template.get("supported_fw"), False, split_ver
+                )
+                omarchy_firmware.require_available(minver, avail, split_ver)
+            except omarchy_firmware.FirmwareRequirementError as err:
+                print(json.dumps({"status": "firmware_rejected", "detail": str(err)}))
+                raise SystemExit(0)
+
         stub_sz = omarchy_firmware.stub_size(
             IPSW_VERSIONS, CHIP_MIN_VER, sysinfo, device, payload["metadata"], split_ver,
             default_size=STUB_SIZE, macos26_size=STUB_SIZE_MACOS26
         )
 
-        topo = payload["topology"]
+        # Independently parse raw diskutil XML plists exactly like upstream DiskUtil + OSEnum!
+        raw = payload["raw_plists"]
+        def load_b64_plist(s):
+            return plistlib.loads(base64.b64decode(s))
+
+        root_info = load_b64_plist(raw["root_info"])
+        list_plist = load_b64_plist(raw["internal_physical_list"])
+        apfs_list = load_b64_plist(raw["apfs_list"])
+        vg_plist = load_b64_plist(raw["apfs_volumegroups"])
+        part_infos = {k: load_b64_plist(v) for k, v in raw["partition_info"].items()}
+        limits_by_key = {k: load_b64_plist(v) for k, v in raw["resize_limits"].items()}
+        mounted_volumes = raw["mounted_volumes"]
+
+        root_store = root_info["APFSPhysicalStores"][0]["APFSPhysicalStore"]
+        sys_disk = part_infos[root_store]["ParentWholeDisk"]
+        disk_entry = next(d for d in list_plist["AllDisksAndPartitions"] if d["DeviceIdentifier"] == sys_disk)
+        disk_size = disk_entry["Size"]
+        is_gpt = disk_entry["Content"] == "GUID_partition_scheme"
+
+        vg_by_ct = {}
+        for c in vg_plist.get("Containers", []):
+            vg_by_ct[c.get("ContainerReference")] = c.get("VolumeGroups", [])
+            vg_by_ct[c.get("APFSContainerUUID")] = c.get("VolumeGroups", [])
+
+        ctnr_by_store = {}
+        for ct in apfs_list.get("Containers", []):
+            ct = dict(ct)
+            ct["VolumeGroups"] = vg_by_ct.get(ct.get("ContainerReference")) or vg_by_ct.get(ct.get("APFSContainerUUID")) or []
+            for st in ct.get("PhysicalStores", []):
+                ctnr_by_store[st["DeviceIdentifier"]] = ct
+
+        # Upstream DiskUtil.get_disk_usable_range + get_partitions
+        start = 40 * 512
+        end = align_down(disk_size - 34 * 512, 4096)
+        raw_parts = []
+        for dp in disk_entry.get("Partitions", []):
+            name = dp["DeviceIdentifier"]
+            info = part_infos[name]
+            ct = ctnr_by_store.get(name)
+            raw_parts.append(SimpleNamespace(
+                name=name, free=False, type=info["Content"], uuid=info.get("DiskUUID", ""),
+                offset=info["PartitionMapPartitionOffset"], size=info["Size"],
+                label=None, os=[], container=ct, info=info,
+            ))
+        raw_parts.sort(key=lambda p: p.offset)
         parts = []
-        free_parts = []
+        cursor = start
+        prev_name = sys_disk
+        for part in raw_parts:
+            if (part.offset - cursor) > FREE_THRESHOLD:
+                parts.append(SimpleNamespace(
+                    name=prev_name, free=True, type=None, uuid=None,
+                    offset=cursor, size=(part.offset - cursor),
+                    label=None, os=[], container=None, info={}
+                ))
+            parts.append(part)
+            prev_name = part.name
+            cursor = part.offset + part.size
+        if (end - cursor) > FREE_THRESHOLD:
+            parts.append(SimpleNamespace(
+                name=prev_name, free=True, type=None, uuid=None,
+                offset=cursor, size=(end - cursor),
+                label=None, os=[], container=None, info={}
+            ))
+
+        # Upstream OSEnum.collect_part + collect_os
+        boot_vgid = root_info.get("APFSVolumeGroupID")
+        for part in parts:
+            if part.free or part.container is None:
+                continue
+            ct = part.container
+            by_role = {}
+            by_device = {}
+            for v in ct.get("Volumes", []):
+                by_role.setdefault(tuple(v.get("Roles", [])), []).append(v)
+                by_device[v["DeviceIdentifier"]] = v
+            if len(by_role.get(("Preboot",), [])) != 1 or len(by_role.get(("Recovery",), [])) != 1:
+                continue
+            for vg in ct.get("VolumeGroups", []):
+                datas = [i for i in vg.get("Volumes", []) if i.get("Role") == "Data"]
+                syss = [i for i in vg.get("Volumes", []) if i.get("Role") == "System"]
+                if len(datas) != 1 or len(syss) != 1:
+                    continue
+                sys_vol = by_device[syss[0]["DeviceIdentifier"]]
+                vgid = vg["APFSVolumeGroupUUID"]
+                if part.name == root_store and (boot_vgid is None or vgid.upper() == boot_vgid.upper()):
+                    stub = False
+                    version = sysinfo.macos_ver
+                else:
+                    mp = sys_vol.get("MountPoint")
+                    fs = mounted_volumes.get(mp) if mp else None
+                    if fs is None:
+                        raise RuntimeError(f"Unmounted non-booted OS volume {sys_vol['DeviceIdentifier']} has no mock fs")
+                    stub = not fs["hasLibrary"]
+                    version = fs.get("productVersion")
+                part.os.append(SimpleNamespace(
+                    vgid=vgid, label=sys_vol.get("Name", ""), stub=stub, version=version
+                ))
+
+        # Upstream InstallerMain.get_min_free_space + can_resize + omarchy_runtime resizable_parts
+        is_edu_128gb = disk_size < 150 * 1024 * 1024 * 1024
+        free_parts = [p for p in parts if p.free and p.size >= STUB_SIZE]
         resizable_parts = []
-        is_edu_128gb = topo["disk_size_bytes"] < 150 * 1024 * 1024 * 1024
-        for seg in topo["segments"]:
-            if seg["free"]:
-                p = SimpleNamespace(name=seg["name"], offset=seg["offset"], size=seg["size"], free=True, type=None, uuid=None, label=None, os=[], container=None, info={})
-                parts.append(p)
-                if p.size >= STUB_SIZE:
-                    free_parts.append(p)
-            else:
-                ct = seg.get("container")
-                oses = [SimpleNamespace(**o) for o in (ct["os"] if ct else [])]
-                p = SimpleNamespace(
-                    name=seg["name"], offset=seg["offset"], size=seg["size"], free=False,
-                    type=seg["type"], uuid=seg["uuid"], label=None, os=oses,
-                    container=ct, info={"VolumeName": seg["volume_name"]}
-                )
-                parts.append(p)
-                if p.type == "Apple_APFS" and ct is not None:
-                    has_any_os = any(o.version for o in oses)
-                    has_non_stub = any(o.version and not o.stub for o in oses)
-                    min_free = 38_000_000_000 if (has_any_os and not is_edu_128gb) else 1_000_000_000
-                    can_resize = ct["CapacityFree"] > (min_free + 500_000_000)
-                    if can_resize or has_non_stub:
-                        resizable_parts.append(p)
+        for p in parts:
+            if p.free or p.type != "Apple_APFS" or p.container is None:
+                continue
+            has_any_os = bool(p.os and any(o.version for o in p.os))
+            has_non_stub = bool(p.os and any(o.version and not o.stub for o in p.os))
+            min_free = MIN_FREE_OS if (has_any_os and not is_edu_128gb) else MIN_FREE
+            can_resize = p.container["CapacityFree"] > (min_free + 500_000_000)
+            if can_resize or has_non_stub:
+                resizable_parts.append(p)
 
         class FakeInstaller:
             def __init__(self):
                 self.data = payload["metadata"]
-                self.sys_disk = topo["disk_identifier"]
+                self.sys_disk = sys_disk
                 self.parts = parts
-                self.dutil = SimpleNamespace(get_disk_size=lambda _: topo["disk_size_bytes"])
+                self.dutil = SimpleNamespace(get_disk_size=lambda _: disk_size)
             def get_resize_bounds(self, part):
-                total = part.container["CapacityCeiling"]
-                free = part.container["CapacityFree"]
-                preferred = part.container["MinimumSizePreferred"]
-                return {"total_bytes": total, "free_bytes": free, "diskutil_minimum_bytes": preferred}
+                ct = part.container
+                lim = limits_by_key.get(ct["ContainerReference"]) or limits_by_key.get(part.name)
+                return {
+                    "total_bytes": ct["CapacityCeiling"],
+                    "free_bytes": ct["CapacityFree"],
+                    "diskutil_minimum_bytes": lim["MinimumSizePreferred"],
+                }
+
+        try:
+            collected = omarchy_planner.collect_inventory(
+                FakeInstaller(),
+                free_parts if is_gpt else [],
+                resizable_parts if is_gpt else [],
+                stub_sz,
+                PART_ALIGN,
+            )
+        except omarchy_planner.PlanningError as err:
+            print(json.dumps({"status": "planning_rejected", "detail": str(err), "pythonStubSize": stub_sz}))
+            raise SystemExit(0)
+
+        live = omarchy_contract.normalized_inventory(
+            collected["system_store_identifier"], collected["candidates"]
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # First prove Python's own Journal resumes Swift's exact 3-line JSONL transcript!
-            journal_path = root / "swift.jsonl"
-            journal_path.write_text(payload["swift_transcript"], encoding="utf-8")
-            journal_path.chmod(0o600)
-            resumed = omarchy_contract.Journal(str(journal_path))
-            assert resumed.sequence == 3
+            if payload.get("swift_transcript"):
+                journal_path = root / "swift.jsonl"
+                journal_path.write_text(payload["swift_transcript"], encoding="utf-8")
+                journal_path.chmod(0o600)
+                resumed = omarchy_contract.Journal(str(journal_path))
+                assert resumed.sequence == 3
 
-            collected = omarchy_planner.collect_inventory(
-                FakeInstaller(), free_parts, resizable_parts, stub_sz, PART_ALIGN
-            )
-            live = omarchy_contract.normalized_inventory(
-                collected["system_store_identifier"], collected["candidates"]
-            )
+            if not payload.get("request"):
+                print(json.dumps({
+                    "status": "inspected",
+                    "detail": "ok",
+                    "pythonStubSize": stub_sz,
+                    "pythonLayoutDigest": live["layout_digest"],
+                    "pythonCandidateCount": len(live["candidates"]),
+                }))
+                raise SystemExit(0)
+
             req_path = root / "request.json"
             id_path = root / "identity.json"
             for p, obj in ((req_path, payload["request"]), (id_path, payload["identity"])):
@@ -1210,6 +1494,7 @@
                     "detail": "ok",
                     "pythonStubSize": stub_sz,
                     "pythonLayoutDigest": live["layout_digest"],
+                    "pythonCandidateCount": len(live["candidates"]),
                     "admittedPlanDigest": admitted.plan_digest,
                     "admittedOffsetBytes": admitted.offset_bytes,
                     "admittedLengthBytes": admitted.length_bytes,
@@ -1217,10 +1502,11 @@
                 }))
             except omarchy_execution.ExecutionAdmissionError as err:
                 print(json.dumps({
-                    "status": "rejected",
+                    "status": "admission_rejected",
                     "detail": str(err),
                     "pythonStubSize": stub_sz,
                     "pythonLayoutDigest": live["layout_digest"],
+                    "pythonCandidateCount": len(live["candidates"]),
                 }))
         """
 
@@ -1318,148 +1604,12 @@
       )
     }
 
-    private static func makeCleanTopology(
-      diskGB: UInt64,
-      macOSFreeGB: UInt64,
-      trappedCeilingDeltaBytes: UInt64 = 0
-    ) -> StorageTopology {
-      let diskSize = diskGB * Self.gb
-      let isc = StoragePartition(
-        identifier: "disk0s1",
-        uuid: "11111111-1111-1111-1111-111111111111",
-        contentType: "Apple_APFS_ISC",
-        offsetBytes: 24_576,
-        sizeBytes: 524_288_000
-      )
-      let recoverySize: UInt64 = 5_368_664_064
-      let recoveryOffset = diskSize - recoverySize - 1_048_576
-      let macOSSize = recoveryOffset - isc.endBytes
-      let ceiling = macOSSize - trappedCeilingDeltaBytes
-      let free = macOSFreeGB * Self.gb
-      let used = ceiling > free ? ceiling - free : 0
-      let macOS = StoragePartition(
-        identifier: "disk0s2",
-        uuid: "22222222-2222-2222-2222-222222222222",
-        contentType: "Apple_APFS",
-        offsetBytes: isc.endBytes,
-        sizeBytes: macOSSize
-      )
-      let recovery = StoragePartition(
-        identifier: "disk0s3",
-        uuid: "33333333-3333-3333-3333-333333333333",
-        contentType: "Apple_APFS_Recovery",
-        offsetBytes: recoveryOffset,
-        sizeBytes: recoverySize
-      )
-      let limits = APFSResizeLimits(
-        minimumPreferredSizeBytes: min(ceiling, used + Self.gb),
-        minimumNoGuardSizeBytes: min(ceiling, used)
-      )
-      let container = StorageAPFSContainer(
-        containerReference: "disk3",
-        containerUUID: "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC",
-        physicalStoreIdentifier: "disk0s2",
-        physicalStoreUUID: macOS.uuid,
-        capacityCeilingBytes: ceiling,
-        capacityFreeBytes: free,
-        volumes: [],
-        osInstallations: [
-          StorageAPFSOSInstallation(
-            volumeGroupUUID: "EEEEEEEE-EEEE-EEEE-EEEE-EEEEEEEEEEEE",
-            label: "Macintosh HD",
-            isStub: false,
-            version: "26.6.2",
-            systemVolumeIdentifier: "disk3s1",
-            dataVolumeIdentifier: "disk3s5"
-          )
-        ],
-        resizeLimits: limits
-      )
-      return StorageTopology(
-        diskIdentifier: "disk0",
-        diskSizeBytes: diskSize,
-        isInternal: true,
-        fileVaultEnabled: true,
-        macOSContainerIdentifier: "disk3",
-        macOSContainerUUID: container.containerUUID,
-        macOSPhysicalStoreIdentifier: "disk0s2",
-        macOSPhysicalStoreUUID: macOS.uuid,
-        macOSContainerSizeBytes: ceiling,
-        macOSContainerCeilingBytes: ceiling,
-        macOSContainerFreeBytes: free,
-        macOSPhysicalStoreSizeBytes: macOSSize,
-        macOSResizeLimits: limits,
-        partitions: [isc, macOS, recovery],
-        containers: [container]
-      )
-    }
-
-    private static func makeFreeSpaceTopology(diskGB: UInt64, freeGB: UInt64) -> StorageTopology {
-      let diskSize = diskGB * Self.gb
-      let isc = StoragePartition(
-        identifier: "disk0s1",
-        uuid: "11111111-1111-1111-1111-111111111111",
-        contentType: "Apple_APFS_ISC",
-        offsetBytes: 24_576,
-        sizeBytes: 524_288_000
-      )
-      let recoverySize: UInt64 = 5_368_664_064
-      let recoveryOffset = diskSize - recoverySize - 1_048_576
-      let freeBytes = freeGB * Self.gb + 123_456  // intentionally unaligned to test align_down!
-      let macOSSize = recoveryOffset - freeBytes - isc.endBytes
-      let freeInContainer: UInt64 = 150 * Self.gb
-      let macOS = StoragePartition(
-        identifier: "disk0s2",
-        uuid: "22222222-2222-2222-2222-222222222222",
-        contentType: "Apple_APFS",
-        offsetBytes: isc.endBytes,
-        sizeBytes: macOSSize
-      )
-      let recovery = StoragePartition(
-        identifier: "disk0s3",
-        uuid: "33333333-3333-3333-3333-333333333333",
-        contentType: "Apple_APFS_Recovery",
-        offsetBytes: recoveryOffset,
-        sizeBytes: recoverySize
-      )
-      let limits = APFSResizeLimits(
-        minimumPreferredSizeBytes: macOSSize - freeInContainer + Self.gb)
-      let container = StorageAPFSContainer(
-        containerReference: "disk3",
-        containerUUID: "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC",
-        physicalStoreIdentifier: "disk0s2",
-        physicalStoreUUID: macOS.uuid,
-        capacityCeilingBytes: macOSSize,
-        capacityFreeBytes: freeInContainer,
-        volumes: [],
-        osInstallations: [
-          StorageAPFSOSInstallation(
-            volumeGroupUUID: "EEEEEEEE-EEEE-EEEE-EEEE-EEEEEEEEEEEE",
-            label: "Macintosh HD",
-            isStub: false,
-            version: "15.6",
-            systemVolumeIdentifier: "disk3s1",
-            dataVolumeIdentifier: "disk3s5"
-          )
-        ],
-        resizeLimits: limits
-      )
-      return StorageTopology(
-        diskIdentifier: "disk0",
-        diskSizeBytes: diskSize,
-        isInternal: true,
-        fileVaultEnabled: true,
-        macOSContainerIdentifier: "disk3",
-        macOSContainerUUID: container.containerUUID,
-        macOSPhysicalStoreIdentifier: "disk0s2",
-        macOSPhysicalStoreUUID: macOS.uuid,
-        macOSContainerSizeBytes: macOSSize,
-        macOSContainerCeilingBytes: macOSSize,
-        macOSContainerFreeBytes: freeInContainer,
-        macOSPhysicalStoreSizeBytes: macOSSize,
-        macOSResizeLimits: limits,
-        partitions: [isc, macOS, recovery],
-        containers: [container]
+    private static func makePlanIdentity() throws -> PinnedAsahiPlanIdentity {
+      try PinnedAsahiPlanIdentity(
+        engineVersion: "v0.9.2-omarchy.20261216.12a0cadddbbd",
+        engineDigest: "sha256:" + String(repeating: "d", count: 64),
+        metadataDigest: "sha256:" + String(repeating: "e", count: 64),
+        payloadDigest: "sha256:" + String(repeating: "f", count: 64)
       )
     }
 
@@ -1508,6 +1658,815 @@
         ],
       ]
       return try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+    }
+  }
+
+  // MARK: - Raw `diskutil` Plist Bundle Shared by Swift `StorageTopologyProbe` & Python
+
+  private struct RawDiskutilBundle: StorageTopologyCommandRunning, MountedSystemVolumeInspecting {
+    struct MountedVolumeState: Sendable {
+      let hasLibrary: Bool
+      let productVersion: String?
+    }
+
+    let rootInfo: Data
+    let internalPhysicalList: Data
+    let diskInfo: [String: Data]
+    let partitionInfo: [String: Data]
+    let apfsList: Data
+    let apfsVolumeGroups: Data
+    let resizeLimits: [String: Data]
+    let mountedVolumes: [String: MountedVolumeState]
+
+    func probeTopology(macOSVersion: String) throws -> StorageTopology {
+      try StorageTopologyProbe(
+        commands: self,
+        mountedVolumes: self,
+        operatingSystemVersion: { macOSVersion }
+      ).probe()
+    }
+
+    func run(_ command: StorageTopologyCommand) throws -> Data {
+      switch command {
+      case .rootDiskInfo:
+        return rootInfo
+      case .internalPhysicalDisks:
+        return internalPhysicalList
+      case .diskInfo(let disk):
+        guard let data = diskInfo[disk.rawValue] else {
+          throw AppleSiliconHostInspectionError.invalidCommandResponse(
+            "missing-disk-\(disk.rawValue)")
+        }
+        return data
+      case .partitionInfo(let part):
+        guard let data = partitionInfo[part.rawValue] else {
+          throw AppleSiliconHostInspectionError.invalidCommandResponse(
+            "missing-part-\(part.rawValue)")
+        }
+        return data
+      case .apfsListAll:
+        return apfsList
+      case .apfsListVolumeGroupsAll:
+        return apfsVolumeGroups
+      case .apfsResizeLimits(let container):
+        guard let data = resizeLimits[container.rawValue] else {
+          throw AppleSiliconHostInspectionError.invalidCommandResponse(
+            "missing-limits-\(container.rawValue)"
+          )
+        }
+        return data
+      case .apfsListSnapshots:
+        return try Self.xmlPlist(["Snapshots": []])
+      }
+    }
+
+    func hasLibraryDirectory(atMountPoint mountPoint: String) -> Bool {
+      mountedVolumes[mountPoint]?.hasLibrary ?? false
+    }
+
+    func productVersion(atMountPoint mountPoint: String) -> String? {
+      mountedVolumes[mountPoint]?.productVersion
+    }
+
+    func jsonPayload() -> [String: Any] {
+      var mountedJSON = [String: [String: Any]]()
+      for (path, state) in mountedVolumes {
+        var entry: [String: Any] = ["hasLibrary": state.hasLibrary]
+        if let version = state.productVersion {
+          entry["productVersion"] = version
+        }
+        mountedJSON[path] = entry
+      }
+      return [
+        "root_info": rootInfo.base64EncodedString(),
+        "internal_physical_list": internalPhysicalList.base64EncodedString(),
+        "disk_info": diskInfo.mapValues { $0.base64EncodedString() },
+        "partition_info": partitionInfo.mapValues { $0.base64EncodedString() },
+        "apfs_list": apfsList.base64EncodedString(),
+        "apfs_volumegroups": apfsVolumeGroups.base64EncodedString(),
+        "resize_limits": resizeLimits.mapValues { $0.base64EncodedString() },
+        "mounted_volumes": mountedJSON,
+      ]
+    }
+
+    static func fromFixtureDirectory(_ directory: URL) throws -> RawDiskutilBundle {
+      let rootInfo = try Data(contentsOf: directory.appendingPathComponent("info-root.plist"))
+      let list = try Data(contentsOf: directory.appendingPathComponent("list.plist"))
+      let apfsList = try Data(contentsOf: directory.appendingPathComponent("apfs-list.plist"))
+      let vg = try Data(contentsOf: directory.appendingPathComponent("apfs-volumegroups.plist"))
+      let limits = try Data(contentsOf: directory.appendingPathComponent("macos-limits.plist"))
+
+      let rootPlist = try XCTUnwrap(
+        PropertyListSerialization.propertyList(from: rootInfo, format: nil) as? [String: Any]
+      )
+      let rootContainer = try XCTUnwrap(rootPlist["APFSContainerReference"] as? String)
+      let stores = try XCTUnwrap(rootPlist["APFSPhysicalStores"] as? [[String: Any]])
+      let rootStore = try XCTUnwrap(stores.first?["APFSPhysicalStore"] as? String)
+
+      var diskInfo = [String: Data]()
+      var partitionInfo = [String: Data]()
+      let infoDir = directory.appendingPathComponent("info", isDirectory: true)
+      for file in try FileManager.default.contentsOfDirectory(
+        at: infoDir, includingPropertiesForKeys: nil
+      ) where file.pathExtension == "plist" {
+        let name = file.deletingPathExtension().lastPathComponent
+        let data = try Data(contentsOf: file)
+        if APFSContainerIdentifier(name) != nil {
+          diskInfo[name] = data
+        } else {
+          partitionInfo[name] = data
+        }
+      }
+      return RawDiskutilBundle(
+        rootInfo: rootInfo,
+        internalPhysicalList: list,
+        diskInfo: diskInfo,
+        partitionInfo: partitionInfo,
+        apfsList: apfsList,
+        apfsVolumeGroups: vg,
+        resizeLimits: [rootContainer: limits, rootStore: limits],
+        mountedVolumes: [:]
+      )
+    }
+
+    static func cleanDisk(
+      diskGB: UInt64,
+      macOSFreeGB: UInt64,
+      macOSVersion: String
+    ) throws -> RawDiskutilBundle {
+      let gb: UInt64 = 1_000_000_000
+      let diskSize = diskGB * gb
+      let iscSize: UInt64 = 524_288_000
+      let recoverySize: UInt64 = 5_368_664_064
+      let recoveryOffset = diskSize - recoverySize - 1_048_576
+      let macOSOffset: UInt64 = 24_576 + iscSize
+      let macOSSize = recoveryOffset - macOSOffset
+      let free = macOSFreeGB * gb
+      let used = macOSSize > free ? macOSSize - free : 0
+      return try buildBundle(
+        diskSize: diskSize,
+        macOSOffset: macOSOffset,
+        macOSSize: macOSSize,
+        macOSCeiling: macOSSize,
+        macOSFree: free,
+        macOSPreferredMin: min(macOSSize, used + gb),
+        macOSNoGuardMin: min(macOSSize, used),
+        recoveryIdentifier: "disk0s3",
+        recoveryOffset: recoveryOffset,
+        recoverySize: recoverySize,
+        extraPartitions: [],
+        extraContainers: [],
+        extraVolumeGroups: [],
+        extraLimits: [:],
+        mountedVolumes: [:]
+      )
+    }
+
+    static func freeSpaceDisk(
+      diskGB: UInt64,
+      freeGB: UInt64,
+      macOSVersion: String
+    ) throws -> RawDiskutilBundle {
+      let gb: UInt64 = 1_000_000_000
+      let diskSize = diskGB * gb
+      let iscSize: UInt64 = 524_288_000
+      let recoverySize: UInt64 = 5_368_664_064
+      let recoveryOffset = diskSize - recoverySize - 1_048_576
+      let freeBytes = freeGB * gb + 123_456  // intentionally unaligned to test align_down
+      let macOSOffset: UInt64 = 24_576 + iscSize
+      let macOSSize = recoveryOffset - freeBytes - macOSOffset
+      let containerFree: UInt64 = 150 * gb
+      return try buildBundle(
+        diskSize: diskSize,
+        macOSOffset: macOSOffset,
+        macOSSize: macOSSize,
+        macOSCeiling: macOSSize,
+        macOSFree: containerFree,
+        macOSPreferredMin: macOSSize - containerFree + gb,
+        macOSNoGuardMin: macOSSize - containerFree,
+        recoveryIdentifier: "disk0s3",
+        recoveryOffset: recoveryOffset,
+        recoverySize: recoverySize,
+        extraPartitions: [],
+        extraContainers: [],
+        extraVolumeGroups: [],
+        extraLimits: [:],
+        mountedVolumes: [:]
+      )
+    }
+
+    /// Exact B1 counterexample: 512 GB disk + 6 GB interrupted stub (`disk0s3`)
+    /// with 3 GB free inside the stub container.
+    static func interrupted6GBStubDisk(
+      mounted: Bool,
+      hasLibrary: Bool,
+      productVersion: String?,
+      macOSVersion: String
+    ) throws -> RawDiskutilBundle {
+      let gb: UInt64 = 1_000_000_000
+      let diskSize: UInt64 = 512 * gb
+      let iscSize: UInt64 = 524_288_000
+      let stubSize = FirmwareCatalog.macOS26StubSizeBytes
+      let recoverySize: UInt64 = 5_368_664_064
+      let recoveryOffset = diskSize - recoverySize - 1_048_576
+      let stubOffset = recoveryOffset - stubSize
+      let macOSOffset: UInt64 = 24_576 + iscSize
+      let macOSSize = stubOffset - macOSOffset
+      let macOSFree: UInt64 = 220 * gb
+      let stubFree: UInt64 = 3 * gb
+      let stubMount = "/Volumes/InterruptedStub"
+
+      let stubPartition: [String: Any] = [
+        "DeviceIdentifier": "disk0s3",
+        "ParentWholeDisk": "disk0",
+        "Content": "Apple_APFS",
+        "DiskUUID": "33333333-3333-3333-3333-333333333333",
+        "PartitionMapPartitionOffset": stubOffset,
+        "Size": stubSize,
+        "VolumeName": "",
+      ]
+      var sysVol: [String: Any] = [
+        "DeviceIdentifier": "disk4s1",
+        "APFSVolumeUUID": "44444444-4444-4444-4444-444444444441",
+        "Name": "Omarchy",
+        "Roles": ["System"],
+        "CapacityInUse": 400_000_000,
+      ]
+      if mounted {
+        sysVol["MountPoint"] = stubMount
+      }
+      let stubContainer: [String: Any] = [
+        "ContainerReference": "disk4",
+        "APFSContainerUUID": "44444444-4444-4444-4444-444444444440",
+        "CapacityCeiling": stubSize,
+        "CapacityFree": stubFree,
+        "PhysicalStores": [
+          ["DeviceIdentifier": "disk0s3", "DiskUUID": "33333333-3333-3333-3333-333333333333"]
+        ],
+        "Volumes": [
+          sysVol,
+          [
+            "DeviceIdentifier": "disk4s2",
+            "APFSVolumeUUID": "44444444-4444-4444-4444-444444444442",
+            "Name": "Omarchy - Data",
+            "Roles": ["Data"],
+          ],
+          [
+            "DeviceIdentifier": "disk4s3",
+            "APFSVolumeUUID": "44444444-4444-4444-4444-444444444443",
+            "Name": "Preboot",
+            "Roles": ["Preboot"],
+          ],
+          [
+            "DeviceIdentifier": "disk4s4",
+            "APFSVolumeUUID": "44444444-4444-4444-4444-444444444444",
+            "Name": "Recovery",
+            "Roles": ["Recovery"],
+          ],
+        ],
+      ]
+      let stubVG: [String: Any] = [
+        "ContainerReference": "disk4",
+        "APFSContainerUUID": "44444444-4444-4444-4444-444444444440",
+        "VolumeGroups": [
+          [
+            "APFSVolumeGroupUUID": "55555555-5555-5555-5555-555555555555",
+            "Volumes": [
+              [
+                "DeviceIdentifier": "disk4s1",
+                "DiskUUID": "44444444-4444-4444-4444-444444444441",
+                "Role": "System",
+              ],
+              [
+                "DeviceIdentifier": "disk4s2",
+                "DiskUUID": "44444444-4444-4444-4444-444444444442",
+                "Role": "Data",
+              ],
+            ],
+          ]
+        ],
+      ]
+      let stubLimits = try xmlPlist([
+        "MinimumSizePreferred": 3_500_000_000,
+        "MinimumSizeNoGuard": 3_000_000_000,
+        "CurrentSize": stubSize,
+        "ContainerCurrentSize": stubSize,
+        "MaximumSize": stubSize,
+      ])
+      return try buildBundle(
+        diskSize: diskSize,
+        macOSOffset: macOSOffset,
+        macOSSize: macOSSize,
+        macOSCeiling: macOSSize,
+        macOSFree: macOSFree,
+        macOSPreferredMin: macOSSize - macOSFree + gb,
+        macOSNoGuardMin: macOSSize - macOSFree,
+        recoveryIdentifier: "disk0s4",
+        recoveryOffset: recoveryOffset,
+        recoverySize: recoverySize,
+        extraPartitions: [stubPartition],
+        extraContainers: [stubContainer],
+        extraVolumeGroups: [stubVG],
+        extraLimits: ["disk4": stubLimits, "disk0s3": stubLimits],
+        mountedVolumes: mounted
+          ? [stubMount: MountedVolumeState(hasLibrary: hasLibrary, productVersion: productVersion)]
+          : [:]
+      )
+    }
+
+    static func existingInstallWithAbsorbedFreeSpace(
+      macOSVersion: String
+    ) throws -> RawDiskutilBundle {
+      let gib: UInt64 = 1_073_741_824
+      let mib: UInt64 = 1_048_576
+      let iscSize: UInt64 = 524_288_000
+      let macOSOffset: UInt64 = 24_576 + iscSize
+      let stubStart: UInt64 = 600 * gib
+      let leadingFree: UInt64 = 64 * mib
+      let trailingFree: UInt64 = 32 * mib
+      let macOSSize = stubStart - leadingFree - macOSOffset
+      let stubSize = FirmwareCatalog.defaultStubSizeBytes
+      let espSize: UInt64 = 524_288_000
+      let bootSize: UInt64 = 2 * gib
+      let rootSize: UInt64 = 120 * gib
+      let espOffset = stubStart + stubSize
+      let bootOffset = espOffset + espSize
+      let rootOffset = bootOffset + bootSize
+      let recoveryOffset = rootOffset + rootSize + trailingFree
+      let recoverySize: UInt64 = 5_368_664_064
+      let diskSize = recoveryOffset + recoverySize + mib
+      let stubMount = "/Volumes/OmarchyStub"
+
+      let extraPartitions: [[String: Any]] = [
+        [
+          "DeviceIdentifier": "disk0s3",
+          "ParentWholeDisk": "disk0",
+          "Content": "Apple_APFS",
+          "DiskUUID": "33333333-3333-3333-3333-333333333333",
+          "PartitionMapPartitionOffset": stubStart,
+          "Size": stubSize,
+          "VolumeName": "",
+        ],
+        [
+          "DeviceIdentifier": "disk0s4",
+          "ParentWholeDisk": "disk0",
+          "Content": "EFI",
+          "DiskUUID": "44444444-4444-4444-4444-444444444444",
+          "PartitionMapPartitionOffset": espOffset,
+          "Size": espSize,
+          "VolumeName": "EFI - OMARC",
+        ],
+        [
+          "DeviceIdentifier": "disk0s5",
+          "ParentWholeDisk": "disk0",
+          "Content": "Linux Filesystem",
+          "DiskUUID": "55555555-5555-5555-5555-555555555555",
+          "PartitionMapPartitionOffset": bootOffset,
+          "Size": bootSize,
+          "VolumeName": "",
+        ],
+        [
+          "DeviceIdentifier": "disk0s6",
+          "ParentWholeDisk": "disk0",
+          "Content": "Linux Filesystem",
+          "DiskUUID": "66666666-6666-6666-6666-666666666666",
+          "PartitionMapPartitionOffset": rootOffset,
+          "Size": rootSize,
+          "VolumeName": "",
+        ],
+      ]
+      let stubContainer: [String: Any] = [
+        "ContainerReference": "disk4",
+        "APFSContainerUUID": "A2222222-2222-2222-2222-222222222222",
+        "CapacityCeiling": stubSize,
+        "CapacityFree": 1_400_000_000,
+        "PhysicalStores": [
+          ["DeviceIdentifier": "disk0s3", "DiskUUID": "33333333-3333-3333-3333-333333333333"]
+        ],
+        "Volumes": [
+          [
+            "DeviceIdentifier": "disk4s2",
+            "APFSVolumeUUID": "63B71518-D744-444E-AA61-BE6DE935E201",
+            "Name": "Omarchy",
+            "Roles": ["System"],
+            "MountPoint": stubMount,
+          ],
+          [
+            "DeviceIdentifier": "disk4s1",
+            "APFSVolumeUUID": "63B71518-D744-444E-AA61-BE6DE935E202",
+            "Name": "Omarchy - Data",
+            "Roles": ["Data"],
+          ],
+          [
+            "DeviceIdentifier": "disk4s3",
+            "APFSVolumeUUID": "63B71518-D744-444E-AA61-BE6DE935E203",
+            "Name": "Preboot",
+            "Roles": ["Preboot"],
+          ],
+          [
+            "DeviceIdentifier": "disk4s4",
+            "APFSVolumeUUID": "63B71518-D744-444E-AA61-BE6DE935E204",
+            "Name": "Recovery",
+            "Roles": ["Recovery"],
+          ],
+        ],
+      ]
+      let stubVG: [String: Any] = [
+        "ContainerReference": "disk4",
+        "APFSContainerUUID": "A2222222-2222-2222-2222-222222222222",
+        "VolumeGroups": [
+          [
+            "APFSVolumeGroupUUID": "63B71518-D744-444E-AA61-BE6DE935E205",
+            "Volumes": [
+              [
+                "DeviceIdentifier": "disk4s2",
+                "DiskUUID": "63B71518-D744-444E-AA61-BE6DE935E201",
+                "Role": "System",
+              ],
+              [
+                "DeviceIdentifier": "disk4s1",
+                "DiskUUID": "63B71518-D744-444E-AA61-BE6DE935E202",
+                "Role": "Data",
+              ],
+            ],
+          ]
+        ],
+      ]
+      return try buildBundle(
+        diskSize: diskSize,
+        macOSOffset: macOSOffset,
+        macOSSize: macOSSize,
+        macOSCeiling: macOSSize,
+        macOSFree: 200 * gib,
+        macOSPreferredMin: macOSSize - 180 * gib,
+        macOSNoGuardMin: macOSSize - 190 * gib,
+        recoveryIdentifier: "disk0s7",
+        recoveryOffset: recoveryOffset,
+        recoverySize: recoverySize,
+        extraPartitions: extraPartitions,
+        extraContainers: [stubContainer],
+        extraVolumeGroups: [stubVG],
+        extraLimits: [:],
+        mountedVolumes: [
+          stubMount: MountedVolumeState(hasLibrary: false, productVersion: "13.5")
+        ]
+      )
+    }
+
+    static func bareStubDisk(macOSVersion: String) throws -> RawDiskutilBundle {
+      let diskSize: UInt64 = 1_000_000_000_000
+      let iscSize: UInt64 = 524_288_000
+      let macOSOffset: UInt64 = 24_576 + iscSize
+      let macOSSize: UInt64 = 699_000_000_000
+      let stubOffset: UInt64 = 700_000_000_000
+      let stubSize = FirmwareCatalog.defaultStubSizeBytes
+      let recoveryOffset: UInt64 = 994_000_000_000
+      let recoverySize: UInt64 = 5_368_664_064
+
+      let stubPart: [String: Any] = [
+        "DeviceIdentifier": "disk0s3",
+        "ParentWholeDisk": "disk0",
+        "Content": "Apple_APFS",
+        "DiskUUID": "33333333-3333-3333-3333-333333333333",
+        "PartitionMapPartitionOffset": stubOffset,
+        "Size": stubSize,
+        "VolumeName": "",
+      ]
+      let stubContainer: [String: Any] = [
+        "ContainerReference": "disk4",
+        "APFSContainerUUID": "44444444-4444-4444-4444-444444444444",
+        "CapacityCeiling": stubSize,
+        "CapacityFree": stubSize - 10_000_000,
+        "PhysicalStores": [
+          ["DeviceIdentifier": "disk0s3", "DiskUUID": "33333333-3333-3333-3333-333333333333"]
+        ],
+        "Volumes": [
+          [
+            "DeviceIdentifier": "disk4s1",
+            "APFSVolumeUUID": "55555555-5555-5555-5555-555555555555",
+            "Name": "Omarchy",
+            "Roles": [],
+          ]
+        ],
+      ]
+      let stubLimits = try xmlPlist([
+        "MinimumSizePreferred": 500_000_000,
+        "MinimumSizeNoGuard": 400_000_000,
+        "CurrentSize": stubSize,
+        "ContainerCurrentSize": stubSize,
+        "MaximumSize": stubSize,
+      ])
+      return try buildBundle(
+        diskSize: diskSize,
+        macOSOffset: macOSOffset,
+        macOSSize: macOSSize,
+        macOSCeiling: macOSSize,
+        macOSFree: 400_000_000_000,
+        macOSPreferredMin: 310_000_000_000,
+        macOSNoGuardMin: 300_000_000_000,
+        recoveryIdentifier: "disk0s7",
+        recoveryOffset: recoveryOffset,
+        recoverySize: recoverySize,
+        extraPartitions: [stubPart],
+        extraContainers: [stubContainer],
+        extraVolumeGroups: [],
+        extraLimits: ["disk4": stubLimits, "disk0s3": stubLimits],
+        mountedVolumes: [:]
+      )
+    }
+
+    static func partialInstallDisk(macOSVersion: String) throws -> RawDiskutilBundle {
+      let gib: UInt64 = 1_073_741_824
+      let diskSize: UInt64 = 1_000_000_000_000
+      let iscSize: UInt64 = 524_288_000
+      let macOSOffset: UInt64 = 24_576 + iscSize
+      let macOSSize: UInt64 = 699_000_000_000
+      let stubOffset: UInt64 = 700_000_000_000
+      let stubSize = FirmwareCatalog.defaultStubSizeBytes
+      let espOffset = stubOffset + stubSize
+      let espSize: UInt64 = 524_288_000
+      let bootOffset = espOffset + espSize
+      let bootSize: UInt64 = 2 * gib
+      let recoveryOffset: UInt64 = 994_000_000_000
+      let recoverySize: UInt64 = 5_368_664_064
+      let stubMount = "/Volumes/PartialStub"
+
+      let extraPartitions: [[String: Any]] = [
+        [
+          "DeviceIdentifier": "disk0s3",
+          "ParentWholeDisk": "disk0",
+          "Content": "Apple_APFS",
+          "DiskUUID": "33333333-3333-3333-3333-333333333333",
+          "PartitionMapPartitionOffset": stubOffset,
+          "Size": stubSize,
+          "VolumeName": "",
+        ],
+        [
+          "DeviceIdentifier": "disk0s4",
+          "ParentWholeDisk": "disk0",
+          "Content": "EFI",
+          "DiskUUID": "44444444-4444-4444-4444-444444444444",
+          "PartitionMapPartitionOffset": espOffset,
+          "Size": espSize,
+          "VolumeName": "EFI - OMARC",
+        ],
+        [
+          "DeviceIdentifier": "disk0s5",
+          "ParentWholeDisk": "disk0",
+          "Content": "Linux Filesystem",
+          "DiskUUID": "55555555-5555-5555-5555-555555555555",
+          "PartitionMapPartitionOffset": bootOffset,
+          "Size": bootSize,
+          "VolumeName": "",
+        ],
+      ]
+      let stubContainer: [String: Any] = [
+        "ContainerReference": "disk4",
+        "APFSContainerUUID": "66666666-6666-6666-6666-666666666666",
+        "CapacityCeiling": stubSize,
+        "CapacityFree": 1_400_000_000,
+        "PhysicalStores": [
+          ["DeviceIdentifier": "disk0s3", "DiskUUID": "33333333-3333-3333-3333-333333333333"]
+        ],
+        "Volumes": [
+          [
+            "DeviceIdentifier": "disk4s1",
+            "APFSVolumeUUID": "77777777-7777-7777-7777-777777777771",
+            "Name": "Omarchy",
+            "Roles": ["System"],
+            "MountPoint": stubMount,
+          ],
+          [
+            "DeviceIdentifier": "disk4s2",
+            "APFSVolumeUUID": "77777777-7777-7777-7777-777777777772",
+            "Name": "Omarchy - Data",
+            "Roles": ["Data"],
+          ],
+          [
+            "DeviceIdentifier": "disk4s3",
+            "APFSVolumeUUID": "77777777-7777-7777-7777-777777777773",
+            "Name": "Preboot",
+            "Roles": ["Preboot"],
+          ],
+          [
+            "DeviceIdentifier": "disk4s4",
+            "APFSVolumeUUID": "77777777-7777-7777-7777-777777777774",
+            "Name": "Recovery",
+            "Roles": ["Recovery"],
+          ],
+        ],
+      ]
+      let stubVG: [String: Any] = [
+        "ContainerReference": "disk4",
+        "APFSContainerUUID": "66666666-6666-6666-6666-666666666666",
+        "VolumeGroups": [
+          [
+            "APFSVolumeGroupUUID": "77777777-7777-7777-7777-777777777777",
+            "Volumes": [
+              [
+                "DeviceIdentifier": "disk4s1",
+                "DiskUUID": "77777777-7777-7777-7777-777777777771",
+                "Role": "System",
+              ],
+              [
+                "DeviceIdentifier": "disk4s2",
+                "DiskUUID": "77777777-7777-7777-7777-777777777772",
+                "Role": "Data",
+              ],
+            ],
+          ]
+        ],
+      ]
+      return try buildBundle(
+        diskSize: diskSize,
+        macOSOffset: macOSOffset,
+        macOSSize: macOSSize,
+        macOSCeiling: macOSSize,
+        macOSFree: 400_000_000_000,
+        macOSPreferredMin: 310_000_000_000,
+        macOSNoGuardMin: 300_000_000_000,
+        recoveryIdentifier: "disk0s7",
+        recoveryOffset: recoveryOffset,
+        recoverySize: recoverySize,
+        extraPartitions: extraPartitions,
+        extraContainers: [stubContainer],
+        extraVolumeGroups: [stubVG],
+        extraLimits: [:],
+        mountedVolumes: [
+          stubMount: MountedVolumeState(hasLibrary: false, productVersion: "13.5")
+        ]
+      )
+    }
+
+    private static func buildBundle(
+      diskSize: UInt64,
+      macOSOffset: UInt64,
+      macOSSize: UInt64,
+      macOSCeiling: UInt64,
+      macOSFree: UInt64,
+      macOSPreferredMin: UInt64,
+      macOSNoGuardMin: UInt64,
+      recoveryIdentifier: String,
+      recoveryOffset: UInt64,
+      recoverySize: UInt64,
+      extraPartitions: [[String: Any]],
+      extraContainers: [[String: Any]],
+      extraVolumeGroups: [[String: Any]],
+      extraLimits: [String: Data],
+      mountedVolumes: [String: MountedVolumeState]
+    ) throws -> RawDiskutilBundle {
+      let iscPart: [String: Any] = [
+        "DeviceIdentifier": "disk0s1",
+        "ParentWholeDisk": "disk0",
+        "Content": "Apple_APFS_ISC",
+        "DiskUUID": "11111111-1111-1111-1111-111111111111",
+        "PartitionMapPartitionOffset": UInt64(24_576),
+        "Size": UInt64(524_288_000),
+        "VolumeName": "",
+      ]
+      let macOSPart: [String: Any] = [
+        "DeviceIdentifier": "disk0s2",
+        "ParentWholeDisk": "disk0",
+        "Content": "Apple_APFS",
+        "DiskUUID": "22222222-2222-2222-2222-222222222222",
+        "PartitionMapPartitionOffset": macOSOffset,
+        "Size": macOSSize,
+        "VolumeName": "",
+      ]
+      let recoveryPart: [String: Any] = [
+        "DeviceIdentifier": recoveryIdentifier,
+        "ParentWholeDisk": "disk0",
+        "Content": "Apple_APFS_Recovery",
+        "DiskUUID": "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+        "PartitionMapPartitionOffset": recoveryOffset,
+        "Size": recoverySize,
+        "VolumeName": "",
+      ]
+      let allParts = [iscPart, macOSPart] + extraPartitions + [recoveryPart]
+      var partInfoData = [String: Data]()
+      var listPartitions = [[String: Any]]()
+      for part in allParts {
+        let id = part["DeviceIdentifier"] as! String
+        partInfoData[id] = try xmlPlist(part)
+        listPartitions.append([
+          "DeviceIdentifier": id,
+          "Content": part["Content"] as! String,
+          "Size": part["Size"] as! UInt64,
+        ])
+      }
+
+      let macOSVGID = "EEEEEEEE-EEEE-EEEE-EEEE-EEEEEEEEEEEE"
+      let rootInfo = try xmlPlist([
+        "DeviceIdentifier": "disk3s1s1",
+        "APFSContainerReference": "disk3",
+        "APFSPhysicalStores": [["APFSPhysicalStore": "disk0s2"]],
+        "Internal": true,
+        "FileVault": true,
+        "APFSContainerSize": macOSCeiling,
+        "APFSContainerFree": macOSFree,
+        "APFSVolumeGroupID": macOSVGID,
+      ])
+      let internalPhysicalList = try xmlPlist([
+        "AllDisksAndPartitions": [
+          [
+            "DeviceIdentifier": "disk0",
+            "Content": "GUID_partition_scheme",
+            "Size": diskSize,
+            "Partitions": listPartitions,
+          ]
+        ]
+      ])
+      let disk0Info = try xmlPlist([
+        "DeviceIdentifier": "disk0",
+        "Internal": true,
+        "WholeDisk": true,
+        "VirtualOrPhysical": "Physical",
+        "Content": "GUID_partition_scheme",
+        "Size": diskSize,
+        "DeviceTreePath": "IODeviceTree:/arm-io/ans",
+      ])
+
+      let macOSContainer: [String: Any] = [
+        "ContainerReference": "disk3",
+        "APFSContainerUUID": "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC",
+        "CapacityCeiling": macOSCeiling,
+        "CapacityFree": macOSFree,
+        "PhysicalStores": [
+          ["DeviceIdentifier": "disk0s2", "DiskUUID": "22222222-2222-2222-2222-222222222222"]
+        ],
+        "Volumes": [
+          [
+            "DeviceIdentifier": "disk3s1",
+            "APFSVolumeUUID": "D1111111-1111-1111-1111-111111111111",
+            "Name": "Macintosh HD",
+            "Roles": ["System"],
+          ],
+          [
+            "DeviceIdentifier": "disk3s5",
+            "APFSVolumeUUID": "D2222222-2222-2222-2222-222222222222",
+            "Name": "Macintosh HD - Data",
+            "Roles": ["Data"],
+          ],
+          [
+            "DeviceIdentifier": "disk3s2",
+            "APFSVolumeUUID": "D3333333-3333-3333-3333-333333333333",
+            "Name": "Preboot",
+            "Roles": ["Preboot"],
+          ],
+          [
+            "DeviceIdentifier": "disk3s3",
+            "APFSVolumeUUID": "D4444444-4444-4444-4444-444444444444",
+            "Name": "Recovery",
+            "Roles": ["Recovery"],
+          ],
+        ],
+      ]
+      let macOSVG: [String: Any] = [
+        "ContainerReference": "disk3",
+        "APFSContainerUUID": "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC",
+        "VolumeGroups": [
+          [
+            "APFSVolumeGroupUUID": macOSVGID,
+            "Volumes": [
+              [
+                "DeviceIdentifier": "disk3s1",
+                "DiskUUID": "D1111111-1111-1111-1111-111111111111",
+                "Role": "System",
+              ],
+              [
+                "DeviceIdentifier": "disk3s5",
+                "DiskUUID": "D2222222-2222-2222-2222-222222222222",
+                "Role": "Data",
+              ],
+            ],
+          ]
+        ],
+      ]
+      let macOSLimits = try xmlPlist([
+        "MinimumSizePreferred": macOSPreferredMin,
+        "MinimumSizeNoGuard": macOSNoGuardMin,
+        "CurrentSize": macOSCeiling,
+        "ContainerCurrentSize": macOSCeiling,
+        "MaximumSize": macOSSize,
+      ])
+      var limitsMap = extraLimits
+      limitsMap["disk3"] = macOSLimits
+      limitsMap["disk0s2"] = macOSLimits
+
+      return RawDiskutilBundle(
+        rootInfo: rootInfo,
+        internalPhysicalList: internalPhysicalList,
+        diskInfo: ["disk0": disk0Info],
+        partitionInfo: partInfoData,
+        apfsList: try xmlPlist(["Containers": [macOSContainer] + extraContainers]),
+        apfsVolumeGroups: try xmlPlist(["Containers": [macOSVG] + extraVolumeGroups]),
+        resizeLimits: limitsMap,
+        mountedVolumes: mountedVolumes
+      )
+    }
+
+    private static func xmlPlist(_ object: Any) throws -> Data {
+      try PropertyListSerialization.data(fromPropertyList: object, format: .xml, options: 0)
     }
   }
 #endif

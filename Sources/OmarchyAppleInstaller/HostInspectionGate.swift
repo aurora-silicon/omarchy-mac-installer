@@ -410,10 +410,16 @@
     public struct EngineInspectionOutput: Sendable {
       public let validated: ValidatedEngineTranscript
       public let transcript: Data
+      public let recognition: StorageInstallRecognition?
 
-      public init(validated: ValidatedEngineTranscript, transcript: Data) {
+      public init(
+        validated: ValidatedEngineTranscript,
+        transcript: Data,
+        recognition: StorageInstallRecognition? = nil
+      ) {
         self.validated = validated
         self.transcript = transcript
+        self.recognition = recognition
       }
     }
 
@@ -466,7 +472,10 @@
       },
       planner: NativeInstallPlanner = NativeInstallPlanner(),
       metadata: InstallerPayloadMetadata = .bundledDefault,
-      onTopologyCaptured: (@Sendable (StorageTopology) -> Void)? = nil
+      onTopologyCaptured: (@Sendable (StorageTopology) -> Void)? = nil,
+      onRecognitionCaptured: (@Sendable (StorageInstallRecognition) -> Void)? = nil,
+      fallbackInspectEngine:
+        (@Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput)? = nil
     ) -> HostInspectionGate {
       final class CapturedTopologyBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -501,17 +510,40 @@
             )
           }.value
         },
-        inspectEngine: { _ in
+        inspectEngine: { host in
           let firmware = try await readFirmware()
-          let result = try planner.inspect(
-            topology: box.load(),
-            firmware: firmware,
-            metadata: metadata
-          )
-          return EngineInspectionOutput(
-            validated: result.validated,
-            transcript: result.transcript
-          )
+          let topology = box.load()
+          do {
+            let result = try planner.inspect(
+              topology: topology,
+              firmware: firmware,
+              metadata: metadata
+            )
+            if let recognition = result.recognition {
+              onRecognitionCaptured?(recognition)
+            }
+            return EngineInspectionOutput(
+              validated: result.validated,
+              transcript: result.transcript,
+              recognition: result.recognition
+            )
+          } catch NativePlanningError.unverifiedUnmountedOSContainer(let partitionIdentifier) {
+            let recognition = topology?.recognizeForInstall(osLabel: metadata.defaultOSName)
+            if let recognition {
+              onRecognitionCaptured?(recognition)
+            }
+            if let fallbackInspectEngine {
+              let fallback = try await fallbackInspectEngine(host)
+              return EngineInspectionOutput(
+                validated: fallback.validated,
+                transcript: fallback.transcript,
+                recognition: fallback.recognition ?? recognition
+              )
+            }
+            throw NativePlanningError.unverifiedUnmountedOSContainer(
+              partitionIdentifier: partitionIdentifier
+            )
+          }
         }
       )
     }

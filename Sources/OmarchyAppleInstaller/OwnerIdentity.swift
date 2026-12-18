@@ -9,6 +9,7 @@
     case credentialsRejected
     case notLocalAdministrator
     case invalidUUID(String)
+    case sourceSystemVolumeUnavailable
     case sourceGroupIdentityChanged
     case sourcePrebootIdentityChanged
     case prebootAdminMetadataUnavailable
@@ -76,12 +77,20 @@
     case installConfWrite
     /// Executing an Omarchy installation bound to the source macOS volume.
     /// Requires OpenDirectory auth + APFS `VolumeOwner` + Preboot admin
-    /// metadata (distinct from local `admin` group membership).
+    /// metadata (distinct from local `admin` group membership), cross-checked
+    /// against live `diskutil` source resolution.
     case installExecution(SourceOwnerBootstrapContext)
+    /// Executing an Omarchy installation resolving the live source macOS
+    /// System volume (behind any mounted boot snapshot), volume group, and
+    /// Preboot volume directly from `diskutil` without trusting caller inputs.
+    case liveInstallExecution(targetGroupUUID: String? = nil)
     /// Authorizing RecoveryOS bootstrap enrollment.
     /// Requires OpenDirectory auth + APFS `VolumeOwner` + Preboot admin
     /// metadata and produces a validated `SourceBootstrapOwnerRecord`.
     case recoveryBootstrap(SourceOwnerBootstrapContext)
+    /// Authorizing RecoveryOS bootstrap enrollment using independently
+    /// resolved live `diskutil` source macOS identity.
+    case liveRecoveryBootstrap(targetGroupUUID: String? = nil)
 
     public var scope: OwnerAuthorizationScope {
       switch self {
@@ -91,9 +100,9 @@
         .removal
       case .installConfWrite:
         .installConfWrite
-      case .installExecution:
+      case .installExecution, .liveInstallExecution:
         .installExecution
-      case .recoveryBootstrap:
+      case .recoveryBootstrap, .liveRecoveryBootstrap:
         .recoveryBootstrap
       }
     }
@@ -417,27 +426,43 @@
     }
   }
 
-  /// Injectable read-only source of APFS `listUsers` and Preboot
-  /// `AdminUserRecoveryInfo.plist` bytes for `OwnerIdentityAuthorizer`.
-  public protocol SourceOwnerBootstrapReading: Sendable {
-    func readListUsersPlist(volumeUUID: UUID) throws -> Data
-    func readPrebootAdminRecoveryInfoPlist(
-      prebootMountPath: String,
-      sourceGroupUUID: UUID
-    ) throws -> Data
+  /// Injectable read-only `diskutil` querier for resolving the live booted
+  /// macOS System volume (behind any mounted APFS boot snapshot), volume group,
+  /// and mounted Preboot volume without trusting caller-supplied UUIDs or paths.
+  protocol SourceOwnerSystemQuerying: Sendable {
+    func diskutilInfoPlist(target: String) throws -> Data
+    func apfsListPlist() throws -> Data
+    func apfsListUsersPlist(volumeUUID: UUID) throws -> Data
   }
 
-  /// Live macOS read-only reader using `diskutil apfs listUsers <uuid> -plist`
-  /// and symlink-free bounded file reads of `AdminUserRecoveryInfo.plist`.
-  public struct LiveSourceOwnerBootstrapReader: SourceOwnerBootstrapReading {
-    public static let maximumAdminPlistBytes = 4 * 1024 * 1024
-    private let timeout: TimeInterval
+  struct DiskutilSourceOwnerSystemQuerier: SourceOwnerSystemQuerying {
+    let timeout: TimeInterval
 
-    public init(timeout: TimeInterval = 30) {
-      self.timeout = timeout
+    func diskutilInfoPlist(target: String) throws -> Data {
+      do {
+        return try BoundedProcessRunner.run(
+          executable: "/usr/sbin/diskutil",
+          arguments: ["info", "-plist", target],
+          timeout: timeout
+        )
+      } catch {
+        throw OwnerIdentityError.ownershipProbeFailed("diskutil-info")
+      }
     }
 
-    public func readListUsersPlist(volumeUUID: UUID) throws -> Data {
+    func apfsListPlist() throws -> Data {
+      do {
+        return try BoundedProcessRunner.run(
+          executable: "/usr/sbin/diskutil",
+          arguments: ["apfs", "list", "-plist"],
+          timeout: timeout
+        )
+      } catch {
+        throw OwnerIdentityError.ownershipProbeFailed("diskutil-apfs-list")
+      }
+    }
+
+    func apfsListUsersPlist(volumeUUID: UUID) throws -> Data {
       do {
         return try BoundedProcessRunner.run(
           executable: "/usr/sbin/diskutil",
@@ -448,56 +473,314 @@
         throw OwnerIdentityError.ownershipProbeFailed("diskutil-apfs-listUsers")
       }
     }
+  }
+
+  /// Injectable read-only source of live source-OS resolution, APFS `listUsers`,
+  /// and Preboot `AdminUserRecoveryInfo.plist` bytes for `OwnerIdentityAuthorizer`.
+  public protocol SourceOwnerBootstrapReading: Sendable {
+    func resolveLiveSourceContext(
+      expectedSourceGroupUUID: String?,
+      targetGroupUUID: String?
+    ) throws -> SourceOwnerBootstrapContext
+    func readListUsersPlist(volumeUUID: UUID) throws -> Data
+    func readPrebootAdminRecoveryInfoPlist(
+      prebootMountPath: String,
+      sourceGroupUUID: UUID
+    ) throws -> Data
+  }
+
+  /// Live macOS read-only reader resolving the real APFS System volume (never
+  /// the mounted boot snapshot), enforcing volume-group uniqueness and Preboot
+  /// UUID identity (`omarchy_recovery.py:57-78,215-243`), and reading
+  /// `AdminUserRecoveryInfo.plist` with root-owned, symlink-free ancestor
+  /// traversal from `/`.
+  public struct LiveSourceOwnerBootstrapReader: SourceOwnerBootstrapReading {
+    public static let maximumAdminPlistBytes = 4 * 1024 * 1024
+    private let querier: any SourceOwnerSystemQuerying
+    private let rootMountPath: String
+    private let allowedOwnerUIDs: Set<uid_t>
+
+    public init(timeout: TimeInterval = 30) {
+      self.querier = DiskutilSourceOwnerSystemQuerier(timeout: timeout)
+      self.rootMountPath = "/"
+      self.allowedOwnerUIDs = [0]
+    }
+
+    init(
+      querier: any SourceOwnerSystemQuerying,
+      rootMountPath: String = "/",
+      allowedOwnerUIDs: Set<uid_t> = [0]
+    ) {
+      self.querier = querier
+      self.rootMountPath = rootMountPath
+      self.allowedOwnerUIDs = allowedOwnerUIDs
+    }
+
+    /// Resolves the live source macOS System volume behind any mounted APFS
+    /// boot snapshot, enforces volume-group uniqueness, and verifies the live
+    /// mounted Preboot volume UUID (`omarchy_recovery.py:57-78,215-243`).
+    public func resolveLiveSourceContext(
+      expectedSourceGroupUUID: String? = nil,
+      targetGroupUUID: String? = nil
+    ) throws -> SourceOwnerBootstrapContext {
+      let root = try parsePlist(
+        try querier.diskutilInfoPlist(target: rootMountPath),
+        role: "diskutil-info-root"
+      )
+      let sourceGroup = try APFSVolumeOwnershipResolver.canonicalUUID(
+        root["APFSVolumeGroupID"] as? String,
+        role: "sourceGroupUUID"
+      )
+      if let expectedSourceGroupUUID {
+        let expectedGroup = try APFSVolumeOwnershipResolver.canonicalUUID(
+          expectedSourceGroupUUID,
+          role: "expectedSourceGroupUUID"
+        )
+        guard sourceGroup == expectedGroup else {
+          throw OwnerIdentityError.sourceGroupIdentityChanged
+        }
+      }
+      if let targetGroupUUID {
+        let targetGroup = try APFSVolumeOwnershipResolver.canonicalUUID(
+          targetGroupUUID,
+          role: "targetGroupUUID"
+        )
+        guard sourceGroup != targetGroup else {
+          throw OwnerIdentityError.sourceGroupIdentityChanged
+        }
+      }
+      guard let booterDevice = root["BooterDeviceIdentifier"] as? String,
+        APFSVolumeIdentifier(booterDevice) != nil
+      else {
+        throw OwnerIdentityError.sourcePrebootIdentityChanged
+      }
+      let rootContainerReference = root["APFSContainerReference"] as? String
+
+      // Resolve the unique real APFS System volume for `sourceGroup` (never the
+      // mounted boot snapshot, e.g. `disk4s1s1`), matching `source_system_volume`.
+      let apfsList = try parsePlist(
+        try querier.apfsListPlist(),
+        role: "diskutil-apfs-list"
+      )
+      guard let containers = apfsList["Containers"] as? [[String: Any]] else {
+        throw OwnerIdentityError.ownershipProbeFailed("diskutil-apfs-list-containers")
+      }
+      var matchedSystemUUIDs = [UUID]()
+      for container in containers {
+        let volumes = (container["Volumes"] as? [[String: Any]]) ?? []
+        for volume in volumes {
+          let roles = (volume["Roles"] as? [String]) ?? []
+          guard roles.contains("System") else { continue }
+          let volumeUUID = try APFSVolumeOwnershipResolver.canonicalUUID(
+            volume["APFSVolumeUUID"] as? String,
+            role: "sourceSystemUUID"
+          )
+          let info = try parsePlist(
+            try querier.diskutilInfoPlist(target: volumeUUID.uuidString),
+            role: "diskutil-info-system"
+          )
+          guard
+            let rawGroup = info["APFSVolumeGroupID"] as? String,
+            rawGroup.uppercased() == sourceGroup.uuidString
+          else {
+            continue
+          }
+          let observedUUID = try APFSVolumeOwnershipResolver.canonicalUUID(
+            info["VolumeUUID"] as? String,
+            role: "sourceSystemUUID"
+          )
+          guard observedUUID == volumeUUID else {
+            throw OwnerIdentityError.sourceGroupIdentityChanged
+          }
+          matchedSystemUUIDs.append(volumeUUID)
+        }
+      }
+      guard matchedSystemUUIDs.count == 1 else {
+        throw OwnerIdentityError.sourceSystemVolumeUnavailable
+      }
+      let sourceSystemUUID = matchedSystemUUIDs[0]
+
+      // Verify the source Preboot device and mounted mount point carry the exact
+      // same Preboot VolumeUUID (`omarchy_recovery.py:231-233`).
+      let booterInfo = try parsePlist(
+        try querier.diskutilInfoPlist(target: booterDevice),
+        role: "diskutil-info-preboot-device"
+      )
+      if let rootContainerReference,
+        let booterContainer = booterInfo["APFSContainerReference"] as? String,
+        booterContainer != rootContainerReference
+      {
+        throw OwnerIdentityError.sourcePrebootIdentityChanged
+      }
+      let expectedPrebootUUID = try APFSVolumeOwnershipResolver.canonicalUUID(
+        booterInfo["VolumeUUID"] as? String,
+        role: "expectedSourcePrebootUUID"
+      )
+      guard let prebootMountPoint = booterInfo["MountPoint"] as? String,
+        prebootMountPoint.hasPrefix("/"),
+        !prebootMountPoint.contains("\0")
+      else {
+        throw OwnerIdentityError.sourcePrebootIdentityChanged
+      }
+      let mountedPrebootInfo = try parsePlist(
+        try querier.diskutilInfoPlist(target: prebootMountPoint),
+        role: "diskutil-info-preboot-mount"
+      )
+      let observedPrebootUUID = try APFSVolumeOwnershipResolver.canonicalUUID(
+        mountedPrebootInfo["VolumeUUID"] as? String,
+        role: "sourcePrebootUUID"
+      )
+      guard observedPrebootUUID == expectedPrebootUUID else {
+        throw OwnerIdentityError.sourcePrebootIdentityChanged
+      }
+
+      return SourceOwnerBootstrapContext(
+        sourceSystemUUID: sourceSystemUUID.uuidString,
+        sourceGroupUUID: sourceGroup.uuidString,
+        expectedSourceGroupUUID: sourceGroup.uuidString,
+        targetGroupUUID: targetGroupUUID,
+        sourcePrebootUUID: observedPrebootUUID.uuidString,
+        expectedSourcePrebootUUID: expectedPrebootUUID.uuidString,
+        sourcePrebootMountPath: prebootMountPoint
+      )
+    }
+
+    public func readListUsersPlist(volumeUUID: UUID) throws -> Data {
+      try querier.apfsListUsersPlist(volumeUUID: volumeUUID)
+    }
 
     public func readPrebootAdminRecoveryInfoPlist(
       prebootMountPath: String,
       sourceGroupUUID: UUID
     ) throws -> Data {
-      var currentFD = Darwin.open(
-        prebootMountPath,
-        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-      )
+      guard prebootMountPath.hasPrefix("/"),
+        !prebootMountPath.contains("\0")
+      else {
+        throw OwnerIdentityError.prebootAdminMetadataUnavailable
+      }
+      let mountComponents = prebootMountPath.split(
+        separator: "/",
+        omittingEmptySubsequences: true
+      ).map(String.init)
+      guard !mountComponents.isEmpty,
+        mountComponents.allSatisfy({ $0 != "." && $0 != ".." })
+      else {
+        throw OwnerIdentityError.prebootAdminMetadataUnavailable
+      }
+
+      var currentFD = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
       guard currentFD >= 0 else {
         throw OwnerIdentityError.prebootAdminMetadataUnavailable
       }
-      for component in [sourceGroupUUID.uuidString, "var", "db"] {
-        let nextFD = Darwin.openat(
-          currentFD,
-          component,
-          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        )
-        Darwin.close(currentFD)
-        guard nextFD >= 0 else {
+      do {
+        var rootStat = stat()
+        guard fstat(currentFD, &rootStat) == 0,
+          (rootStat.st_mode & S_IFMT) == S_IFDIR,
+          allowedOwnerUIDs.contains(rootStat.st_uid),
+          rootStat.st_mode & 0o022 == 0
+        else {
+          Darwin.close(currentFD)
           throw OwnerIdentityError.prebootAdminMetadataUnavailable
         }
-        currentFD = nextFD
+
+        // Walk every ancestor component of `prebootMountPath` from `/` with
+        // `O_NOFOLLOW`, rejecting symlinks, non-root ownership, and writable dirs.
+        var mountDevice = rootStat.st_dev
+        for component in mountComponents {
+          let nextFD = Darwin.openat(
+            currentFD,
+            component,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+          )
+          Darwin.close(currentFD)
+          guard nextFD >= 0 else {
+            throw OwnerIdentityError.prebootAdminMetadataUnavailable
+          }
+          var dirStat = stat()
+          guard fstat(nextFD, &dirStat) == 0,
+            (dirStat.st_mode & S_IFMT) == S_IFDIR,
+            allowedOwnerUIDs.contains(dirStat.st_uid),
+            dirStat.st_mode & 0o022 == 0
+          else {
+            Darwin.close(nextFD)
+            throw OwnerIdentityError.prebootAdminMetadataUnavailable
+          }
+          currentFD = nextFD
+          mountDevice = dirStat.st_dev
+        }
+
+        // Walk `<sourceGroupUUID>/var/db` staying strictly on `mountDevice`.
+        // Stock Apple Silicon macOS creates `/System/Volumes/Preboot/<VG>` with
+        // mode 0777 owned by `root:wheel` while `Preboot`, `var`, `db`, and
+        // `AdminUserRecoveryInfo.plist` are root-owned and non-group/world-writable.
+        let innerDirectories: [(name: String, requireNonWritable: Bool)] = [
+          (sourceGroupUUID.uuidString, false),
+          ("var", true),
+          ("db", true),
+        ]
+        for entry in innerDirectories {
+          let nextFD = Darwin.openat(
+            currentFD,
+            entry.name,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+          )
+          Darwin.close(currentFD)
+          guard nextFD >= 0 else {
+            throw OwnerIdentityError.prebootAdminMetadataUnavailable
+          }
+          var dirStat = stat()
+          guard fstat(nextFD, &dirStat) == 0,
+            (dirStat.st_mode & S_IFMT) == S_IFDIR,
+            dirStat.st_dev == mountDevice,
+            allowedOwnerUIDs.contains(dirStat.st_uid),
+            !entry.requireNonWritable || (dirStat.st_mode & 0o022 == 0)
+          else {
+            Darwin.close(nextFD)
+            throw OwnerIdentityError.prebootAdminMetadataUnavailable
+          }
+          currentFD = nextFD
+        }
+
+        let fd = Darwin.openat(
+          currentFD,
+          "AdminUserRecoveryInfo.plist",
+          O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+        )
+        Darwin.close(currentFD)
+        guard fd >= 0 else {
+          throw OwnerIdentityError.prebootAdminMetadataUnavailable
+        }
+        defer { Darwin.close(fd) }
+        var status = stat()
+        guard fstat(fd, &status) == 0,
+          (status.st_mode & S_IFMT) == S_IFREG,
+          status.st_dev == mountDevice,
+          allowedOwnerUIDs.contains(status.st_uid),
+          status.st_mode & 0o022 == 0,
+          status.st_size > 0,
+          status.st_size <= Self.maximumAdminPlistBytes
+        else {
+          throw OwnerIdentityError.prebootAdminMetadataUnavailable
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? handle.read(upToCount: Self.maximumAdminPlistBytes + 1),
+          data.count == Int(status.st_size)
+        else {
+          throw OwnerIdentityError.prebootAdminMetadataUnavailable
+        }
+        return data
       }
-      let fd = Darwin.openat(
-        currentFD,
-        "AdminUserRecoveryInfo.plist",
-        O_RDONLY | O_NOFOLLOW | O_CLOEXEC
-      )
-      Darwin.close(currentFD)
-      guard fd >= 0 else {
-        throw OwnerIdentityError.prebootAdminMetadataUnavailable
-      }
-      defer { Darwin.close(fd) }
-      var status = stat()
-      guard fstat(fd, &status) == 0,
-        (status.st_mode & S_IFMT) == S_IFREG,
-        status.st_mode & 0o022 == 0,
-        status.st_size > 0,
-        status.st_size <= Self.maximumAdminPlistBytes
+    }
+
+    private func parsePlist(_ data: Data, role: String) throws -> [String: Any] {
+      guard
+        let plist = try? PropertyListSerialization.propertyList(
+          from: data, options: [], format: nil
+        ) as? [String: Any]
       else {
-        throw OwnerIdentityError.prebootAdminMetadataUnavailable
+        throw OwnerIdentityError.ownershipProbeFailed(role)
       }
-      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-      guard let data = try? handle.read(upToCount: Self.maximumAdminPlistBytes + 1),
-        data.count == Int(status.st_size)
-      else {
-        throw OwnerIdentityError.prebootAdminMetadataUnavailable
-      }
-      return data
+      return plist
     }
   }
 
@@ -568,13 +851,108 @@
           verifiedAPFSVolumeOwner: true,
           bootstrapRecord: record
         )
+
+      case .liveInstallExecution(let targetGroupUUID),
+        .liveRecoveryBootstrap(let targetGroupUUID):
+        let record = try verifyLiveSourceVolumeOwner(
+          username: authorization.username,
+          targetGroupUUID: targetGroupUUID
+        )
+        return OwnerAuthorizationReceipt(
+          username: authorization.username,
+          scope: operation.scope,
+          verifiedLocalAdministrator: false,
+          verifiedAPFSVolumeOwner: true,
+          bootstrapRecord: record
+        )
       }
     }
 
-    /// Read-only precheck verifying whether `username` is a live APFS
-    /// `VolumeOwner` present in source Preboot `AdminUserRecoveryInfo.plist`,
-    /// without prompting for or handling any password.
+    /// Read-only precheck that independently resolves the live source macOS
+    /// System volume (behind any mounted boot snapshot), volume group, and
+    /// Preboot volume UUID, then verifies `username` is a live APFS
+    /// `VolumeOwner` present in Preboot `AdminUserRecoveryInfo.plist`.
+    public func verifyLiveSourceVolumeOwner(
+      username: String,
+      targetGroupUUID: String? = nil
+    ) throws -> SourceBootstrapOwnerRecord {
+      let liveContext = try bootstrapReader.resolveLiveSourceContext(
+        expectedSourceGroupUUID: nil,
+        targetGroupUUID: targetGroupUUID
+      )
+      return try verifyResolvedSourceVolumeOwner(
+        username: username,
+        context: liveContext
+      )
+    }
+
+    /// Read-only precheck verifying `username` against `context` after
+    /// independently re-resolving the live source System volume, volume group,
+    /// and mounted Preboot identity (never trusting caller-supplied UUIDs or
+    /// mount paths alone).
     public func verifySourceVolumeOwner(
+      username: String,
+      context: SourceOwnerBootstrapContext
+    ) throws -> SourceBootstrapOwnerRecord {
+      let expectedSystem = try APFSVolumeOwnershipResolver.canonicalUUID(
+        context.sourceSystemUUID,
+        role: "sourceSystemUUID"
+      )
+      let expectedGroup = try APFSVolumeOwnershipResolver.canonicalUUID(
+        context.sourceGroupUUID,
+        role: "sourceGroupUUID"
+      )
+      let expectedContextGroup = try APFSVolumeOwnershipResolver.canonicalUUID(
+        context.expectedSourceGroupUUID,
+        role: "expectedSourceGroupUUID"
+      )
+      guard expectedGroup == expectedContextGroup else {
+        throw OwnerIdentityError.sourceGroupIdentityChanged
+      }
+      let expectedPreboot = try APFSVolumeOwnershipResolver.canonicalUUID(
+        context.sourcePrebootUUID,
+        role: "sourcePrebootUUID"
+      )
+      let expectedContextPreboot = try APFSVolumeOwnershipResolver.canonicalUUID(
+        context.expectedSourcePrebootUUID,
+        role: "expectedSourcePrebootUUID"
+      )
+      guard expectedPreboot == expectedContextPreboot else {
+        throw OwnerIdentityError.sourcePrebootIdentityChanged
+      }
+
+      let liveContext = try bootstrapReader.resolveLiveSourceContext(
+        expectedSourceGroupUUID: expectedContextGroup.uuidString,
+        targetGroupUUID: context.targetGroupUUID
+      )
+      let liveSystem = try APFSVolumeOwnershipResolver.canonicalUUID(
+        liveContext.sourceSystemUUID,
+        role: "sourceSystemUUID"
+      )
+      let liveGroup = try APFSVolumeOwnershipResolver.canonicalUUID(
+        liveContext.sourceGroupUUID,
+        role: "sourceGroupUUID"
+      )
+      let livePreboot = try APFSVolumeOwnershipResolver.canonicalUUID(
+        liveContext.sourcePrebootUUID,
+        role: "sourcePrebootUUID"
+      )
+      guard liveSystem == expectedSystem, liveGroup == expectedGroup else {
+        throw OwnerIdentityError.sourceGroupIdentityChanged
+      }
+      guard livePreboot == expectedPreboot,
+        liveContext.sourcePrebootMountPath == context.sourcePrebootMountPath
+      else {
+        throw OwnerIdentityError.sourcePrebootIdentityChanged
+      }
+
+      return try verifyResolvedSourceVolumeOwner(
+        username: username,
+        context: liveContext
+      )
+    }
+
+    private func verifyResolvedSourceVolumeOwner(
       username: String,
       context: SourceOwnerBootstrapContext
     ) throws -> SourceBootstrapOwnerRecord {

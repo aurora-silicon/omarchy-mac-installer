@@ -18,7 +18,13 @@
       XCTAssertEqual(topology.macOSPhysicalStoreIdentifier, "disk0s2")
       XCTAssertEqual(topology.macOSResizeLimits.minimumPreferredSizeBytes, 221_653_866_905)
       XCTAssertEqual(topology.macOSResizeLimits.minimumNoGuardSizeBytes, 210_916_448_665)
+      XCTAssertEqual(topology.macOSResizeLimits.currentSizeBytes, 953_999_998_976)
+      XCTAssertEqual(topology.macOSResizeLimits.containerCurrentSizeBytes, 953_999_998_976)
       XCTAssertEqual(topology.macOSResizeLimits.maximumSizeBytes, 994_662_584_320)
+      XCTAssertEqual(
+        topology.noGuardShrinkableBytes,
+        953_999_998_976 - 210_916_448_665
+      )
       XCTAssertEqual(topology.trappedContainerBytes, 0)
       XCTAssertEqual(topology.recognizeForInstall(), .clean)
 
@@ -305,6 +311,7 @@
       )
       let probeCount = Counter()
       let captured = Box<StorageTopology>()
+      let capturedRecognition = Box<StorageInstallRecognition>()
       let gate = HostInspectionGate.native(
         observeHelperWork: { .idle },
         detectActiveResize: { .none },
@@ -327,7 +334,8 @@
           )
         },
         readFirmware: { firmware },
-        onTopologyCaptured: { captured.set($0) }
+        onTopologyCaptured: { captured.set($0) },
+        onRecognitionCaptured: { capturedRecognition.set($0) }
       )
 
       let outcome = try await gate.run(
@@ -339,6 +347,7 @@
       }
       XCTAssertEqual(probeCount.value, 1)
       XCTAssertEqual(captured.get(), topology)
+      XCTAssertEqual(capturedRecognition.get(), .clean)
       XCTAssertEqual(host.identity.deviceIdentifier, "apple,j314s")
       XCTAssertEqual(engine?.support, .supported)
       // `makeTopologyWithMiddlePartitions(middle: [])` has both macOS resize
@@ -411,6 +420,355 @@
       XCTAssertEqual(topology.macOSContainerIdentifier, host.storage.containerIdentifier)
       XCTAssertGreaterThan(topology.diskSizeBytes, 0)
       XCTAssertGreaterThan(topology.macOSResizeLimits.minimumPreferredSizeBytes, 0)
+    }
+
+    func testProbeFailsClosedOnMissingPartitionsMissingISCMissingMacOSStoreAndDuplicateAPFSVolume()
+      throws
+    {
+      let fixture = try fixtureDirectory("m1-pro-2026-09-28/after-make-space")
+
+      // 1. Missing `Partitions` key in `diskutil list -plist internal physical` must fail closed
+      //    and never synthesize whole-disk free space.
+      let missingPartitionsRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .internalPhysicalDisks = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        var disks = try XCTUnwrap(plist["AllDisksAndPartitions"] as? [[String: Any]])
+        disks[0].removeValue(forKey: "Partitions")
+        plist["AllDisksAndPartitions"] = disks
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: missingPartitionsRunner).probe()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .invalidCommandResponse("diskutil-list-internal-physical.Partitions")
+        )
+      }
+
+      // 2. Empty `Partitions` array fails closed, and empty `StorageTopology.partitions` never
+      //    synthesizes a whole-disk free segment.
+      let emptyPartitionsRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .internalPhysicalDisks = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        var disks = try XCTUnwrap(plist["AllDisksAndPartitions"] as? [[String: Any]])
+        disks[0]["Partitions"] = []
+        plist["AllDisksAndPartitions"] = disks
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: emptyPartitionsRunner).probe()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .invalidCommandResponse("diskutil-list-internal-physical.Partitions")
+        )
+      }
+      let emptyTopology = StorageTopology(
+        diskIdentifier: "disk0",
+        diskSizeBytes: 512_000_000_000,
+        isInternal: true,
+        fileVaultEnabled: true,
+        macOSContainerIdentifier: "disk3",
+        macOSContainerUUID: "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC",
+        macOSPhysicalStoreIdentifier: "disk0s2",
+        macOSPhysicalStoreUUID: "22222222-2222-2222-2222-222222222222",
+        macOSContainerSizeBytes: 500_000_000_000,
+        macOSContainerCeilingBytes: 500_000_000_000,
+        macOSContainerFreeBytes: 200_000_000_000,
+        macOSPhysicalStoreSizeBytes: 500_000_000_000,
+        macOSResizeLimits: APFSResizeLimits(minimumPreferredSizeBytes: 300_000_000_000),
+        partitions: [],
+        containers: []
+      )
+      XCTAssertTrue(emptyTopology.diskSegments.isEmpty)
+
+      // 3. Missing `Apple_APFS_ISC` at Partitions[0] fails closed.
+      let missingISCRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .internalPhysicalDisks = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        var disks = try XCTUnwrap(plist["AllDisksAndPartitions"] as? [[String: Any]])
+        var parts = try XCTUnwrap(disks[0]["Partitions"] as? [[String: Any]])
+        parts.removeFirst()  // drop disk0s1 (Apple_APFS_ISC)
+        disks[0]["Partitions"] = parts
+        plist["AllDisksAndPartitions"] = disks
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: missingISCRunner).probe()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .unsupportedStorage("missing-apple-apfs-isc")
+        )
+      }
+
+      // 4. Missing macOS physical store (`disk0s2`) in `Partitions` fails closed.
+      let missingStoreRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .internalPhysicalDisks = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        var disks = try XCTUnwrap(plist["AllDisksAndPartitions"] as? [[String: Any]])
+        let parts = try XCTUnwrap(disks[0]["Partitions"] as? [[String: Any]])
+        disks[0]["Partitions"] = parts.filter { ($0["DeviceIdentifier"] as? String) != "disk0s2" }
+        plist["AllDisksAndPartitions"] = disks
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: missingStoreRunner).probe()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .unsupportedStorage("missing-macos-physical-store")
+        )
+      }
+
+      // 5. Duplicate APFS volume `DeviceIdentifier` fails closed instead of trapping.
+      let duplicateVolumeRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .apfsListAll = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        var containers = try XCTUnwrap(plist["Containers"] as? [[String: Any]])
+        let rootIdx = try XCTUnwrap(
+          containers.firstIndex { ($0["ContainerReference"] as? String) == "disk4" }
+        )
+        var vols = try XCTUnwrap(containers[rootIdx]["Volumes"] as? [[String: Any]])
+        vols.append(vols[0])
+        containers[rootIdx]["Volumes"] = vols
+        plist["Containers"] = containers
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: duplicateVolumeRunner).probe()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .invalidCommandResponse("diskutil-apfs-duplicate-volume")
+        )
+      }
+
+      // 6. Invalid `MinimumSizeNoGuard > MinimumSizePreferred` or mismatched `ContainerCurrentSize`
+      //    fails closed.
+      let badNoGuardRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .apfsResizeLimits = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        plist["MinimumSizeNoGuard"] = 300_000_000_000  // > MinimumSizePreferred (221 GB)
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: badNoGuardRunner).probe()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .unsupportedStorage("invalid-apfs-size-relationship")
+        )
+      }
+
+      let badContainerCurrentRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .apfsResizeLimits = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        plist["ContainerCurrentSize"] = 123_456_789
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      XCTAssertThrowsError(try StorageTopologyProbe(commands: badContainerCurrentRunner).probe()) {
+        XCTAssertEqual(
+          $0 as? AppleSiliconHostInspectionError,
+          .unsupportedStorage("invalid-apfs-size-relationship")
+        )
+      }
+    }
+
+    func testProbeDoesNotFabricateVersionStringsAndDistinguishesUnmountedFromMountedVolumes()
+      throws
+    {
+      let fixture = try fixtureDirectory("m1-pro-2026-09-28/converged-before")
+
+      // 1. Default unmounted `disk2s2` ("Omarchy") in real converged fixture is marked
+      //    `.unmountedUnverified` with `version == nil` (never fabricated `"stub"`).
+      let unmountedTopology = try StorageTopologyProbe(
+        commands: RecordingFixtureRunner(directory: fixture)
+      ).probe()
+      let unmountedStubContainer = try XCTUnwrap(
+        unmountedTopology.container(forPhysicalStore: "disk0s3")
+      )
+      XCTAssertEqual(unmountedStubContainer.osInstallations.count, 1)
+      XCTAssertEqual(
+        unmountedStubContainer.osInstallations[0].inspectionState,
+        .unmountedUnverified
+      )
+      XCTAssertNil(unmountedStubContainer.osInstallations[0].version)
+      XCTAssertFalse(unmountedStubContainer.osInstallations[0].isVerifiedStub)
+      // Strict completeExistingInstalls(includeUnmountedStubCandidates: false) requires verified stub,
+      // while recognizeForInstall() still catches the unmounted 4-partition Omarchy install!
+      XCTAssertTrue(unmountedTopology.completeExistingInstalls().isEmpty)
+      guard case .completeInstalls(let recognized) = unmountedTopology.recognizeForInstall() else {
+        return XCTFail("Expected .completeInstalls for unmounted Omarchy install")
+      }
+      XCTAssertEqual(recognized.count, 1)
+
+      // 2. When `disk2s2` IS mounted with missing `SystemVersion.plist` and no `/Library`,
+      //    Swift leaves `version == nil` (never fabricates `"stub"`!) and sets `isVerifiedStub`.
+      let mountedRunner = OverrideFixtureRunner(directory: fixture) { command, data in
+        guard case .apfsListAll = command else { return data }
+        var plist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        var containers = try XCTUnwrap(plist["Containers"] as? [[String: Any]])
+        let idx = try XCTUnwrap(
+          containers.firstIndex { ($0["ContainerReference"] as? String) == "disk2" }
+        )
+        var vols = try XCTUnwrap(containers[idx]["Volumes"] as? [[String: Any]])
+        let sysIdx = try XCTUnwrap(
+          vols.firstIndex { ($0["DeviceIdentifier"] as? String) == "disk2s2" }
+        )
+        vols[sysIdx]["MountPoint"] = "/Volumes/OmarchyStub"
+        containers[idx]["Volumes"] = vols
+        plist["Containers"] = containers
+        return try PropertyListSerialization.data(
+          fromPropertyList: plist, format: .xml, options: 0
+        )
+      }
+      let mountedInspector = StubMountedSystemInspector(
+        libraryPaths: [],
+        versions: [:]  // missing SystemVersion.plist!
+      )
+      let mountedTopology = try StorageTopologyProbe(
+        commands: mountedRunner,
+        mountedVolumes: mountedInspector
+      ).probe()
+      let mountedStub = try XCTUnwrap(
+        mountedTopology.container(forPhysicalStore: "disk0s3")?.osInstallations.first
+      )
+      XCTAssertEqual(mountedStub.inspectionState, .verifiedMounted)
+      XCTAssertTrue(mountedStub.isVerifiedStub)
+      XCTAssertNil(mountedStub.version)
+    }
+
+    func testUnrelatedNonOmarchyLinuxPartitionsAreNotMisclassifiedAsOmarchyPartialInstall() {
+      let fedoraStub = StoragePartition(
+        identifier: "disk0s3",
+        uuid: "33333333-3333-3333-3333-333333333333",
+        contentType: "Apple_APFS",
+        offsetBytes: 700_000_000_000,
+        sizeBytes: FirmwareCatalog.defaultStubSizeBytes
+      )
+      let fedoraESP = StoragePartition(
+        identifier: "disk0s4",
+        uuid: "44444444-4444-4444-4444-444444444444",
+        contentType: "EFI",
+        offsetBytes: fedoraStub.endBytes,
+        sizeBytes: 524_288_000,
+        volumeName: "EFI - FEDOR"
+      )
+      let fedoraRoot = StoragePartition(
+        identifier: "disk0s5",
+        uuid: "55555555-5555-5555-5555-555555555555",
+        contentType: "Linux Filesystem",
+        offsetBytes: fedoraESP.endBytes,
+        sizeBytes: 100_000_000_000
+      )
+      let fedoraContainer = StorageAPFSContainer(
+        containerReference: "disk4",
+        containerUUID: "66666666-6666-6666-6666-666666666666",
+        physicalStoreIdentifier: "disk0s3",
+        physicalStoreUUID: fedoraStub.uuid,
+        capacityCeilingBytes: fedoraStub.sizeBytes,
+        capacityFreeBytes: 1_400_000_000,
+        volumes: [],
+        osInstallations: [
+          StorageAPFSOSInstallation(
+            volumeGroupUUID: "77777777-7777-7777-7777-777777777777",
+            label: "Fedora",
+            isStub: true,
+            version: "13.5",
+            systemVolumeIdentifier: "disk4s1",
+            dataVolumeIdentifier: "disk4s2"
+          )
+        ]
+      )
+      let topology = Self.makeTopologyWithMiddlePartitions(
+        middle: [fedoraStub, fedoraESP, fedoraRoot],
+        extraContainers: [fedoraContainer]
+      )
+      XCTAssertEqual(topology.recognizeForInstall(osLabel: "Omarchy"), .clean)
+    }
+
+    func testNativeHostInspectionGateFallsBackOnlyOnUnmountedNonBootedOSContainer() async throws {
+      let fixture = try fixtureDirectory("m1-pro-2026-09-28/converged-before")
+      let topology = try StorageTopologyProbe(
+        commands: RecordingFixtureRunner(directory: fixture)
+      ).probe()
+      let firmware = HostFirmwareProfile(
+        deviceClass: "j314sap",
+        chipID: 0x6000,
+        systemFirmwareVersion: "iBoot-10151.140.19",
+        macOSVersion: "15.6",
+        sfrRestoreVersion: "23.10.220.0.0,0"
+      )
+      let fallbackCount = Counter()
+      let capturedRecognition = Box<StorageInstallRecognition>()
+      let cleanFallbackOutput = try NativeInstallPlanner().inspect(
+        topology: Self.makeTopologyWithMiddlePartitions(middle: [], extraContainers: []),
+        firmware: firmware
+      )
+
+      let gate = HostInspectionGate.native(
+        observeHelperWork: { .idle },
+        detectActiveResize: { .none },
+        probeTopology: { topology },
+        inspectHost: { probed in
+          AppleSiliconHostInspection(
+            identity: AppleMacIdentity(
+              model: "MacBookPro18,3",
+              chip: "Apple M1 Pro",
+              deviceIdentifier: "apple,j314s"
+            ),
+            eligibility: .requiresSignedCatalog,
+            macOSVersion: "Version 15.6",
+            powerSource: .ac,
+            fileVaultEnabled: probed.fileVaultEnabled,
+            storage: probed.apfsStorageInspection
+          )
+        },
+        readFirmware: { firmware },
+        onRecognitionCaptured: { capturedRecognition.set($0) },
+        fallbackInspectEngine: { _ in
+          fallbackCount.increment()
+          return HostInspectionGate.EngineInspectionOutput(
+            validated: cleanFallbackOutput.validated,
+            transcript: cleanFallbackOutput.transcript
+          )
+        }
+      )
+
+      let outcome = try await gate.run(
+        engineUnavailableMessage: "unavailable",
+        engineIdentityMismatchMessage: "mismatch"
+      )
+      guard case .inspected(_, let engine, _, let failure) = outcome else {
+        return XCTFail("Expected .inspected, got \(outcome)")
+      }
+      XCTAssertEqual(fallbackCount.value, 1)
+      XCTAssertEqual(engine?.support, .supported)
+      XCTAssertNil(failure)
+      guard case .completeInstalls(let installs) = capturedRecognition.get() else {
+        return XCTFail("Expected .completeInstalls captured before fallback")
+      }
+      XCTAssertEqual(installs.count, 1)
     }
 
     // MARK: - Helpers
@@ -534,6 +892,37 @@
         partitions: [isc, macOS] + middle + [recovery],
         containers: [macOSContainer] + extraContainers
       )
+    }
+  }
+
+  private struct StubMountedSystemInspector: MountedSystemVolumeInspecting {
+    let libraryPaths: Set<String>
+    let versions: [String: String]
+
+    func hasLibraryDirectory(atMountPoint mountPoint: String) -> Bool {
+      libraryPaths.contains(mountPoint)
+    }
+
+    func productVersion(atMountPoint mountPoint: String) -> String? {
+      versions[mountPoint]
+    }
+  }
+
+  private final class OverrideFixtureRunner: StorageTopologyCommandRunning, @unchecked Sendable {
+    private let base: RecordingFixtureRunner
+    private let override: @Sendable (StorageTopologyCommand, Data) throws -> Data
+
+    init(
+      directory: URL,
+      override: @escaping @Sendable (StorageTopologyCommand, Data) throws -> Data
+    ) {
+      self.base = RecordingFixtureRunner(directory: directory)
+      self.override = override
+    }
+
+    func run(_ command: StorageTopologyCommand) throws -> Data {
+      let raw = try base.run(command)
+      return try override(command, raw)
     }
   }
 

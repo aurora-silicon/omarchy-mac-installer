@@ -35,6 +35,7 @@
         credentialValidator: StubCredentialValidator(accepted: ["owner-user", "admin-only"]),
         administratorChecker: StubAdminChecker(admins: ["admin-only"]),
         bootstrapReader: StubBootstrapReader(
+          liveContext: context,
           listUsers: listUsersPlist,
           prebootAdmins: prebootPlist
         )
@@ -259,45 +260,287 @@
       }
     }
 
-    func testLivePrebootReaderRejectsSymlinkedAdminPlistAndParentDirectories() throws {
-      let tempRoot = FileManager.default.temporaryDirectory
+    func testLivePrebootReaderEnforcesRootOwnershipAncestorSymlinksAndPermissions() throws {
+      let rawTemp = FileManager.default.temporaryDirectory
         .appendingPathComponent("owner-identity-test-\(UUID().uuidString)", isDirectory: true)
-      try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
-      defer { try? FileManager.default.removeItem(at: tempRoot) }
+      try FileManager.default.createDirectory(at: rawTemp, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: rawTemp) }
+      guard let cPath = Darwin.realpath(rawTemp.path, nil) else {
+        return XCTFail("realpath failed for \(rawTemp.path)")
+      }
+      defer { free(cPath) }
+      let tempRoot = URL(fileURLWithPath: String(cString: cPath), isDirectory: true)
 
       let groupUUID = try XCTUnwrap(UUID(uuidString: Self.sourceGroupUUID))
       let realTarget = tempRoot.appendingPathComponent("real-admin.plist")
       try Self.makeAdminPlist(["owner-user": Self.ownerUID]).write(to: realTarget)
 
-      let dbDir =
-        tempRoot
-        .appendingPathComponent(groupUUID.uuidString, isDirectory: true)
-        .appendingPathComponent("var/db", isDirectory: true)
+      let prebootDir = tempRoot.appendingPathComponent("Preboot", isDirectory: true)
+      let vgDir = prebootDir.appendingPathComponent(groupUUID.uuidString, isDirectory: true)
+      let varDir = vgDir.appendingPathComponent("var", isDirectory: true)
+      let dbDir = varDir.appendingPathComponent("db", isDirectory: true)
       try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
-      let symlinkPlist = dbDir.appendingPathComponent("AdminUserRecoveryInfo.plist")
-      try FileManager.default.createSymbolicLink(at: symlinkPlist, withDestinationURL: realTarget)
+      let plistURL = dbDir.appendingPathComponent("AdminUserRecoveryInfo.plist")
+      try FileManager.default.copyItem(at: realTarget, to: plistURL)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o755], ofItemAtPath: prebootDir.path)
+      // Stock Apple Silicon macOS creates `<VG>` with 0777 mode owned by root.
+      try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: vgDir.path)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: varDir.path)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dbDir.path)
+      try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: plistURL.path)
 
-      let reader = LiveSourceOwnerBootstrapReader()
-      XCTAssertThrowsError(
-        try reader.readPrebootAdminRecoveryInfoPlist(
-          prebootMountPath: tempRoot.path,
-          sourceGroupUUID: groupUUID
-        )
-      ) {
-        XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+      // 1. Default production reader requires root UID (0) and rejects non-root files/dirs.
+      if geteuid() != 0 {
+        let strictRootReader = LiveSourceOwnerBootstrapReader()
+        XCTAssertThrowsError(
+          try strictRootReader.readPrebootAdminRecoveryInfoPlist(
+            prebootMountPath: prebootDir.path,
+            sourceGroupUUID: groupUUID
+          )
+        ) {
+          XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+        }
       }
 
-      // Real regular file at the exact canonical path succeeds.
-      try FileManager.default.removeItem(at: symlinkPlist)
-      try FileManager.default.copyItem(at: realTarget, to: symlinkPlist)
-      let loaded = try reader.readPrebootAdminRecoveryInfoPlist(
-        prebootMountPath: tempRoot.path,
+      // 2. Test reader accepting `[0, geteuid()]` succeeds on clean canonical hierarchy
+      //    (including stock macOS 0777 on `<VG>`).
+      let testReader = LiveSourceOwnerBootstrapReader(
+        querier: DiskutilSourceOwnerSystemQuerier(timeout: 5),
+        allowedOwnerUIDs: [0, geteuid()]
+      )
+      let loaded = try testReader.readPrebootAdminRecoveryInfoPlist(
+        prebootMountPath: prebootDir.path,
         sourceGroupUUID: groupUUID
       )
       let parsed = try APFSVolumeOwnershipResolver.parsePrebootAdmins(
         adminUserRecoveryInfoPlist: loaded
       )
       XCTAssertEqual(parsed["owner-user"]?.uuidString, Self.ownerUID)
+
+      // 3. Symlink in an ANCESTOR directory of `prebootMountPath` is rejected!
+      let symlinkedPreboot = tempRoot.appendingPathComponent("PrebootLink", isDirectory: true)
+      try FileManager.default.createSymbolicLink(
+        at: symlinkedPreboot,
+        withDestinationURL: prebootDir
+      )
+      XCTAssertThrowsError(
+        try testReader.readPrebootAdminRecoveryInfoPlist(
+          prebootMountPath: symlinkedPreboot.path,
+          sourceGroupUUID: groupUUID
+        )
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+      }
+
+      // 4. Group-writable `db` directory is rejected!
+      try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: dbDir.path)
+      XCTAssertThrowsError(
+        try testReader.readPrebootAdminRecoveryInfoPlist(
+          prebootMountPath: prebootDir.path,
+          sourceGroupUUID: groupUUID
+        )
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+      }
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dbDir.path)
+
+      // 5. Group-writable `AdminUserRecoveryInfo.plist` is rejected!
+      try FileManager.default.setAttributes([.posixPermissions: 0o664], ofItemAtPath: plistURL.path)
+      XCTAssertThrowsError(
+        try testReader.readPrebootAdminRecoveryInfoPlist(
+          prebootMountPath: prebootDir.path,
+          sourceGroupUUID: groupUUID
+        )
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+      }
+      try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: plistURL.path)
+
+      // 6. Symlinked `AdminUserRecoveryInfo.plist` is rejected!
+      try FileManager.default.removeItem(at: plistURL)
+      try FileManager.default.createSymbolicLink(at: plistURL, withDestinationURL: realTarget)
+      XCTAssertThrowsError(
+        try testReader.readPrebootAdminRecoveryInfoPlist(
+          prebootMountPath: prebootDir.path,
+          sourceGroupUUID: groupUUID
+        )
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .prebootAdminMetadataUnavailable)
+      }
+    }
+
+    func testLiveSourceContextResolvesRealSystemVolumeBehindBootSnapshotAndRejectsTampering()
+      throws
+    {
+      let snapshotUUID = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+      let realSystemUUID = Self.sourceSystemUUID
+      let prebootMount = "/System/Volumes/Preboot"
+
+      let querier = StubSystemQuerier(
+        infoByTarget: [
+          "/": [
+            "DeviceIdentifier": "disk4s1s1",
+            "VolumeUUID": snapshotUUID,
+            "APFSVolumeGroupID": Self.sourceGroupUUID,
+            "BooterDeviceIdentifier": "disk4s2",
+            "APFSContainerReference": "disk4",
+          ],
+          realSystemUUID: [
+            "DeviceIdentifier": "disk4s1",
+            "VolumeUUID": realSystemUUID,
+            "APFSVolumeGroupID": Self.sourceGroupUUID,
+          ],
+          "disk4s2": [
+            "DeviceIdentifier": "disk4s2",
+            "VolumeUUID": Self.sourcePrebootUUID,
+            "APFSContainerReference": "disk4",
+            "MountPoint": prebootMount,
+          ],
+          prebootMount: [
+            "DeviceIdentifier": "disk4s2",
+            "VolumeUUID": Self.sourcePrebootUUID,
+          ],
+        ],
+        apfsList: [
+          "Containers": [
+            [
+              "ContainerReference": "disk4",
+              "Volumes": [
+                [
+                  "DeviceIdentifier": "disk4s1",
+                  "APFSVolumeUUID": realSystemUUID,
+                  "Roles": ["System"],
+                ],
+                [
+                  "DeviceIdentifier": "disk4s5",
+                  "APFSVolumeUUID": Self.sourceGroupUUID,
+                  "Roles": ["Data"],
+                ],
+              ],
+            ]
+          ]
+        ],
+        listUsersByVolume: [:]
+      )
+
+      let reader = LiveSourceOwnerBootstrapReader(querier: querier)
+      let resolved = try reader.resolveLiveSourceContext(
+        expectedSourceGroupUUID: Self.sourceGroupUUID,
+        targetGroupUUID: Self.targetGroupUUID
+      )
+      // Resolved UUID MUST be the real System volume, never the boot snapshot UUID!
+      XCTAssertEqual(resolved.sourceSystemUUID, realSystemUUID)
+      XCTAssertNotEqual(resolved.sourceSystemUUID, snapshotUUID)
+      XCTAssertEqual(resolved.sourceGroupUUID, Self.sourceGroupUUID)
+      XCTAssertEqual(resolved.sourcePrebootUUID, Self.sourcePrebootUUID)
+      XCTAssertEqual(resolved.sourcePrebootMountPath, prebootMount)
+
+      // Ambiguous duplicate System volume in the same group fails closed.
+      let ambiguousQuerier = StubSystemQuerier(
+        infoByTarget: querier.infoByTarget.merging([
+          "99999999-9999-9999-9999-999999999999": [
+            "VolumeUUID": "99999999-9999-9999-9999-999999999999",
+            "APFSVolumeGroupID": Self.sourceGroupUUID,
+          ]
+        ]) { _, new in new },
+        apfsList: [
+          "Containers": [
+            [
+              "ContainerReference": "disk4",
+              "Volumes": [
+                ["APFSVolumeUUID": realSystemUUID, "Roles": ["System"]],
+                ["APFSVolumeUUID": "99999999-9999-9999-9999-999999999999", "Roles": ["System"]],
+              ],
+            ]
+          ]
+        ],
+        listUsersByVolume: [:]
+      )
+      XCTAssertThrowsError(
+        try LiveSourceOwnerBootstrapReader(querier: ambiguousQuerier).resolveLiveSourceContext()
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .sourceSystemVolumeUnavailable)
+      }
+
+      // Preboot mount UUID drift fails closed.
+      var driftedInfo = querier.infoByTarget
+      driftedInfo[prebootMount] = ["VolumeUUID": "88888888-8888-8888-8888-888888888888"]
+      let driftedPrebootQuerier = StubSystemQuerier(
+        infoByTarget: driftedInfo,
+        apfsList: querier.apfsList,
+        listUsersByVolume: [:]
+      )
+      XCTAssertThrowsError(
+        try LiveSourceOwnerBootstrapReader(querier: driftedPrebootQuerier)
+          .resolveLiveSourceContext()
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .sourcePrebootIdentityChanged)
+      }
+
+      // `verifySourceVolumeOwner` rejects caller-supplied context if live resolution disagrees!
+      let prebootPlist = try Self.makeAdminPlist(["owner-user": Self.ownerUID])
+      let listUsersPlist = try Self.makeListUsersPlist([(Self.ownerUID, true)])
+      let authorizer = OwnerIdentityAuthorizer(
+        credentialValidator: StubCredentialValidator(accepted: ["owner-user"]),
+        administratorChecker: StubAdminChecker(admins: []),
+        bootstrapReader: StubBootstrapReader(
+          liveContext: resolved,
+          listUsers: listUsersPlist,
+          prebootAdmins: prebootPlist
+        )
+      )
+      let spoofedMountContext = SourceOwnerBootstrapContext(
+        sourceSystemUUID: realSystemUUID,
+        sourceGroupUUID: Self.sourceGroupUUID,
+        expectedSourceGroupUUID: Self.sourceGroupUUID,
+        targetGroupUUID: Self.targetGroupUUID,
+        sourcePrebootUUID: Self.sourcePrebootUUID,
+        expectedSourcePrebootUUID: Self.sourcePrebootUUID,
+        sourcePrebootMountPath: "/tmp/attacker-preboot"
+      )
+      XCTAssertThrowsError(
+        try authorizer.verifySourceVolumeOwner(username: "owner-user", context: spoofedMountContext)
+      ) {
+        XCTAssertEqual($0 as? OwnerIdentityError, .sourcePrebootIdentityChanged)
+      }
+
+      // `.liveInstallExecution()` authorizes purely from independently resolved live context.
+      let ownerAuth = try MachineOwnerAuthorization(
+        username: "owner-user",
+        password: Data("secret-pass".utf8)
+      )
+      let liveReceipt = try authorizer.authorize(
+        ownerAuth,
+        for: .liveInstallExecution(targetGroupUUID: Self.targetGroupUUID)
+      )
+      XCTAssertTrue(liveReceipt.verifiedAPFSVolumeOwner)
+      XCTAssertEqual(liveReceipt.bootstrapRecord?.sourceSystemUUID, realSystemUUID)
+    }
+
+    func testLiveHostReadOnlySourceContextAndPrebootAdminPlistReadSucceedOnRealMacOS() throws {
+      let reader = LiveSourceOwnerBootstrapReader()
+      let liveContext = try reader.resolveLiveSourceContext()
+      XCTAssertFalse(liveContext.sourceSystemUUID.isEmpty)
+      XCTAssertFalse(liveContext.sourceGroupUUID.isEmpty)
+      XCTAssertEqual(liveContext.sourcePrebootMountPath, "/System/Volumes/Preboot")
+
+      let groupUUID = try XCTUnwrap(UUID(uuidString: liveContext.sourceGroupUUID))
+      let systemUUID = try XCTUnwrap(UUID(uuidString: liveContext.sourceSystemUUID))
+      let plistData = try reader.readPrebootAdminRecoveryInfoPlist(
+        prebootMountPath: liveContext.sourcePrebootMountPath,
+        sourceGroupUUID: groupUUID
+      )
+      let admins = try APFSVolumeOwnershipResolver.parsePrebootAdmins(
+        adminUserRecoveryInfoPlist: plistData
+      )
+      XCTAssertFalse(admins.isEmpty)
+
+      let listUsersData = try reader.readListUsersPlist(volumeUUID: systemUUID)
+      let owners = try APFSVolumeOwnershipResolver.parseVolumeOwnerUUIDs(
+        listUsersPlist: listUsersData
+      )
+      XCTAssertFalse(owners.isEmpty)
     }
 
     func testDifferentialParityWithPythonOmarchyRecoverySourceBootstrap() throws {
@@ -449,12 +692,63 @@
   }
 
   private struct StubBootstrapReader: SourceOwnerBootstrapReading {
+    let liveContext: SourceOwnerBootstrapContext
     let listUsers: Data
     let prebootAdmins: Data
+
+    func resolveLiveSourceContext(
+      expectedSourceGroupUUID: String?,
+      targetGroupUUID: String?
+    ) throws -> SourceOwnerBootstrapContext {
+      if let expectedSourceGroupUUID,
+        expectedSourceGroupUUID.uppercased() != liveContext.sourceGroupUUID.uppercased()
+      {
+        throw OwnerIdentityError.sourceGroupIdentityChanged
+      }
+      if let targetGroupUUID,
+        targetGroupUUID.uppercased() == liveContext.sourceGroupUUID.uppercased()
+      {
+        throw OwnerIdentityError.sourceGroupIdentityChanged
+      }
+      return SourceOwnerBootstrapContext(
+        sourceSystemUUID: liveContext.sourceSystemUUID,
+        sourceGroupUUID: liveContext.sourceGroupUUID,
+        expectedSourceGroupUUID: expectedSourceGroupUUID ?? liveContext.expectedSourceGroupUUID,
+        targetGroupUUID: targetGroupUUID ?? liveContext.targetGroupUUID,
+        sourcePrebootUUID: liveContext.sourcePrebootUUID,
+        expectedSourcePrebootUUID: liveContext.expectedSourcePrebootUUID,
+        sourcePrebootMountPath: liveContext.sourcePrebootMountPath
+      )
+    }
+
     func readListUsersPlist(volumeUUID: UUID) throws -> Data { listUsers }
     func readPrebootAdminRecoveryInfoPlist(
       prebootMountPath: String,
       sourceGroupUUID: UUID
     ) throws -> Data { prebootAdmins }
+  }
+
+  private struct StubSystemQuerier: SourceOwnerSystemQuerying, @unchecked Sendable {
+    let infoByTarget: [String: [String: Any]]
+    let apfsList: [String: Any]
+    let listUsersByVolume: [String: [String: Any]]
+
+    func diskutilInfoPlist(target: String) throws -> Data {
+      guard let dict = infoByTarget[target] else {
+        throw OwnerIdentityError.ownershipProbeFailed("missing-info-\(target)")
+      }
+      return try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+    }
+
+    func apfsListPlist() throws -> Data {
+      try PropertyListSerialization.data(fromPropertyList: apfsList, format: .xml, options: 0)
+    }
+
+    func apfsListUsersPlist(volumeUUID: UUID) throws -> Data {
+      guard let dict = listUsersByVolume[volumeUUID.uuidString] else {
+        throw OwnerIdentityError.ownershipProbeFailed("missing-listUsers")
+      }
+      return try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+    }
   }
 #endif

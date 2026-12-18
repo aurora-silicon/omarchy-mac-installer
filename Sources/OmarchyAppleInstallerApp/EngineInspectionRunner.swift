@@ -7,16 +7,19 @@ struct EngineInspectionRunner: Sendable {
   func inspectNative(
     topology: StorageTopology,
     firmware: HostFirmwareProfile,
-    metadata: InstallerPayloadMetadata
+    metadata: InstallerPayloadMetadata,
+    requireFirmwareEligibility: Bool = false
   ) throws -> EngineInspectionResult {
     let output = try NativeInstallPlanner().inspect(
       topology: topology,
       firmware: firmware,
-      metadata: metadata
+      metadata: metadata,
+      requireFirmwareEligibility: requireFirmwareEligibility
     )
     return EngineInspectionResult(
       transcript: output.transcript,
-      validated: output.validated
+      validated: output.validated,
+      recognition: output.recognition
     )
   }
 
@@ -68,6 +71,17 @@ struct EngineInspectionRunner: Sendable {
 struct EngineInspectionResult: Sendable {
   let transcript: Data
   let validated: ValidatedEngineTranscript
+  let recognition: StorageInstallRecognition?
+
+  init(
+    transcript: Data,
+    validated: ValidatedEngineTranscript,
+    recognition: StorageInstallRecognition? = nil
+  ) {
+    self.transcript = transcript
+    self.validated = validated
+    self.recognition = recognition
+  }
 }
 
 enum InstallerAppError: Error {
