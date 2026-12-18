@@ -3433,6 +3433,253 @@
           perfData
         )
       }
+
+      // 3. Second interruption during zero-primary pending recovery (sync failure AFTER restoring
+      //    companion, BEFORE unlinking pending-journal-reconciliation.json) must keep the empty
+      //    archive intact until the pending marker is durably unlinked, so a third retry succeeds.
+      do {
+        let root = try makeWorkingDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let histURL = try writeJournal(built1.data, filename: "\(hist1Hex).jsonl", in: root)
+        let perfURL = URL(
+          fileURLWithPath: histURL.path
+            + UncommittedAPFSJournalReconciler.performanceCompanionSuffix)
+        let perfData = Data("{\"stage\":\"prepare_target\"}\n".utf8)
+        try perfData.write(to: perfURL)
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o600], ofItemAtPath: perfURL.path)
+        let pendingMarker = root.appendingPathComponent(
+          UncommittedAPFSJournalReconciler.pendingRetirementFileName)
+
+        XCTAssertThrowsError(
+          try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+            package: makePackage(
+              in: root, planDigest: currentPlan.planDigest, bindingDigest: v250BindingDigest),
+            workingDirectory: root,
+            disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot()),
+            afterCompanionMove: { _, _ in
+              throw UncommittedAPFSJournalReconciler.RetirementError.syncFailed(EIO)
+            }
+          )
+        )
+
+        // Second interruption: fail fsync on execution-journals before pending marker unlinks.
+        XCTAssertThrowsError(
+          try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+            package: makePackage(
+              in: root, planDigest: currentPlan.planDigest, bindingDigest: v250BindingDigest),
+            workingDirectory: root,
+            disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot()),
+            synchronize: { fd, label in
+              if label == "execution-journals" {
+                throw UncommittedAPFSJournalReconciler.RetirementError.syncFailed(EIO)
+              }
+              guard fsync(fd) == 0 else {
+                throw UncommittedAPFSJournalReconciler.RetirementError.syncFailed(errno)
+              }
+            }
+          )
+        ) { error in
+          XCTAssertEqual(
+            error as? UncommittedAPFSJournalReconciler.RetirementError,
+            .syncFailed(EIO)
+          )
+        }
+        XCTAssertTrue(
+          FileManager.default.fileExists(atPath: pendingMarker.path),
+          "Pending marker must survive failed recovery sync")
+        let retiredDir = root.appendingPathComponent(
+          "retired-execution-journals", isDirectory: true)
+        let archivesAfterSecondCrash = try FileManager.default.contentsOfDirectory(
+          at: retiredDir, includingPropertiesForKeys: nil)
+        XCTAssertEqual(
+          archivesAfterSecondCrash.count, 1,
+          "Empty archive must NOT be pruned until pending marker unlink is durable")
+
+        // Third retry succeeds cleanly, unlinks pending marker, prunes empty archive, and retires
+        // primary + companion together into one archive.
+        let finalOutcome = try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+          package: makePackage(
+            in: root, planDigest: currentPlan.planDigest, bindingDigest: v250BindingDigest),
+          workingDirectory: root,
+          disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot())
+        )
+        XCTAssertEqual(finalOutcome, .reconciled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pendingMarker.path))
+        let finalArchives = try FileManager.default.contentsOfDirectory(
+          at: retiredDir, includingPropertiesForKeys: nil)
+        XCTAssertEqual(finalArchives.count, 1)
+        XCTAssertEqual(
+          try Data(contentsOf: finalArchives[0].appendingPathComponent("\(hist1Hex).jsonl")),
+          built1.data
+        )
+        XCTAssertEqual(
+          try Data(
+            contentsOf: finalArchives[0].appendingPathComponent(
+              "\(hist1Hex).jsonl\(UncommittedAPFSJournalReconciler.performanceCompanionSuffix)")),
+          perfData
+        )
+      }
+    }
+
+    func testFreeSpaceRemovalResolvesPendingInstallReconciliationBeforeRetiringJournals()
+      async throws
+    {
+      // 1. Interrupted `.free` reconciliation (companion moved, primary still active, pending
+      //    manifest present) followed by free-space removal (package-installed helper keeping
+      //    workingDirectory) -> removal resolves pending manifest first, retires execution-journals
+      //    intact, and leaves the subsequent install clean with no dangling pending marker.
+      do {
+        let fixture = try makeSubmitFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        let freeBuilt = makeValidJournal(
+          candidateKind: "free",
+          sourceIdentifier: "disk0s3",
+          candidateOffset: Self.macOSOffset + Self.macOSSize,
+          candidateLength: 80_000_000_000,
+          planOffset: Self.macOSOffset + Self.macOSSize,
+          planLength: 80_000_000_000,
+          engineDigest: Self.sha256(Data("engine-free".utf8)),
+          metadataDigest: Self.sha256(Data("metadata-free".utf8)),
+          payloadDigest: Self.sha256(Data("payload-free".utf8)),
+          engineVersion: "v0.9.2-omarchy.20261201.free"
+        )
+        let freeHex = String(repeating: "f", count: 64)
+        let freeJournalURL = try writeJournal(
+          freeBuilt.data, filename: "\(freeHex).jsonl", in: fixture.destination)
+        let perfURL = URL(
+          fileURLWithPath: freeJournalURL.path
+            + UncommittedAPFSJournalReconciler.performanceCompanionSuffix)
+        let perfData = Data("{\"stage\":\"free_prepare\"}\n".utf8)
+        try perfData.write(to: perfURL)
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o600], ofItemAtPath: perfURL.path)
+
+        var freeSnapshot = makeUntouchedResizeSnapshot()
+        freeSnapshot = RemovalSnapshot(
+          disk: freeSnapshot.disk,
+          devicePath: freeSnapshot.devicePath,
+          diskSize: freeSnapshot.diskSize + 100_000_000_000,
+          macOSStoreUUID: freeSnapshot.macOSStoreUUID,
+          macOSContainerUUID: freeSnapshot.macOSContainerUUID,
+          partitions: [
+            freeSnapshot.partitions[0],
+            freeSnapshot.partitions[1],
+            RemovalPartition(
+              identifier: "disk0s3", uuid: Self.recoveryUUID, type: "Apple_APFS_Recovery",
+              offset: Self.macOSOffset + Self.macOSSize + 100_000_000_000,
+              size: Self.recoverySize, name: ""),
+          ],
+          containers: freeSnapshot.containers,
+          macOSContainerCeiling: freeSnapshot.macOSContainerCeiling
+        )
+        let v250BindingDigest = "sha256:" + String(repeating: "5", count: 64)
+        XCTAssertThrowsError(
+          try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+            package: makePackage(
+              in: fixture.destination,
+              planDigest: fixture.planDigest,
+              bindingDigest: v250BindingDigest),
+            workingDirectory: fixture.destination,
+            disks: ReconcilerTestDisks(snapshotValue: freeSnapshot),
+            afterCompanionMove: { _, _ in
+              throw UncommittedAPFSJournalReconciler.RetirementError.syncFailed(EIO)
+            }
+          )
+        )
+        let pendingMarker = fixture.destination.appendingPathComponent(
+          UncommittedAPFSJournalReconciler.pendingRetirementFileName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pendingMarker.path))
+
+        // Run free-space removal using package-installed helper (keeps workingDirectory).
+        let removalServer = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: SubmitCheckExecutor { fixture.transcript },
+          credentialValidator: ReconcilerAcceptingCredentials(),
+          removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+          removalAdminValidator: { _ in },
+          selfUninstaller: NoHelperSelfUninstall()
+        )
+        let review = try await removalServer.removal(
+          ticketID: nil, confirmation: "", authorization: nil)
+        let ticket = try XCTUnwrap(review.ticket)
+        let reply = try await removalServer.removal(
+          ticketID: ticket.id,
+          confirmation: ticket.confirmation,
+          authorization: try MachineOwnerAuthorization(
+            username: "owner", password: Data("password".utf8))
+        )
+        XCTAssertTrue(reply.completed)
+        XCTAssertFalse(
+          FileManager.default.fileExists(atPath: pendingMarker.path),
+          "Removal must finalize pending install reconciliation before retiring execution-journals")
+        let retiredRemovalDir = fixture.destination
+          .appendingPathComponent("retired-execution-journals", isDirectory: true)
+          .appendingPathComponent(ticket.id.uuidString, isDirectory: true)
+        XCTAssertEqual(
+          try Data(contentsOf: retiredRemovalDir.appendingPathComponent("\(freeHex).jsonl")),
+          freeBuilt.data
+        )
+        XCTAssertEqual(
+          try Data(
+            contentsOf: retiredRemovalDir.appendingPathComponent(
+              "\(freeHex).jsonl\(UncommittedAPFSJournalReconciler.performanceCompanionSuffix)")),
+          perfData
+        )
+
+        // Subsequent install succeeds cleanly without hitting any dangling pending manifest.
+        let installServer = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: SubmitCheckExecutor { fixture.transcript },
+          credentialValidator: ReconcilerAcceptingCredentials(),
+          removalDisks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot()),
+          removalAdminValidator: { _ in }
+        )
+        let handle = try openDirectory(fixture.stagedPackage)
+        defer { try? handle.close() }
+        let result = try await installServer.submit(
+          packageDirectory: handle,
+          authorization: try MachineOwnerAuthorization(
+            username: "owner", password: Data("password".utf8)),
+          operation: .install
+        )
+        XCTAssertEqual(result, fixture.transcript)
+      }
+
+      // 2. Corrupt pending-journal-reconciliation.json fails closed on removal without
+      //    retiring execution-journals or deleting the pending marker.
+      do {
+        let fixture = try makeSubmitFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        let journalURL = try writeJournal(
+          fixture.uncommittedJournal,
+          filename: "\(fixture.bindingHex).jsonl",
+          in: fixture.destination
+        )
+        let pendingMarker = fixture.destination.appendingPathComponent(
+          UncommittedAPFSJournalReconciler.pendingRetirementFileName)
+        try Data("not-valid-manifest".utf8).write(to: pendingMarker)
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o600], ofItemAtPath: pendingMarker.path)
+
+        let removalServer = ClosedEngineHelperServer(
+          workingDirectory: fixture.destination,
+          executor: SubmitCheckExecutor { fixture.transcript },
+          credentialValidator: ReconcilerAcceptingCredentials(),
+          removalDisks: FakeRemovalDisk(RemovalFixtures.freeSpaceOnly(), install: nil),
+          removalAdminValidator: { _ in }
+        )
+        do {
+          _ = try await removalServer.removal(ticketID: nil, confirmation: "", authorization: nil)
+          XCTFail("Corrupt pending reconciliation manifest must refuse removal")
+        } catch is RemovalFailure {
+          // Expected fail-closed refusal.
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pendingMarker.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journalURL.path))
+      }
     }
 
     func testLegacyRemovalSettlementPreservesRecoveryMarkerReplacedDuringRetirement() throws {

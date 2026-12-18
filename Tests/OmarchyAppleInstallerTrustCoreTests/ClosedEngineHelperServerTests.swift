@@ -655,6 +655,96 @@
       }
     }
 
+    func testCrossProcessReplacementHoldBlocksBeginJobAndHandlesSamePIDReuse() async throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("work-state-replace-flock-\(UUID().uuidString)", isDirectory: true)
+      let workDir = root.appendingPathComponent("state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: workDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let currentBoot = "11111111-2222-4333-8444-555555555555"
+      let helperA = HelperWorkState(
+        replacementLapse: 60,
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 7001 }
+      )
+      let helperB = HelperWorkState(
+        replacementLapse: 60,
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 7002 },
+        isOtherHelperProcessAlive: { _ in false }
+      )
+
+      // 1. helperA acquires replacement hold (holding directory flock without writing active-job.json).
+      XCTAssertTrue(helperA.beginReplacement(token: "app-1"))
+      XCTAssertEqual(
+        HelperActiveJobMarker.read(in: workDir, expectedOwner: geteuid()),
+        .absent,
+        "Replacement reservation must not write active-job.json so observeWork() stays .idle"
+      )
+
+      // 2. Competing helperB cannot begin a job while helperA holds the cross-process lock.
+      XCTAssertThrowsError(try helperB.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+
+      // 3. Same-token renewal reuses the lock without self-deadlock and keeps helperB blocked.
+      XCTAssertTrue(helperA.beginReplacement(token: "app-1"))
+      XCTAssertThrowsError(try helperB.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+
+      // 4. Cancelling replacement releases the cross-process lock and unblocks helperB.
+      helperA.cancelReplacement(token: "app-1")
+      try helperB.beginJob()
+      helperB.endJob()
+
+      // 5. An unrenewed hold automatically releases its cross-process lock once replacementLapse elapses.
+      let shortLapseA = HelperWorkState(
+        replacementLapse: 0.05,
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 7003 }
+      )
+      XCTAssertTrue(shortLapseA.beginReplacement(token: "app-2"))
+      XCTAssertThrowsError(try helperB.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+      try await Task.sleep(for: .milliseconds(150))
+      try helperB.beginJob()
+      helperB.endJob()
+
+      // 6. Same-PID reuse after a crash (different processStartTime) does not falsely block replacement.
+      let startOld = HelperActiveJobMarker.ProcessStartTime(
+        seconds: 1_750_000_000, microseconds: 100)
+      let startNew = HelperActiveJobMarker.ProcessStartTime(
+        seconds: 1_750_000_050, microseconds: 200)
+      try HelperActiveJobMarker.write(
+        HelperActiveJobMarker(
+          pid: 7004,
+          bootSessionUUID: currentBoot,
+          startedAtUnixSeconds: Date().timeIntervalSince1970 - 30,
+          processStartTime: startOld
+        ),
+        in: workDir
+      )
+      let reusedPIDHelper = HelperWorkState(
+        replacementLapse: 60,
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 7004 },
+        currentProcessStartTime: { _ in startNew }
+      )
+      XCTAssertTrue(reusedPIDHelper.beginReplacement(token: "app-3"))
+      reusedPIDHelper.cancelReplacement(token: "app-3")
+    }
+
     func testSubmitRecordsCurrentBootSessionMarker() async throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }

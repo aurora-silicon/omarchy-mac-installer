@@ -77,6 +77,9 @@
     private let isOtherHelperProcessAlive: @Sendable (HelperActiveJobMarker) -> Bool?
     private var activeJobLockFD: Int32?
     private var activeJobMarker: HelperActiveJobMarker?
+    private var replacementLockFD: Int32?
+    private var replacementExpiryGeneration: UInt64 = 0
+    private var replacementExpiryTask: Task<Void, Never>?
 
     init(
       replacementLapse: TimeInterval = 120,
@@ -104,7 +107,11 @@
     }
 
     deinit {
+      replacementExpiryTask?.cancel()
       if let fd = activeJobLockFD {
+        HelperActiveJobMarker.releaseJobLock(fd)
+      }
+      if let fd = replacementLockFD {
         HelperActiveJobMarker.releaseJobLock(fd)
       }
     }
@@ -124,6 +131,7 @@
 
     func beginJob() throws {
       try lock.withLock {
+        var transferredLockFD: Int32?
         switch phase {
         case .idle:
           break
@@ -131,24 +139,37 @@
           throw ClosedEngineHelperError.busy
         case .replacing(_, let since):
           guard lapsed(since) else { throw ClosedEngineHelperError.beingReplaced }
+          replacementExpiryTask?.cancel()
+          replacementExpiryTask = nil
+          replacementExpiryGeneration &+= 1
+          transferredLockFD = replacementLockFD
+          replacementLockFD = nil
+          phase = .idle
         }
         if let workingDirectory {
           guard
             let bootSessionUUID = currentBootSessionUUID().flatMap(
               InstallBootSessionMarker.normalizeUUID)
           else {
+            if let fd = transferredLockFD {
+              HelperActiveJobMarker.releaseJobLock(fd)
+            }
             throw ClosedEngineHelperError.bootSessionUnavailable
           }
           let lockFD: Int32
-          do {
-            lockFD = try HelperActiveJobMarker.acquireJobLock(
-              in: workingDirectory,
-              expectedOwner: geteuid()
-            )
-          } catch HelperActiveJobMarker.LockError.heldByAnotherProcess {
-            throw ClosedEngineHelperError.busy
-          } catch {
-            throw ClosedEngineHelperError.bootSessionUnavailable
+          if let reused = transferredLockFD {
+            lockFD = reused
+          } else {
+            do {
+              lockFD = try HelperActiveJobMarker.acquireJobLock(
+                in: workingDirectory,
+                expectedOwner: geteuid()
+              )
+            } catch HelperActiveJobMarker.LockError.heldByAnotherProcess {
+              throw ClosedEngineHelperError.busy
+            } catch {
+              throw ClosedEngineHelperError.bootSessionUnavailable
+            }
           }
 
           var committed = false
@@ -192,6 +213,8 @@
           committed = true
           activeJobLockFD = lockFD
           activeJobMarker = marker
+        } else if let fd = transferredLockFD {
+          HelperActiveJobMarker.releaseJobLock(fd)
         }
         phase = .working
       }
@@ -219,8 +242,11 @@
 
     /// True when no job runs (neither in-process nor in another live helper
     /// holding the cross-process lock or active-job marker) and no other app
-    /// holds the replacement. The same token renews its hold; from then on no
-    /// job starts until it is released or lapses.
+    /// holds the replacement. Holds the cross-process directory `flock` (without
+    /// writing `active-job.json`, so `observeWork()` stays `.idle`) across the
+    /// lifetime of the reservation so no competing helper process can start a
+    /// job during replacement. The same token renews its hold; unrenewed holds
+    /// automatically release their lock once `replacementLapse` elapses.
     func beginReplacement(token: String) -> Bool {
       lock.withLock {
         switch phase {
@@ -228,24 +254,52 @@
           return false
         case .replacing(let holder, let since) where holder != token && !lapsed(since):
           return false
-        case .idle, .replacing:
-          if let workingDirectory, hasExternalActiveWorkLocked(in: workingDirectory) {
-            return false
+        case .idle:
+          if let workingDirectory {
+            guard
+              let lockFD = try? HelperActiveJobMarker.acquireJobLock(
+                in: workingDirectory,
+                expectedOwner: geteuid()
+              )
+            else {
+              return false
+            }
+            if hasExternalActiveMarkerLocked(in: workingDirectory) {
+              HelperActiveJobMarker.releaseJobLock(lockFD)
+              return false
+            }
+            replacementLockFD = lockFD
           }
-          phase = .replacing(token: token, since: ContinuousClock.now)
-          return true
+        case .replacing:
+          if let workingDirectory {
+            if replacementLockFD == nil {
+              guard
+                let lockFD = try? HelperActiveJobMarker.acquireJobLock(
+                  in: workingDirectory,
+                  expectedOwner: geteuid()
+                )
+              else {
+                phase = .idle
+                return false
+              }
+              replacementLockFD = lockFD
+            }
+            if hasExternalActiveMarkerLocked(in: workingDirectory) {
+              releaseReplacementLockLocked()
+              phase = .idle
+              return false
+            }
+          }
         }
+        let started = ContinuousClock.now
+        phase = .replacing(token: token, since: started)
+        scheduleReplacementExpiryLocked(since: started)
+        return true
       }
     }
 
-    private func hasExternalActiveWorkLocked(in workingDirectory: URL) -> Bool {
+    private func hasExternalActiveMarkerLocked(in workingDirectory: URL) -> Bool {
       let owner = geteuid()
-      if HelperActiveJobMarker.isJobLockHeldByAnotherProcess(
-        in: workingDirectory,
-        expectedOwner: owner
-      ) != false {
-        return true
-      }
       switch HelperActiveJobMarker.read(in: workingDirectory, expectedOwner: owner) {
       case .absent:
         return false
@@ -261,17 +315,67 @@
         guard existing.bootSessionUUID == currentBoot else {
           return false
         }
-        if existing.pid == currentPID() {
+        let myPID = currentPID()
+        if existing.pid == myPID {
+          // A marker carrying a different process start time for our own PID
+          // belonged to a crashed earlier incarnation whose PID was reused.
+          if let markerStart = existing.processStartTime,
+            let myStart = currentProcessStartTime(myPID),
+            markerStart != myStart
+          {
+            return false
+          }
           return true
         }
         return isOtherHelperProcessAlive(existing) != false
       }
     }
 
+    private func scheduleReplacementExpiryLocked(since: ContinuousClock.Instant) {
+      replacementExpiryTask?.cancel()
+      replacementExpiryTask = nil
+      guard replacementLockFD != nil else { return }
+      replacementExpiryGeneration &+= 1
+      let generation = replacementExpiryGeneration
+      let lapse = replacementLapse
+      replacementExpiryTask = Task.detached { [weak self] in
+        let deadline = since + .seconds(lapse) + .milliseconds(5)
+        try? await Task.sleep(until: deadline, clock: .continuous)
+        guard !Task.isCancelled else { return }
+        self?.expireReplacementLockIfLapsed(generation: generation)
+      }
+    }
+
+    private func expireReplacementLockIfLapsed(generation: UInt64) {
+      lock.withLock {
+        guard replacementExpiryGeneration == generation,
+          case .replacing(_, let since) = phase,
+          lapsed(since)
+        else {
+          return
+        }
+        releaseReplacementLockLocked()
+        phase = .idle
+      }
+    }
+
+    private func releaseReplacementLockLocked() {
+      replacementExpiryTask?.cancel()
+      replacementExpiryTask = nil
+      replacementExpiryGeneration &+= 1
+      if let fd = replacementLockFD {
+        HelperActiveJobMarker.releaseJobLock(fd)
+        replacementLockFD = nil
+      }
+    }
+
     /// Releases the hold, only for the app that holds it.
     func cancelReplacement(token: String) {
       lock.withLock {
-        if case .replacing(let holder, _) = phase, holder == token { phase = .idle }
+        if case .replacing(let holder, _) = phase, holder == token {
+          releaseReplacementLockLocked()
+          phase = .idle
+        }
       }
     }
   }
@@ -439,6 +543,15 @@
       try work.beginJob()
       defer { work.endJob() }
       do {
+        _ = try UncommittedAPFSJournalReconciler.finalizePendingRetirementIfPresent(
+          in: workingDirectory)
+      } catch {
+        throw RemovalFailure(
+          message:
+            "An interrupted installation journal retirement couldn’t be verified before removal. Check the saved installation record before changing any disks."
+        )
+      }
+      do {
         try settleEarlierRemovals(in: workingDirectory)
       } catch EarlierRemovalProblem.installRecordUncleared {
         throw RemovalFailure(
@@ -579,6 +692,12 @@
       let record = workingDirectory.appendingPathComponent(
         "removal-\(ticketID.uuidString).json")
       guard FileManager.default.fileExists(atPath: record.path) else { return .unknown }
+      do {
+        _ = try UncommittedAPFSJournalReconciler.finalizePendingRetirementIfPresent(
+          in: workingDirectory)
+      } catch {
+        return .installRecordUncleared
+      }
       do {
         try settleEarlierRemovals(in: workingDirectory)
       } catch EarlierRemovalProblem.installRecordUncleared {
@@ -1040,6 +1159,12 @@
   /// them set aside now. No install can have run since that removal, as this
   /// gate refused it, so the journals found are that installation's.
   func settleEarlierRemovals(in workingDirectory: URL) throws {
+    do {
+      _ = try UncommittedAPFSJournalReconciler.finalizePendingRetirementIfPresent(
+        in: workingDirectory)
+    } catch {
+      throw EarlierRemovalProblem.installRecordUncleared
+    }
     let entries: [URL]
     do {
       entries = try FileManager.default.contentsOfDirectory(
@@ -1074,8 +1199,20 @@
     case .some(true):
       return
     case .some(false):
+      do {
+        _ = try UncommittedAPFSJournalReconciler.finalizePendingRetirementIfPresent(
+          in: workingDirectory)
+      } catch {
+        throw EarlierRemovalProblem.installRecordUncleared
+      }
       unconditionalClearRecoveryMarkers = true
     case .none:
+      do {
+        _ = try UncommittedAPFSJournalReconciler.finalizePendingRetirementIfPresent(
+          in: workingDirectory)
+      } catch {
+        throw EarlierRemovalProblem.installRecordUncleared
+      }
       // Earlier versions set the journals aside in the same step and
       // recorded nothing, and an install may have run since. Journals created
       // before the record are the removed installation's and go, even if a

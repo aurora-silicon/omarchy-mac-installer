@@ -1367,11 +1367,12 @@
     /// across `archiveFD` and `journalsFD`, restores any half-moved companion
     /// whose primary stayed active so pairs are never split across archives,
     /// fails closed retaining the marker on any missing/duplicated/altered
-    /// file, and clears the marker only after all directories are durably synced.
-    private static func finalizePendingRetirementIfPresent(
+    /// file, durably unlinks the pending marker BEFORE pruning any empty
+    /// archive directory, and returns whether any primary journal was retired.
+    static func finalizePendingRetirementIfPresent(
       in workingDirectory: URL,
-      expectedOwner: uid_t,
-      synchronize: (Int32, String) throws -> Void
+      expectedOwner: uid_t = geteuid(),
+      synchronize: (Int32, String) throws -> Void = defaultSynchronizeDirectory
     ) throws -> Bool {
       let workFD = Darwin.open(
         workingDirectory.path,
@@ -1566,13 +1567,10 @@
         }
       }
 
-      if retiredPrimaryCount > 0 {
-        try synchronize(archiveFD, pending.archiveDirectoryName)
-      } else {
-        if unlinkat(retiredFD, pending.archiveDirectoryName, AT_REMOVEDIR) != 0 && errno != ENOENT {
-          throw RetirementError.archiveCreationFailed
-        }
-      }
+      // Sync every modified directory and durably unlink the pending marker
+      // BEFORE pruning an empty archive directory so a second crash or sync
+      // failure before marker unlink never leaves the marker pointing at ENOENT.
+      try synchronize(archiveFD, pending.archiveDirectoryName)
       try synchronize(retiredFD, "retired-execution-journals")
       try synchronize(journalsFD, "execution-journals")
       try synchronize(workFD, workingDirectory.lastPathComponent)
@@ -1581,6 +1579,12 @@
         throw RetirementError.syncFailed(errno)
       }
       try synchronize(workFD, workingDirectory.lastPathComponent)
+
+      if retiredPrimaryCount == 0 {
+        if unlinkat(retiredFD, pending.archiveDirectoryName, AT_REMOVEDIR) == 0 {
+          try? synchronize(retiredFD, "retired-execution-journals:prune")
+        }
+      }
       return retiredPrimaryCount > 0
     }
 
@@ -1886,10 +1890,12 @@
       var movedAnyFile = false
       defer {
         if !movedAnyFile {
-          _ = unlinkat(workFD, pendingRetirementFileName, 0)
-          _ = unlinkat(retiredFD, destName, AT_REMOVEDIR)
-          _ = fsync(retiredFD)
-          _ = fsync(workFD)
+          let unlinked = unlinkat(workFD, pendingRetirementFileName, 0) == 0 || errno == ENOENT
+          if unlinked && fsync(workFD) == 0 {
+            if unlinkat(retiredFD, destName, AT_REMOVEDIR) == 0 {
+              _ = fsync(retiredFD)
+            }
+          }
         }
       }
 
