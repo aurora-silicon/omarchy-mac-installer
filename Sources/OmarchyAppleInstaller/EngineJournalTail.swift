@@ -117,20 +117,20 @@
       )
       let size = UInt64(max(0, status.st_size))
       // Handle atomic replacement (e.g. 4->3-line uncommitted-event rollback
-      // via os.replace) or truncation by resetting offset to 0 and replaying
-      // from sequence 1 so the UI resets cleanly.
+      // via os.replace) or truncation (including truncate-to-0) by resetting
+      // offset to 0 and replaying from sequence 1 so the UI resets cleanly.
       if let previous = lastIdentity,
         previous.dev != identity.dev || previous.ino != identity.ino || size < offset
       {
         offset = 0
         forwardedHasher = CryptoKit.SHA256()
         lastModificationTime = nil
-      } else if offset > 0, size == offset,
+      } else if offset > 0,
         let previousMtime = lastModificationTime,
         previousMtime != modificationTime
       {
-        // Detect an in-place same-inode equal-size rewrite when mtime changed
-        // without re-reading during normal idle polls (same size, same mtime).
+        // Detect an in-place same-inode rewrite (equal-size OR rewrite+growth)
+        // whenever mtime changed, while doing zero reads on unchanged idle polls.
         guard Darwin.lseek(descriptor, 0, SEEK_SET) == 0 else {
           disabled = true
           return
@@ -147,7 +147,7 @@
           offset = 0
           forwardedHasher = CryptoKit.SHA256()
           lastModificationTime = nil
-        } else {
+        } else if size == offset {
           lastModificationTime = modificationTime
           lastIdentity = identity
           return

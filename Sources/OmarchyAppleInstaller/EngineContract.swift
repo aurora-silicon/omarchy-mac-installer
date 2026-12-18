@@ -490,31 +490,18 @@ struct EngineTranscriptDecoder: Sendable {
     else {
       return nil
     }
-    var signed: Int64 = 0
-    guard CFNumberGetValue(number, .sInt64Type, &signed),
-      let result = Int(exactly: signed)
-    else {
-      return nil
-    }
-    return result
+    return Int(exactly: number)
   }
 
   private func exactNonNegativeUInt64(_ value: Any?) -> UInt64? {
     guard let number = value as? NSNumber,
       CFGetTypeID(number) != CFBooleanGetTypeID(),
-      !CFNumberIsFloatType(number)
+      !CFNumberIsFloatType(number),
+      number.compare(NSNumber(value: 0)) != .orderedAscending
     else {
       return nil
     }
-    var signed: Int64 = 0
-    if CFNumberGetValue(number, .sInt64Type, &signed) {
-      guard signed >= 0 else { return nil }
-      return UInt64(signed)
-    }
-    guard number.compare(NSNumber(value: 0)) != .orderedAscending else {
-      return nil
-    }
-    return number.uint64Value
+    return UInt64(exactly: number)
   }
 
   private func isPlanDigest(_ value: String) -> Bool {

@@ -267,6 +267,74 @@
       XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "line1\nlineX\n")
     }
 
+    func testInPlaceRewriteWithGrowthAndTruncateToZeroReplayFromOffsetZero() async throws {
+      // 1. In-place same-inode rewrite to a LARGER size with altered prefix replays from 0.
+      do {
+        let journal = temporaryJournalURL()
+        defer { try? FileManager.default.removeItem(at: journal) }
+        let sink = RecordingJournalSink()
+        let tailer = EngineJournalTailer(
+          journalURL: journal,
+          expectedOwner: geteuid(),
+          pollInterval: .milliseconds(20),
+          sink: sink
+        )
+
+        await tailer.start()
+        try write("line1\nline2\n", to: journal, append: false)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(sink.chunks.count, 1)
+
+        let handle = try FileHandle(forWritingTo: journal)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: Data("lineA\nlineB\nlineC\n".utf8))
+        try handle.close()
+        try FileManager.default.setAttributes(
+          [.modificationDate: Date().addingTimeInterval(2)],
+          ofItemAtPath: journal.path
+        )
+        try await Task.sleep(for: .milliseconds(80))
+        await tailer.stop()
+
+        XCTAssertEqual(sink.chunks.count, 2)
+        XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "lineA\nlineB\nlineC\n")
+      }
+
+      // 2. Truncate-to-0 followed by fresh lines replays from offset 0.
+      do {
+        let journal = temporaryJournalURL()
+        defer { try? FileManager.default.removeItem(at: journal) }
+        let sink = RecordingJournalSink()
+        let tailer = EngineJournalTailer(
+          journalURL: journal,
+          expectedOwner: geteuid(),
+          pollInterval: .milliseconds(20),
+          sink: sink
+        )
+
+        await tailer.start()
+        try write("first\nsecond\n", to: journal, append: false)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(sink.chunks.count, 1)
+
+        let truncateHandle = try FileHandle(forWritingTo: journal)
+        try truncateHandle.truncate(atOffset: 0)
+        try truncateHandle.close()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(sink.chunks.count, 1)
+
+        let rewriteHandle = try FileHandle(forWritingTo: journal)
+        try rewriteHandle.seek(toOffset: 0)
+        try rewriteHandle.write(contentsOf: Data("fresh1\nfresh2\n".utf8))
+        try rewriteHandle.close()
+        try await Task.sleep(for: .milliseconds(80))
+        await tailer.stop()
+
+        XCTAssertEqual(sink.chunks.count, 2)
+        XCTAssertEqual(String(decoding: sink.chunks[1], as: UTF8.self), "fresh1\nfresh2\n")
+      }
+    }
+
     private func temporaryJournalURL() -> URL {
       FileManager.default.temporaryDirectory.appendingPathComponent(
         "omarchy-journal-\(UUID().uuidString.lowercased()).jsonl"

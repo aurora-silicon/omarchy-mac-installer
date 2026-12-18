@@ -161,6 +161,8 @@
       let transcript: Data
       let identity: JournalIdentity
       let hasPerformanceCompanion: Bool
+      let performanceIdentity: JournalIdentity?
+      let performanceDigest: String?
       let hasOtherCompanion: Bool
     }
 
@@ -172,15 +174,24 @@
       let candidate: CandidateRead?
       let hasPerformanceCompanion: Bool
       let performanceIdentity: JournalIdentity?
+      let performanceDigest: String?
       let hasUnsafePerformanceCompanion: Bool
       let hasOtherCompanion: Bool
       let isUnsafe: Bool
     }
 
+    private struct PendingRetiredEntry: Codable, Equatable, Sendable {
+      let filename: String
+      let primaryDigest: String
+      let hasPerformanceCompanion: Bool
+      let performanceSize: Int64?
+      let performanceDigest: String?
+    }
+
     private struct PendingJournalRetirement: Codable, Equatable, Sendable {
       let format: Int
       let archiveDirectoryName: String
-      let retiredFilenames: [String]
+      let entries: [PendingRetiredEntry]
     }
 
     private enum DirectoryScanResult {
@@ -215,7 +226,7 @@
     static let legacyJournalFormatVersion = 1
     static let performanceCompanionSuffix = ".performance.jsonl"
     static let pendingRetirementFileName = "pending-journal-reconciliation.json"
-    private static let maximumPendingMarkerBytes: Int64 = 65_536
+    private static let maximumPendingMarkerBytes: Int64 = 131_072
 
     /// Performs a strictly read-only, timestamp-preserving discovery and
     /// classification of all v1 `execution-journals/*.jsonl` files in
@@ -272,6 +283,8 @@
       retireOverride: ((URL, String, [URL]) throws -> Void)? = nil,
       synchronize: ((Int32, String) throws -> Void)? = nil,
       beforeRetirement: (() throws -> Void)? = nil,
+      beforeFirstMove: (() throws -> Void)? = nil,
+      afterCompanionMove: ((Int, String) throws -> Void)? = nil,
       afterMoveIndex: ((Int, String) throws -> Void)? = nil
     ) throws -> Outcome {
       guard
@@ -498,6 +511,8 @@
         removalName: removalName,
         expectedOwner: expectedOwner,
         synchronize: syncDirectory,
+        beforeFirstMove: beforeFirstMove,
+        afterCompanionMove: afterCompanionMove,
         afterMoveIndex: afterMoveIndex
       )
       return .reconciled
@@ -985,6 +1000,9 @@
         return .unsafeOrUnreadable
       }
       defer { closedir(stream) }
+      // `dup` shares the directory offset with `dirFD`, so always rewind before
+      // reading (critical when re-scanning the same `journalsFD` across moves).
+      rewinddir(stream)
 
       var allEntries = [String]()
       var canonicalJournals = [String: String]()  // filename -> bindingHex
@@ -1042,22 +1060,47 @@
         let hasOther = otherCompanions.contains(filename)
 
         var perfIdentity: JournalIdentity?
+        var perfDigest: String?
         var hasUnsafePerf = false
         if hasPerf {
           let perfFilename = filename + performanceCompanionSuffix
-          var perfStat = stat()
-          if fstatat(dirFD, perfFilename, &perfStat, AT_SYMLINK_NOFOLLOW) == 0,
-            (perfStat.st_mode & S_IFMT) == S_IFREG,
-            perfStat.st_uid == expectedOwner,
-            perfStat.st_mode & 0o077 == 0,
-            perfStat.st_size >= 0,
-            perfStat.st_size <= maximumTranscriptBytes
-          {
-            perfIdentity = JournalIdentity(
-              dev: perfStat.st_dev,
-              ino: perfStat.st_ino,
-              size: perfStat.st_size
-            )
+          let perfFD = openat(
+            dirFD,
+            perfFilename,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+          )
+          if perfFD >= 0 {
+            defer { Darwin.close(perfFD) }
+            var perfStat = stat()
+            if fstat(perfFD, &perfStat) == 0,
+              (perfStat.st_mode & S_IFMT) == S_IFREG,
+              perfStat.st_uid == expectedOwner,
+              perfStat.st_mode & 0o077 == 0,
+              perfStat.st_size >= 0,
+              perfStat.st_size <= maximumTranscriptBytes
+            {
+              let perfData: Data?
+              if perfStat.st_size == 0 {
+                perfData = Data()
+              } else {
+                let perfHandle = FileHandle(fileDescriptor: perfFD, closeOnDealloc: false)
+                let readBytes = try? perfHandle.readToEnd()
+                perfData =
+                  readBytes?.count == Int(perfStat.st_size) ? readBytes : nil
+              }
+              if let perfData {
+                perfIdentity = JournalIdentity(
+                  dev: perfStat.st_dev,
+                  ino: perfStat.st_ino,
+                  size: perfStat.st_size
+                )
+                perfDigest = SHA256Digest(hashing: perfData).rawValue
+              } else {
+                hasUnsafePerf = true
+              }
+            } else {
+              hasUnsafePerf = true
+            }
           } else {
             hasUnsafePerf = true
           }
@@ -1074,6 +1117,7 @@
               candidate: nil,
               hasPerformanceCompanion: hasPerf,
               performanceIdentity: perfIdentity,
+              performanceDigest: perfDigest,
               hasUnsafePerformanceCompanion: hasUnsafePerf,
               hasOtherCompanion: hasOther,
               isUnsafe: true
@@ -1100,6 +1144,7 @@
               candidate: nil,
               hasPerformanceCompanion: hasPerf,
               performanceIdentity: perfIdentity,
+              performanceDigest: perfDigest,
               hasUnsafePerformanceCompanion: hasUnsafePerf,
               hasOtherCompanion: hasOther,
               isUnsafe: true
@@ -1127,6 +1172,7 @@
               candidate: nil,
               hasPerformanceCompanion: hasPerf,
               performanceIdentity: perfIdentity,
+              performanceDigest: perfDigest,
               hasUnsafePerformanceCompanion: hasUnsafePerf,
               hasOtherCompanion: hasOther,
               isUnsafe: hasOther || hasUnsafePerf
@@ -1148,6 +1194,7 @@
               candidate: nil,
               hasPerformanceCompanion: hasPerf,
               performanceIdentity: perfIdentity,
+              performanceDigest: perfDigest,
               hasUnsafePerformanceCompanion: hasUnsafePerf,
               hasOtherCompanion: hasOther,
               isUnsafe: true
@@ -1168,10 +1215,13 @@
               transcript: data,
               identity: identity,
               hasPerformanceCompanion: hasPerf,
+              performanceIdentity: perfIdentity,
+              performanceDigest: perfDigest,
               hasOtherCompanion: hasOther
             ),
             hasPerformanceCompanion: hasPerf,
             performanceIdentity: perfIdentity,
+            performanceDigest: perfDigest,
             hasUnsafePerformanceCompanion: hasUnsafePerf,
             hasOtherCompanion: hasOther,
             isUnsafe: hasUnsafePerf
@@ -1207,9 +1257,117 @@
       return true
     }
 
-    /// Completes directory durability (`fsync`) for an interrupted multi-journal
-    /// retirement recorded in `pending-journal-reconciliation.json`, clearing
-    /// the marker only once every modified directory has been durably synced.
+    private enum PendingFileState {
+      case absent
+      case validMatch
+      case invalidOrMismatch
+    }
+
+    private static func inspectPendingFile(
+      named name: String,
+      in dirFD: Int32,
+      expectedOwner: uid_t,
+      expectedDigest: String,
+      expectedSize: Int64?
+    ) -> PendingFileState {
+      let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+      guard fd >= 0 else {
+        return errno == ENOENT ? .absent : .invalidOrMismatch
+      }
+      defer { Darwin.close(fd) }
+
+      var st = stat()
+      guard fstat(fd, &st) == 0,
+        (st.st_mode & S_IFMT) == S_IFREG,
+        st.st_uid == expectedOwner,
+        st.st_mode & 0o077 == 0,
+        st.st_size >= 0,
+        st.st_size <= maximumTranscriptBytes,
+        expectedSize == nil || st.st_size == expectedSize
+      else {
+        return .invalidOrMismatch
+      }
+
+      let data: Data
+      if st.st_size == 0 {
+        data = Data()
+      } else {
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let bytes = try? handle.readToEnd(),
+          bytes.count == Int(st.st_size)
+        else {
+          return .invalidOrMismatch
+        }
+        data = bytes
+      }
+      return SHA256Digest(hashing: data).rawValue == expectedDigest
+        ? .validMatch
+        : .invalidOrMismatch
+    }
+
+    private static func listDirectoryNames(in dirFD: Int32) -> Set<String>? {
+      let listFD = dup(dirFD)
+      guard listFD >= 0, let stream = fdopendir(listFD) else {
+        if listFD >= 0 { Darwin.close(listFD) }
+        return nil
+      }
+      defer { closedir(stream) }
+      rewinddir(stream)
+      var names = Set<String>()
+      while true {
+        errno = 0
+        guard let entry = readdir(stream) else {
+          if errno != 0 { return nil }
+          break
+        }
+        let name = withUnsafeBytes(of: entry.pointee.d_name) {
+          String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+        }
+        if name == "." || name == ".." { continue }
+        names.insert(name)
+      }
+      return names
+    }
+
+    private static func isValidPendingManifest(_ pending: PendingJournalRetirement) -> Bool {
+      guard pending.format == 1,
+        isSafeArchiveDirectoryName(pending.archiveDirectoryName),
+        !pending.entries.isEmpty,
+        pending.entries.count <= maximumScannedJournals
+      else {
+        return false
+      }
+      var seenFilenames = Set<String>()
+      for entry in pending.entries {
+        guard canonicalBindingHex(for: entry.filename) != nil,
+          seenFilenames.insert(entry.filename).inserted,
+          SHA256Digest(rawValue: entry.primaryDigest) != nil
+        else {
+          return false
+        }
+        if entry.hasPerformanceCompanion {
+          guard let perfSize = entry.performanceSize,
+            perfSize >= 0,
+            perfSize <= maximumTranscriptBytes,
+            let perfDigest = entry.performanceDigest,
+            SHA256Digest(rawValue: perfDigest) != nil
+          else {
+            return false
+          }
+        } else {
+          guard entry.performanceSize == nil, entry.performanceDigest == nil else {
+            return false
+          }
+        }
+      }
+      return true
+    }
+
+    /// Verifies every manifest entry in `pending-journal-reconciliation.json`
+    /// across `archiveFD` and `journalsFD`, restores any half-moved companion
+    /// whose primary stayed active so pairs are never split across archives,
+    /// fails closed retaining the marker on any missing/duplicated/altered
+    /// file, and clears the marker only after all directories are durably synced.
     private static func finalizePendingRetirementIfPresent(
       in workingDirectory: URL,
       expectedOwner: uid_t,
@@ -1260,58 +1418,48 @@
       guard let data = try? handle.readToEnd(),
         data.count == Int(markerStat.st_size),
         let pending = try? JSONDecoder().decode(PendingJournalRetirement.self, from: data),
-        pending.format == 1,
-        isSafeArchiveDirectoryName(pending.archiveDirectoryName),
-        !pending.retiredFilenames.isEmpty
+        isValidPendingManifest(pending)
       else {
         throw RetirementError.unsafeOrUnverifiableJournal
       }
 
-      var retiredAnyFile = false
+      // `retired-execution-journals/`, the archive directory, and
+      // `execution-journals/` were synced before writing the pending marker, so
+      // any absence or permission/type anomaly fails closed retaining the marker.
       let retiredFD = openat(
         workFD,
         "retired-execution-journals",
         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
       )
-      if retiredFD >= 0 {
-        defer { Darwin.close(retiredFD) }
-        var retiredStat = stat()
-        guard fstat(retiredFD, &retiredStat) == 0,
-          (retiredStat.st_mode & S_IFMT) == S_IFDIR,
-          retiredStat.st_uid == expectedOwner,
-          retiredStat.st_mode & 0o077 == 0
-        else {
-          throw RetirementError.archiveCreationFailed
-        }
-        let archiveFD = openat(
-          retiredFD,
-          pending.archiveDirectoryName,
-          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        )
-        if archiveFD >= 0 {
-          defer { Darwin.close(archiveFD) }
-          var archiveStat = stat()
-          guard fstat(archiveFD, &archiveStat) == 0,
-            (archiveStat.st_mode & S_IFMT) == S_IFDIR,
-            archiveStat.st_uid == expectedOwner,
-            archiveStat.st_mode & 0o077 == 0
-          else {
-            throw RetirementError.archiveCreationFailed
-          }
-          retiredAnyFile = pending.retiredFilenames.contains { filename in
-            var entryStat = stat()
-            return fstatat(archiveFD, filename, &entryStat, AT_SYMLINK_NOFOLLOW) == 0
-          }
-          try synchronize(archiveFD, pending.archiveDirectoryName)
-        } else if errno != ENOENT {
-          throw RetirementError.archiveCreationFailed
-        }
-        if !retiredAnyFile {
-          _ = unlinkat(retiredFD, pending.archiveDirectoryName, AT_REMOVEDIR)
-        }
-        try synchronize(retiredFD, "retired-execution-journals")
-      } else if errno != ENOENT {
-        throw RetirementError.archiveCreationFailed
+      guard retiredFD >= 0 else {
+        throw RetirementError.unsafeOrUnverifiableJournal
+      }
+      defer { Darwin.close(retiredFD) }
+      var retiredStat = stat()
+      guard fstat(retiredFD, &retiredStat) == 0,
+        (retiredStat.st_mode & S_IFMT) == S_IFDIR,
+        retiredStat.st_uid == expectedOwner,
+        retiredStat.st_mode & 0o077 == 0
+      else {
+        throw RetirementError.unsafeOrUnverifiableJournal
+      }
+
+      let archiveFD = openat(
+        retiredFD,
+        pending.archiveDirectoryName,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      )
+      guard archiveFD >= 0 else {
+        throw RetirementError.unsafeOrUnverifiableJournal
+      }
+      defer { Darwin.close(archiveFD) }
+      var archiveStat = stat()
+      guard fstat(archiveFD, &archiveStat) == 0,
+        (archiveStat.st_mode & S_IFMT) == S_IFDIR,
+        archiveStat.st_uid == expectedOwner,
+        archiveStat.st_mode & 0o077 == 0
+      else {
+        throw RetirementError.unsafeOrUnverifiableJournal
       }
 
       let journalsFD = openat(
@@ -1319,27 +1467,121 @@
         "execution-journals",
         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
       )
-      if journalsFD >= 0 {
-        defer { Darwin.close(journalsFD) }
-        var journalsStat = stat()
-        guard fstat(journalsFD, &journalsStat) == 0,
-          (journalsStat.st_mode & S_IFMT) == S_IFDIR,
-          journalsStat.st_uid == expectedOwner,
-          journalsStat.st_mode & 0o077 == 0
-        else {
-          throw RetirementError.unsafeJournalDirectory
-        }
-        try synchronize(journalsFD, "execution-journals")
-      } else if errno != ENOENT {
+      guard journalsFD >= 0 else {
+        throw RetirementError.unsafeJournalDirectory
+      }
+      defer { Darwin.close(journalsFD) }
+      var journalsStat = stat()
+      guard fstat(journalsFD, &journalsStat) == 0,
+        (journalsStat.st_mode & S_IFMT) == S_IFDIR,
+        journalsStat.st_uid == expectedOwner,
+        journalsStat.st_mode & 0o077 == 0
+      else {
         throw RetirementError.unsafeJournalDirectory
       }
 
+      var expectedArchivedFiles = Set<String>()
+      var companionsToRestore = [String]()
+      var retiredPrimaryCount = 0
+
+      for entry in pending.entries {
+        let primaryArchive = inspectPendingFile(
+          named: entry.filename,
+          in: archiveFD,
+          expectedOwner: expectedOwner,
+          expectedDigest: entry.primaryDigest,
+          expectedSize: nil
+        )
+        let primaryActive = inspectPendingFile(
+          named: entry.filename,
+          in: journalsFD,
+          expectedOwner: expectedOwner,
+          expectedDigest: entry.primaryDigest,
+          expectedSize: nil
+        )
+
+        let primaryIsArchived: Bool
+        switch (primaryArchive, primaryActive) {
+        case (.validMatch, .absent):
+          primaryIsArchived = true
+          retiredPrimaryCount += 1
+          expectedArchivedFiles.insert(entry.filename)
+        case (.absent, .validMatch):
+          primaryIsArchived = false
+        default:
+          // Missing from both, duplicated in both, altered, symlinked, or wrong mode/owner.
+          throw RetirementError.unsafeOrUnverifiableJournal
+        }
+
+        if entry.hasPerformanceCompanion,
+          let perfDigest = entry.performanceDigest,
+          let perfSize = entry.performanceSize
+        {
+          let perfName = entry.filename + performanceCompanionSuffix
+          let perfArchive = inspectPendingFile(
+            named: perfName,
+            in: archiveFD,
+            expectedOwner: expectedOwner,
+            expectedDigest: perfDigest,
+            expectedSize: perfSize
+          )
+          let perfActive = inspectPendingFile(
+            named: perfName,
+            in: journalsFD,
+            expectedOwner: expectedOwner,
+            expectedDigest: perfDigest,
+            expectedSize: perfSize
+          )
+          if primaryIsArchived {
+            // Companion always moves before its primary: it must be intact in archiveFD.
+            guard case (.validMatch, .absent) = (perfArchive, perfActive) else {
+              throw RetirementError.unsafeOrUnverifiableJournal
+            }
+            expectedArchivedFiles.insert(perfName)
+          } else {
+            switch (perfArchive, perfActive) {
+            case (.absent, .validMatch):
+              break
+            case (.validMatch, .absent):
+              // Crash occurred after moving companion and before moving primary:
+              // restore companion back into execution-journals/ so they retire together.
+              expectedArchivedFiles.insert(perfName)
+              companionsToRestore.append(perfName)
+            default:
+              throw RetirementError.unsafeOrUnverifiableJournal
+            }
+          }
+        }
+      }
+
+      guard let actualArchiveFiles = listDirectoryNames(in: archiveFD),
+        actualArchiveFiles == expectedArchivedFiles
+      else {
+        throw RetirementError.unsafeOrUnverifiableJournal
+      }
+
+      for perfName in companionsToRestore {
+        guard renameat(archiveFD, perfName, journalsFD, perfName) == 0 else {
+          throw RetirementError.renameFailed(errno)
+        }
+      }
+
+      if retiredPrimaryCount > 0 {
+        try synchronize(archiveFD, pending.archiveDirectoryName)
+      } else {
+        if unlinkat(retiredFD, pending.archiveDirectoryName, AT_REMOVEDIR) != 0 && errno != ENOENT {
+          throw RetirementError.archiveCreationFailed
+        }
+      }
+      try synchronize(retiredFD, "retired-execution-journals")
+      try synchronize(journalsFD, "execution-journals")
       try synchronize(workFD, workingDirectory.lastPathComponent)
+
       if unlinkat(workFD, pendingRetirementFileName, 0) != 0 && errno != ENOENT {
         throw RetirementError.syncFailed(errno)
       }
       try synchronize(workFD, workingDirectory.lastPathComponent)
-      return retiredAnyFile
+      return retiredPrimaryCount > 0
     }
 
     private static func writePendingRetirementMarker(
@@ -1464,6 +1706,51 @@
     /// bound to the complete Phase 1 directory snapshot and exact byte-level
     /// pre-rename verification, with durable pending-retirement intent so any
     /// mid-loop or `fsync` interruption is durably finalized on retry.
+    private static func verifyExactPerformanceCompanion(
+      filename: String,
+      expectedIdentity: JournalIdentity,
+      expectedDigest: String,
+      in journalsFD: Int32,
+      expectedOwner: uid_t
+    ) throws {
+      let fileFD = openat(journalsFD, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+      guard fileFD >= 0 else {
+        throw RetirementError.journalChangedBeforeRename
+      }
+      defer { Darwin.close(fileFD) }
+      var currentStat = stat()
+      guard fstat(fileFD, &currentStat) == 0,
+        (currentStat.st_mode & S_IFMT) == S_IFREG,
+        currentStat.st_uid == expectedOwner,
+        currentStat.st_mode & 0o077 == 0,
+        currentStat.st_size >= 0,
+        currentStat.st_size <= maximumTranscriptBytes
+      else {
+        throw RetirementError.unsafePerformanceCompanion
+      }
+      guard currentStat.st_dev == expectedIdentity.dev,
+        currentStat.st_ino == expectedIdentity.ino,
+        currentStat.st_size == expectedIdentity.size
+      else {
+        throw RetirementError.journalChangedBeforeRename
+      }
+      let currentData: Data
+      if currentStat.st_size == 0 {
+        currentData = Data()
+      } else {
+        let handle = FileHandle(fileDescriptor: fileFD, closeOnDealloc: false)
+        guard let bytes = try? handle.readToEnd(),
+          bytes.count == Int(currentStat.st_size)
+        else {
+          throw RetirementError.journalChangedBeforeRename
+        }
+        currentData = bytes
+      }
+      guard SHA256Digest(hashing: currentData).rawValue == expectedDigest else {
+        throw RetirementError.journalChangedBeforeRename
+      }
+    }
+
     private static func retireJournalsAtomically(
       expectedSnapshot: [DirectoryEntryRead],
       candidates: [CandidateRead],
@@ -1471,6 +1758,8 @@
       removalName: String,
       expectedOwner: uid_t,
       synchronize: (Int32, String) throws -> Void,
+      beforeFirstMove: (() throws -> Void)? = nil,
+      afterCompanionMove: ((Int, String) throws -> Void)? = nil,
       afterMoveIndex: ((Int, String) throws -> Void)? = nil
     ) throws {
       let workFD = Darwin.open(
@@ -1531,7 +1820,8 @@
         throw RetirementError.archiveCreationFailed
       }
 
-      // Create a fresh unique destination directory under retiredFD.
+      // Create a fresh unique destination directory under retiredFD and sync
+      // parent directories before recording the pending-retirement manifest.
       var destName = removalName
       var attempt = 1
       while mkdirat(retiredFD, destName, S_IRWXU) != 0 {
@@ -1550,14 +1840,41 @@
       guard destFD >= 0 else { throw RetirementError.archiveCreationFailed }
       defer { Darwin.close(destFD) }
 
-      // Durably record pending-retirement intent BEFORE the first renameat so
-      // any partial multi-journal move or trailing fsync failure is resumed
-      // and durably finalized on the next install attempt.
       let workDirName = workingDirectory.lastPathComponent
+      try synchronize(destFD, "\(destName):prepare")
+      try synchronize(retiredFD, "retired-execution-journals:prepare")
+      try synchronize(workFD, "\(workDirName):prepare")
+
+      // Durably record complete pending-retirement manifest BEFORE the first
+      // renameat so any partial multi-journal move, companion-only crash, or
+      // trailing fsync failure is verified and finalized cleanly on retry.
+      let manifestEntries = try candidates.map { item -> PendingRetiredEntry in
+        if item.hasPerformanceCompanion {
+          guard let perfIdentity = item.performanceIdentity,
+            let perfDigest = item.performanceDigest
+          else {
+            throw RetirementError.unsafePerformanceCompanion
+          }
+          return PendingRetiredEntry(
+            filename: item.filename,
+            primaryDigest: SHA256Digest(hashing: item.transcript).rawValue,
+            hasPerformanceCompanion: true,
+            performanceSize: Int64(perfIdentity.size),
+            performanceDigest: perfDigest
+          )
+        }
+        return PendingRetiredEntry(
+          filename: item.filename,
+          primaryDigest: SHA256Digest(hashing: item.transcript).rawValue,
+          hasPerformanceCompanion: false,
+          performanceSize: nil,
+          performanceDigest: nil
+        )
+      }
       let pending = PendingJournalRetirement(
         format: 1,
         archiveDirectoryName: destName,
-        retiredFilenames: candidates.map(\.filename)
+        entries: manifestEntries
       )
       try writePendingRetirementMarker(
         pending,
@@ -1576,7 +1893,25 @@
         }
       }
 
+      if let beforeFirstMove {
+        try beforeFirstMove()
+      }
+
+      // Close the TOCTOU window across archive creation and pending-marker
+      // durability by re-verifying the COMPLETE directory snapshot right before
+      // moving the first file, and across subsequent multi-journal moves.
+      var remainingExpectedEntries = expectedSnapshot
       for (index, item) in candidates.enumerated() {
+        guard
+          case .scanned(let currentEntries) = scanOpenJournalDirectory(
+            dirFD: journalsFD,
+            expectedOwner: expectedOwner
+          ),
+          currentEntries == remainingExpectedEntries
+        else {
+          throw RetirementError.journalChangedBeforeRename
+        }
+
         let filename = item.filename
         let perfFilename = filename + performanceCompanionSuffix
 
@@ -1590,21 +1925,29 @@
           expectedOwner: expectedOwner
         )
 
-        // Move optional diagnostic performance log first so any failure before
-        // the primary journal rename leaves the primary journal active.
+        // Move optional diagnostic performance log first (bound to captured
+        // identity and SHA-256 digest) so any failure before the primary
+        // journal rename leaves the primary journal active.
         if item.hasPerformanceCompanion {
-          var perfStat = stat()
-          guard fstatat(journalsFD, perfFilename, &perfStat, AT_SYMLINK_NOFOLLOW) == 0,
-            (perfStat.st_mode & S_IFMT) == S_IFREG,
-            perfStat.st_uid == expectedOwner,
-            perfStat.st_mode & 0o077 == 0
+          guard let perfIdentity = item.performanceIdentity,
+            let perfDigest = item.performanceDigest
           else {
             throw RetirementError.unsafePerformanceCompanion
           }
+          try verifyExactPerformanceCompanion(
+            filename: perfFilename,
+            expectedIdentity: perfIdentity,
+            expectedDigest: perfDigest,
+            in: journalsFD,
+            expectedOwner: expectedOwner
+          )
           guard renameat(journalsFD, perfFilename, destFD, perfFilename) == 0 else {
             throw RetirementError.renameFailed(errno)
           }
           movedAnyFile = true
+          if let afterCompanionMove {
+            try afterCompanionMove(index, filename)
+          }
         }
 
         // Re-verify exact bytes right before committing primary renameat.
@@ -1620,6 +1963,7 @@
           throw RetirementError.renameFailed(errno)
         }
         movedAnyFile = true
+        remainingExpectedEntries.removeAll { $0.filename == filename }
 
         if let afterMoveIndex {
           try afterMoveIndex(index, filename)

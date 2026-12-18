@@ -43,6 +43,7 @@
     public private(set) var decodedLineCount: Int = 0
 
     private var parser = LiveInstallJournalParser()
+    private var planDigest: String?
     private var shrinkStartedMonotonic: TimeInterval?
 
     public init() {}
@@ -83,15 +84,22 @@
         degraded = false
         apply(records, at: update.timestamp, monotonicNow: update.monotonicTimestamp)
       case .reset(let records):
+        let preserveShrinkTiming = Self.shouldPreserveShrinkTiming(
+          previousPlanDigest: planDigest,
+          replayedRecords: records
+        )
         degraded = false
         checkpoints = []
         completion = nil
         lastEventName = nil
         planCandidateKind = nil
-        shrinkStartedAt = nil
-        shrinkStartedMonotonic = nil
-        totalShrinkSeconds = 0
+        planDigest = nil
         feed = []
+        if !preserveShrinkTiming {
+          shrinkStartedAt = nil
+          shrinkStartedMonotonic = nil
+          totalShrinkSeconds = 0
+        }
         apply(records, at: update.timestamp, monotonicNow: update.monotonicTimestamp)
       case .degraded:
         degraded = true
@@ -105,6 +113,7 @@
       completion = nil
       lastEventName = nil
       planCandidateKind = nil
+      planDigest = nil
       shrinkStartedAt = nil
       shrinkStartedMonotonic = nil
       totalShrinkSeconds = 0
@@ -175,6 +184,7 @@
           break
         case .plan(let plan):
           planCandidateKind = plan.candidateKind
+          planDigest = plan.planDigest
         case .event(_, let name):
           lastEventName = name
           feed.append(
@@ -230,6 +240,31 @@
       case "recovery_handoff_started": "awaiting_recovery"
       default: nil
       }
+    }
+
+    /// Preserves in-progress or accumulated shrink timing across a sequence-1
+    /// reattach replay of the same plan while still clearing shrink timing on
+    /// a genuine 4->3 uncommitted rollback or a different plan.
+    static func shouldPreserveShrinkTiming(
+      previousPlanDigest: String?,
+      replayedRecords: [ValidatedEngineJournalRecord]
+    ) -> Bool {
+      guard let previousPlanDigest else { return false }
+      var replayedPlanDigest: String?
+      var hasAPFSPreparationStarted = false
+      for entry in replayedRecords {
+        switch entry.record {
+        case .plan(let plan):
+          replayedPlanDigest = plan.planDigest
+        case .event(_, let name):
+          if name == "apfs_preparation_started" {
+            hasAPFSPreparationStarted = true
+          }
+        case .inspection, .inventory, .checkpoint, .completion:
+          break
+        }
+      }
+      return replayedPlanDigest == previousPlanDigest && hasAPFSPreparationStarted
     }
 
     /// Newline-delimited records without their terminators. Empty lines are
@@ -482,6 +517,7 @@
     private let lock = NSLock()
     private var parser = LiveInstallJournalParser()
     private var planCandidateKind: String?
+    private var planDigest: String?
     private var lastEventName: String?
     private var hasPreparedAPFSTarget = false
     private var hasCompletion = false
@@ -504,12 +540,19 @@
         case .appended(let records):
           trackShrink(for: records, monotonicNow: monotonicNow)
         case .reset(let records):
+          let preserveShrinkTiming = LiveInstallJournalModel.shouldPreserveShrinkTiming(
+            previousPlanDigest: planDigest,
+            replayedRecords: records
+          )
           planCandidateKind = nil
+          planDigest = nil
           lastEventName = nil
           hasPreparedAPFSTarget = false
           hasCompletion = false
-          shrinkStartedMonotonic = nil
-          accumulatedShrinkSeconds = 0
+          if !preserveShrinkTiming {
+            shrinkStartedMonotonic = nil
+            accumulatedShrinkSeconds = 0
+          }
           trackShrink(for: records, monotonicNow: monotonicNow)
         }
         return update
@@ -534,6 +577,7 @@
           break
         case .plan(let plan):
           planCandidateKind = plan.candidateKind
+          planDigest = plan.planDigest
         case .event(_, let name):
           lastEventName = name
         case .checkpoint(let checkpoint):

@@ -2879,10 +2879,15 @@
           ofItemAtPath: tightPath)
 
         // Disks delegate tight-notch checks to real file state inside fixture.destination.
+        // Pass a benign `ps -axo pid=,lstart=,args=` line so `hasActiveAPFSPreparationProcess()`
+        // returns false and the preserved tight-notch checkpoint itself blocks reconciliation.
         let realSafetyProbe = SystemRemovalHostSafetyProbe(
           workingDirectory: fixture.destination,
-          activeResizeDetector: ActiveAPFSResizeDetector(runPS: { "" })
+          activeResizeDetector: ActiveAPFSResizeDetector(runPS: {
+            "    1 Mon Jan  1 00:00:00 2026 /sbin/launchd\n"
+          })
         )
+        XCTAssertFalse(realSafetyProbe.hasActiveAPFSPreparationProcess())
         let executorCalled = LockedFlag()
         let server = ClosedEngineHelperServer(
           workingDirectory: fixture.destination,
@@ -3177,6 +3182,388 @@
           )
         }
       }
+    }
+
+    func testPostMarkerTOCTOUAndCompanionIdentityMismatchFailClosedWithoutMovingFiles() throws {
+      let currentPlan = makeValidResizeJournal()
+      let v250BindingDigest = "sha256:" + String(repeating: "5", count: 64)
+      let histHex = String(repeating: "2", count: 64)
+      let siblingHex = String(repeating: "3", count: 64)
+
+      let reconcilable = makeValidJournal(
+        candidateKind: "resize",
+        sourceIdentifier: "disk0s2",
+        candidateOffset: Self.macOSOffset,
+        candidateLength: Self.macOSSize,
+        planOffset: Self.resizeOffset,
+        planLength: Self.resizeLength,
+        engineDigest: Self.sha256(Data("engine-v242".utf8)),
+        metadataDigest: Self.sha256(Data("metadata-v242".utf8)),
+        payloadDigest: Self.sha256(Data("payload-v242".utf8)),
+        engineVersion: "v0.9.2-omarchy.20261201.v242"
+      )
+      let readOnlySibling = makeValidJournal(
+        candidateKind: "resize",
+        sourceIdentifier: "disk0s2",
+        candidateOffset: Self.macOSOffset,
+        candidateLength: Self.macOSSize,
+        planOffset: Self.resizeOffset,
+        planLength: Self.resizeLength,
+        engineDigest: Self.sha256(Data("engine-v242".utf8)),
+        metadataDigest: Self.sha256(Data("metadata-v242".utf8)),
+        payloadDigest: Self.sha256(Data("payload-v242".utf8)),
+        engineVersion: "v0.9.2-omarchy.20261201.v242",
+        trailingRecords: []
+      )
+
+      // 1. Sibling journal mutated AFTER archive creation + pending-marker write (before first
+      //    renameat) must fail closed, clean up the pending marker & empty archive, and move nothing.
+      do {
+        let root = try makeWorkingDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let histURL = try writeJournal(reconcilable.data, filename: "\(histHex).jsonl", in: root)
+        let siblingURL = try writeJournal(
+          readOnlySibling.data, filename: "\(siblingHex).jsonl", in: root)
+        let pendingMarker = root.appendingPathComponent(
+          UncommittedAPFSJournalReconciler.pendingRetirementFileName)
+
+        XCTAssertThrowsError(
+          try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+            package: makePackage(
+              in: root, planDigest: currentPlan.planDigest, bindingDigest: v250BindingDigest),
+            workingDirectory: root,
+            disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot()),
+            beforeFirstMove: {
+              try reconcilable.data.write(to: siblingURL)
+              try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600], ofItemAtPath: siblingURL.path)
+            }
+          )
+        ) { error in
+          XCTAssertEqual(
+            error as? UncommittedAPFSJournalReconciler.RetirementError,
+            .journalChangedBeforeRename
+          )
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: histURL.path))
+        XCTAssertFalse(
+          FileManager.default.fileExists(atPath: pendingMarker.path),
+          "Pending marker must be cleaned up when abort occurs before any file moves")
+        let retiredDir = root.appendingPathComponent(
+          "retired-execution-journals", isDirectory: true)
+        let archives = try FileManager.default.contentsOfDirectory(
+          at: retiredDir, includingPropertiesForKeys: nil)
+        XCTAssertTrue(archives.isEmpty, "Empty archive must be cleaned up on pre-move abort")
+      }
+
+      // 2. Companion .performance.jsonl replaced in-place with same size AFTER pending-marker write
+      //    must fail closed with .journalChangedBeforeRename without moving primary or companion.
+      do {
+        let root = try makeWorkingDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let histURL = try writeJournal(reconcilable.data, filename: "\(histHex).jsonl", in: root)
+        let perfURL = URL(
+          fileURLWithPath: histURL.path
+            + UncommittedAPFSJournalReconciler.performanceCompanionSuffix)
+        let originalPerf = Data("{\"stage\":\"prepare_a\"}\n".utf8)
+        let alteredPerf = Data("{\"stage\":\"prepare_b\"}\n".utf8)
+        XCTAssertEqual(originalPerf.count, alteredPerf.count)
+        try originalPerf.write(to: perfURL)
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o600], ofItemAtPath: perfURL.path)
+
+        XCTAssertThrowsError(
+          try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+            package: makePackage(
+              in: root, planDigest: currentPlan.planDigest, bindingDigest: v250BindingDigest),
+            workingDirectory: root,
+            disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot()),
+            beforeFirstMove: {
+              let fh = try FileHandle(forWritingTo: perfURL)
+              try fh.seek(toOffset: 0)
+              try fh.write(contentsOf: alteredPerf)
+              try fh.close()
+            }
+          )
+        ) { error in
+          XCTAssertEqual(
+            error as? UncommittedAPFSJournalReconciler.RetirementError,
+            .journalChangedBeforeRename
+          )
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: histURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: perfURL.path))
+      }
+    }
+
+    func testPendingRetirementRecoveryFailsClosedOnMissingOrAlteredFileAndUnifiesCompanionCrash()
+      throws
+    {
+      let currentPlan = makeValidResizeJournal()
+      let v250BindingDigest = "sha256:" + String(repeating: "5", count: 64)
+      let hist1Hex = String(repeating: "1", count: 64)
+      let hist2Hex = String(repeating: "2", count: 64)
+
+      let built1 = makeValidJournal(
+        candidateKind: "resize",
+        sourceIdentifier: "disk0s2",
+        candidateOffset: Self.macOSOffset,
+        candidateLength: Self.macOSSize,
+        planOffset: Self.resizeOffset,
+        planLength: Self.resizeLength,
+        engineDigest: Self.sha256(Data("engine-1".utf8)),
+        metadataDigest: Self.sha256(Data("metadata-1".utf8)),
+        payloadDigest: Self.sha256(Data("payload-1".utf8)),
+        engineVersion: "v0.9.2-omarchy.20261201.v1"
+      )
+      let built2 = makeValidJournal(
+        candidateKind: "resize",
+        sourceIdentifier: "disk0s2",
+        candidateOffset: Self.macOSOffset,
+        candidateLength: Self.macOSSize,
+        planOffset: Self.resizeOffset,
+        planLength: Self.resizeLength,
+        engineDigest: Self.sha256(Data("engine-2".utf8)),
+        metadataDigest: Self.sha256(Data("metadata-2".utf8)),
+        payloadDigest: Self.sha256(Data("payload-2".utf8)),
+        engineVersion: "v0.9.2-omarchy.20261201.v2"
+      )
+
+      // 1. Pending lists [A, B]; A is archived, B disappears from BOTH active & archive ->
+      //    recovery must fail closed and RETAIN pending-journal-reconciliation.json.
+      do {
+        let root = try makeWorkingDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try writeJournal(built1.data, filename: "\(hist1Hex).jsonl", in: root)
+        let url2 = try writeJournal(built2.data, filename: "\(hist2Hex).jsonl", in: root)
+        let pendingMarker = root.appendingPathComponent(
+          UncommittedAPFSJournalReconciler.pendingRetirementFileName)
+
+        XCTAssertThrowsError(
+          try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+            package: makePackage(
+              in: root, planDigest: currentPlan.planDigest, bindingDigest: v250BindingDigest),
+            workingDirectory: root,
+            disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot()),
+            afterMoveIndex: { index, _ in
+              if index == 0 {
+                throw UncommittedAPFSJournalReconciler.RetirementError.syncFailed(EIO)
+              }
+            }
+          )
+        )
+        // Delete B from execution-journals/ so B is missing from both active and archive.
+        try FileManager.default.removeItem(at: url2)
+
+        XCTAssertThrowsError(
+          try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+            package: makePackage(
+              in: root, planDigest: currentPlan.planDigest, bindingDigest: v250BindingDigest),
+            workingDirectory: root,
+            disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot())
+          )
+        ) { error in
+          XCTAssertEqual(
+            error as? UncommittedAPFSJournalReconciler.RetirementError,
+            .unsafeOrUnverifiableJournal
+          )
+        }
+        XCTAssertTrue(
+          FileManager.default.fileExists(atPath: pendingMarker.path),
+          "Pending marker must be retained when a manifest entry is missing from both directories")
+      }
+
+      // 2. Crash AFTER moving .performance.jsonl and BEFORE moving primary .jsonl ->
+      //    recovery restores companion back to execution-journals/, removes empty archive,
+      //    and retires primary + companion together into ONE archive (never split across two).
+      do {
+        let root = try makeWorkingDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let histURL = try writeJournal(built1.data, filename: "\(hist1Hex).jsonl", in: root)
+        let perfURL = URL(
+          fileURLWithPath: histURL.path
+            + UncommittedAPFSJournalReconciler.performanceCompanionSuffix)
+        let perfData = Data("{\"stage\":\"prepare_target\"}\n".utf8)
+        try perfData.write(to: perfURL)
+        try FileManager.default.setAttributes(
+          [.posixPermissions: 0o600], ofItemAtPath: perfURL.path)
+        let pendingMarker = root.appendingPathComponent(
+          UncommittedAPFSJournalReconciler.pendingRetirementFileName)
+
+        XCTAssertThrowsError(
+          try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+            package: makePackage(
+              in: root, planDigest: currentPlan.planDigest, bindingDigest: v250BindingDigest),
+            workingDirectory: root,
+            disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot()),
+            afterCompanionMove: { _, _ in
+              throw UncommittedAPFSJournalReconciler.RetirementError.syncFailed(EIO)
+            }
+          )
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pendingMarker.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: histURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: perfURL.path))
+
+        let retryOutcome = try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+          package: makePackage(
+            in: root, planDigest: currentPlan.planDigest, bindingDigest: v250BindingDigest),
+          workingDirectory: root,
+          disks: ReconcilerTestDisks(snapshotValue: makeUntouchedResizeSnapshot())
+        )
+        XCTAssertEqual(retryOutcome, .reconciled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pendingMarker.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: histURL.path))
+
+        let retiredDir = root.appendingPathComponent(
+          "retired-execution-journals", isDirectory: true)
+        let archives = try FileManager.default.contentsOfDirectory(
+          at: retiredDir, includingPropertiesForKeys: nil)
+        XCTAssertEqual(
+          archives.count, 1,
+          "Companion and primary must retire together in a single archive, never split across two")
+        XCTAssertEqual(
+          try Data(contentsOf: archives[0].appendingPathComponent("\(hist1Hex).jsonl")),
+          built1.data
+        )
+        XCTAssertEqual(
+          try Data(
+            contentsOf: archives[0].appendingPathComponent(
+              "\(hist1Hex).jsonl\(UncommittedAPFSJournalReconciler.performanceCompanionSuffix)")),
+          perfData
+        )
+      }
+    }
+
+    func testLegacyRemovalSettlementPreservesRecoveryMarkerReplacedDuringRetirement() throws {
+      let root = try makeWorkingDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let removalDate = Date(timeIntervalSinceNow: -1800)
+      let preRemovalDate = removalDate.addingTimeInterval(-300)
+      let bootUUID = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+
+      let preRemovalHex = String(repeating: "a", count: 64)
+      let preRemovalURL = try writeJournal(
+        makeValidResizeJournal().data, filename: "\(preRemovalHex).jsonl", in: root)
+      try FileManager.default.setAttributes(
+        [.creationDate: preRemovalDate, .modificationDate: preRemovalDate],
+        ofItemAtPath: preRemovalURL.path)
+
+      let oldObs = TrappedSpaceObservation(
+        bootSessionUUID: bootUUID,
+        storeUUID: Self.macOSStoreUUID,
+        containerUUID: Self.macOSContainerUUID,
+        partitionOffset: Self.macOSOffset,
+        partitionBytes: Self.macOSSize,
+        containerCeilingBytes: Self.macOSSize - (2 << 30),
+        observedAtUnixSeconds: preRemovalDate.timeIntervalSince1970
+      )
+      try InstallBootSessionMarker.writeTrappedObservation(oldObs, in: root)
+      let trappedURL = root.appendingPathComponent(
+        InstallBootSessionMarker.trappedObservationFileName)
+      try FileManager.default.setAttributes(
+        [.creationDate: preRemovalDate, .modificationDate: preRemovalDate],
+        ofItemAtPath: trappedURL.path)
+
+      let removalID = UUID()
+      let removalRecord = root.appendingPathComponent("removal-\(removalID.uuidString).json")
+      try Data(#"{"plan":{"members":[],"targetMacOSBytes":1},"phase":"complete"}"#.utf8)
+        .write(to: removalRecord)
+      try FileManager.default.setAttributes(
+        [.creationDate: removalDate, .modificationDate: removalDate],
+        ofItemAtPath: removalRecord.path)
+
+      let newObs = TrappedSpaceObservation(
+        bootSessionUUID: "BBBBBBBB-CCCC-4DDD-8EEE-FFFFFFFFFFFF",
+        storeUUID: Self.macOSStoreUUID,
+        containerUUID: Self.macOSContainerUUID,
+        partitionOffset: Self.macOSOffset,
+        partitionBytes: Self.macOSSize,
+        containerCeilingBytes: Self.macOSSize - (4 << 30),
+        observedAtUnixSeconds: Date().timeIntervalSince1970
+      )
+      var replacedOnce = false
+
+      try settleCompletedRemoval(
+        removalRecord,
+        in: root,
+        synchronize: { dir in
+          if !replacedOnce {
+            replacedOnce = true
+            // Simulate a newer trapped-space observation replacing the old file while
+            // legacy journal retirement is in progress.
+            try InstallBootSessionMarker.writeTrappedObservation(newObs, in: root)
+          }
+          try synchronizeDirectory(dir)
+        }
+      )
+
+      if case .present(let kept, _) = InstallBootSessionMarker.readTrappedObservation(in: root) {
+        XCTAssertEqual(
+          kept, newObs,
+          "Legacy settlement must not unlink a recovery marker replaced after eligibility check")
+      } else {
+        XCTFail("Replaced recovery marker must be preserved untouched")
+      }
+    }
+
+    func testUpperHalfUInt64ValuesPassExactIntValidationWhileOverflowFailsClosed() throws {
+      let upperHalfCases: [(offset: UInt64, length: UInt64)] = [
+        (offset: UInt64(Int64.max) + 1, length: 107_374_182_400),
+        (offset: 0, length: UInt64.max),
+      ]
+      for sample in upperHalfCases {
+        let layoutDigest = Self.lengthPrefixedDigest(
+          [
+            Self.storeIdentifier, "free", "disk0s3", String(sample.offset), String(sample.length),
+          ],
+          prefix: "sha256:"
+        )
+        let lines = [
+          Self.jsonLine([
+            "schema_version": 1,
+            "sequence": 1,
+            "type": "inspection",
+            "payload": [
+              "device_identifier": Self.deviceIdentifier,
+              "support": "supported",
+            ],
+          ]),
+          #"{"payload":{"candidates":[{"kind":"free","length_bytes":\#(sample.length),"minimum_container_bytes":0,"minimum_install_bytes":67501226240,"offset_bytes":\#(sample.offset),"source_identifier":"disk0s3"}],"layout_digest":"\#(layoutDigest)","system_store_identifier":"\#(Self.storeIdentifier)"},"schema_version":1,"sequence":2,"type":"inventory"}"#,
+        ]
+        let transcript = Data((lines.joined(separator: "\n") + "\n").utf8)
+        let envelopes = try EngineTranscriptDecoder().decode(transcript)
+        XCTAssertEqual(envelopes.count, 2)
+        if case .inventory(let inventory) = envelopes[1].message {
+          XCTAssertEqual(inventory.candidates.first?.offsetBytes, sample.offset)
+          XCTAssertEqual(inventory.candidates.first?.lengthBytes, sample.length)
+        } else {
+          XCTFail("Expected inventory envelope")
+        }
+      }
+
+      // 2^64 (18446744073709551616) must fail closed.
+      let overflowLayout = Self.lengthPrefixedDigest(
+        [Self.storeIdentifier, "free", "disk0s3", "18446744073709551616", "107374182400"],
+        prefix: "sha256:"
+      )
+      let overflowLines = [
+        Self.jsonLine([
+          "schema_version": 1,
+          "sequence": 1,
+          "type": "inspection",
+          "payload": [
+            "device_identifier": Self.deviceIdentifier,
+            "support": "supported",
+          ],
+        ]),
+        #"{"payload":{"candidates":[{"kind":"free","length_bytes":107374182400,"minimum_container_bytes":0,"minimum_install_bytes":67501226240,"offset_bytes":18446744073709551616,"source_identifier":"disk0s3"}],"layout_digest":"\#(overflowLayout)","system_store_identifier":"\#(Self.storeIdentifier)"},"schema_version":1,"sequence":2,"type":"inventory"}"#,
+      ]
+      XCTAssertThrowsError(
+        try EngineTranscriptDecoder().decode(
+          Data((overflowLines.joined(separator: "\n") + "\n").utf8))
+      )
     }
 
     // MARK: - Helpers

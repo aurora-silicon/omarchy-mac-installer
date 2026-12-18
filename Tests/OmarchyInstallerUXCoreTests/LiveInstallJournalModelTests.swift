@@ -418,6 +418,38 @@
       XCTAssertEqual(stream.decodedLineCount, 3)
     }
 
+    func testIdenticalSequenceOneReplayWhileShrinkingPreservesShrinkTiming() throws {
+      let lines = try JournalFixture.lines()
+      let stream = LiveInstallJournalStream()
+      var model = LiveInstallJournalModel()
+      let t0 = Date(timeIntervalSinceReferenceDate: 1_000)
+
+      for line in lines.prefix(4) {
+        model.apply(stream.consume(line, at: t0, monotonicNow: 100))
+      }
+      XCTAssertTrue(model.isShrinkingMacOS)
+      XCTAssertEqual(model.shrinkStartedAt, t0)
+
+      // Reattach replays lines 1..4 for the exact same resize plan 120s later while still shrinking.
+      let reattachReplay = lines.prefix(4).reduce(into: Data()) { $0.append($1) }
+      model.apply(
+        stream.consume(reattachReplay, at: t0.addingTimeInterval(120), monotonicNow: 220)
+      )
+      XCTAssertFalse(model.degraded)
+      XCTAssertTrue(model.isShrinkingMacOS)
+      XCTAssertEqual(
+        model.shrinkStartedAt, t0,
+        "Identical sequence-1 replay while shrinking must preserve original shrinkStartedAt")
+
+      // Shrink finishes at monotonic 700 (600s total since original onset at monotonic 100).
+      for line in lines.dropFirst(4) {
+        model.apply(stream.consume(line, at: t0.addingTimeInterval(600), monotonicNow: 700))
+      }
+      XCTAssertFalse(model.isShrinkingMacOS)
+      XCTAssertEqual(model.totalShrinkSeconds, 600, accuracy: 0.001)
+      XCTAssertEqual(stream.totalShrinkSeconds, 600, accuracy: 0.001)
+    }
+
     func testCorruptSequenceOneReplayDegradesWhileFreezingLastGoodState() throws {
       let lines = try JournalFixture.lines()
       var model = LiveInstallJournalModel()

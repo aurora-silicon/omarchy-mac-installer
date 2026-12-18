@@ -1059,7 +1059,11 @@
         let root = FileManager.default.temporaryDirectory
           .appendingPathComponent(
             "omarchy-real-xpc-delegate-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+          at: root,
+          withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700]
+        )
         defer { try? FileManager.default.removeItem(at: root) }
         let disk = FakeRemovalDisk(
           RemovalFixtures.converged(), install: RemovalFixtures.convergedInstall)

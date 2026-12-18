@@ -71,8 +71,12 @@
     private let workingDirectory: URL?
     private let currentBootSessionUUID: @Sendable () -> String?
     private let currentPID: @Sendable () -> Int32
+    private let currentProcessStartTime:
+      @Sendable (pid_t) -> HelperActiveJobMarker.ProcessStartTime?
     private let now: @Sendable () -> Date
-    private let isOtherHelperProcessAlive: @Sendable (pid_t) -> Bool?
+    private let isOtherHelperProcessAlive: @Sendable (HelperActiveJobMarker) -> Bool?
+    private var activeJobLockFD: Int32?
+    private var activeJobMarker: HelperActiveJobMarker?
 
     init(
       replacementLapse: TimeInterval = 120,
@@ -81,8 +85,12 @@
         try? InstallBootSessionMarker.currentBootSessionUUID()
       },
       currentPID: @escaping @Sendable () -> Int32 = { getpid() },
+      currentProcessStartTime:
+        @escaping @Sendable (pid_t) -> HelperActiveJobMarker.ProcessStartTime? = {
+          HelperActiveJobMarker.processStartTime(for: $0)
+        },
       now: @escaping @Sendable () -> Date = { Date() },
-      isOtherHelperProcessAlive: @escaping @Sendable (pid_t) -> Bool? = {
+      isOtherHelperProcessAlive: @escaping @Sendable (HelperActiveJobMarker) -> Bool? = {
         HelperActiveJobMarker.isHelperProcessAlive($0, liveHelperPID: nil, expectedOwner: geteuid())
       }
     ) {
@@ -90,8 +98,15 @@
       self.workingDirectory = workingDirectory
       self.currentBootSessionUUID = currentBootSessionUUID
       self.currentPID = currentPID
+      self.currentProcessStartTime = currentProcessStartTime
       self.now = now
       self.isOtherHelperProcessAlive = isOtherHelperProcessAlive
+    }
+
+    deinit {
+      if let fd = activeJobLockFD {
+        HelperActiveJobMarker.releaseJobLock(fd)
+      }
     }
 
     /// Measured on a monotonic clock, so a change to the system time never
@@ -124,14 +139,32 @@
           else {
             throw ClosedEngineHelperError.bootSessionUnavailable
           }
+          let lockFD: Int32
+          do {
+            lockFD = try HelperActiveJobMarker.acquireJobLock(
+              in: workingDirectory,
+              expectedOwner: geteuid()
+            )
+          } catch HelperActiveJobMarker.LockError.heldByAnotherProcess {
+            throw ClosedEngineHelperError.busy
+          } catch {
+            throw ClosedEngineHelperError.bootSessionUnavailable
+          }
+
+          var committed = false
+          defer {
+            if !committed {
+              HelperActiveJobMarker.releaseJobLock(lockFD)
+            }
+          }
+
           let myPID = currentPID()
-          // Refuse to overwrite an active durable marker owned by another
-          // still-live helper process in the same boot session (or an
-          // unreadable/corrupted marker path).
+          // While holding the cross-process flock, refuse to overwrite an
+          // active durable marker owned by another still-live helper process in
+          // the same boot session (or an unreadable/corrupted marker path).
           switch HelperActiveJobMarker.read(
             in: workingDirectory,
-            expectedOwner: geteuid(),
-            requirePrivateDirectory: false
+            expectedOwner: geteuid()
           ) {
           case .absent:
             break
@@ -140,7 +173,7 @@
           case .present(let existing):
             if existing.bootSessionUUID == bootSessionUUID,
               existing.pid != myPID,
-              isOtherHelperProcessAlive(existing.pid) != false
+              isOtherHelperProcessAlive(existing) != false
             {
               throw ClosedEngineHelperError.busy
             }
@@ -148,13 +181,17 @@
           let marker = HelperActiveJobMarker(
             pid: myPID,
             bootSessionUUID: bootSessionUUID,
-            startedAtUnixSeconds: now().timeIntervalSince1970
+            startedAtUnixSeconds: now().timeIntervalSince1970,
+            processStartTime: currentProcessStartTime(myPID)
           )
           do {
             try HelperActiveJobMarker.write(marker, in: workingDirectory)
           } catch {
             throw ClosedEngineHelperError.bootSessionUnavailable
           }
+          committed = true
+          activeJobLockFD = lockFD
+          activeJobMarker = marker
         }
         phase = .working
       }
@@ -163,17 +200,27 @@
     func endJob() {
       lock.withLock {
         if case .working = phase {
-          if let workingDirectory {
-            HelperActiveJobMarker.clear(in: workingDirectory)
+          if let workingDirectory, let marker = activeJobMarker {
+            HelperActiveJobMarker.clearIfMatching(
+              marker,
+              in: workingDirectory,
+              expectedOwner: geteuid()
+            )
           }
+          if let lockFD = activeJobLockFD {
+            HelperActiveJobMarker.releaseJobLock(lockFD)
+          }
+          activeJobLockFD = nil
+          activeJobMarker = nil
           phase = .idle
         }
       }
     }
 
-    /// True when no job runs and no other app holds the replacement. The
-    /// same token renews its hold; from then on no job starts until it is
-    /// released or lapses.
+    /// True when no job runs (neither in-process nor in another live helper
+    /// holding the cross-process lock or active-job marker) and no other app
+    /// holds the replacement. The same token renews its hold; from then on no
+    /// job starts until it is released or lapses.
     func beginReplacement(token: String) -> Bool {
       lock.withLock {
         switch phase {
@@ -182,9 +229,42 @@
         case .replacing(let holder, let since) where holder != token && !lapsed(since):
           return false
         case .idle, .replacing:
+          if let workingDirectory, hasExternalActiveWorkLocked(in: workingDirectory) {
+            return false
+          }
           phase = .replacing(token: token, since: ContinuousClock.now)
           return true
         }
+      }
+    }
+
+    private func hasExternalActiveWorkLocked(in workingDirectory: URL) -> Bool {
+      let owner = geteuid()
+      if HelperActiveJobMarker.isJobLockHeldByAnotherProcess(
+        in: workingDirectory,
+        expectedOwner: owner
+      ) != false {
+        return true
+      }
+      switch HelperActiveJobMarker.read(in: workingDirectory, expectedOwner: owner) {
+      case .absent:
+        return false
+      case .unreadable:
+        return true
+      case .present(let existing):
+        guard
+          let currentBoot = currentBootSessionUUID().flatMap(
+            InstallBootSessionMarker.normalizeUUID)
+        else {
+          return true
+        }
+        guard existing.bootSessionUUID == currentBoot else {
+          return false
+        }
+        if existing.pid == currentPID() {
+          return true
+        }
+        return isOtherHelperProcessAlive(existing) != false
       }
     }
 
@@ -987,14 +1067,14 @@
       journal["phase"] as? String == "complete"
     else { throw EarlierRemovalProblem.unfinished }
     var only: [URL]?
-    let clearTrappedObservation: Bool
-    let clearInterruptedTightNotch: Bool
+    let unconditionalClearRecoveryMarkers: Bool
+    var eligibleLegacyTrappedMarker: EligibleLegacyRecoveryMarker?
+    var eligibleLegacyTightNotchMarker: EligibleLegacyRecoveryMarker?
     switch journal["executionJournalsRetired"] as? Bool {
     case .some(true):
       return
     case .some(false):
-      clearTrappedObservation = true
-      clearInterruptedTightNotch = true
+      unconditionalClearRecoveryMarkers = true
     case .none:
       // Earlier versions set the journals aside in the same step and
       // recorded nothing, and an install may have run since. Journals created
@@ -1002,37 +1082,41 @@
       // later install wrote to them; later ones stay. Dates that can't be
       // read decide nothing, so installing stays refused. Likewise, preserve
       // trapped-space / tight-notch recovery markers whenever post-removal
-      // journals exist or the markers' timestamps do not prove they predate
-      // this legacy removal record.
+      // journals exist, their timestamps do not prove they predate this legacy
+      // removal record, or a marker is replaced before deletion.
       guard let legacy = legacyJournals(before: record, in: workingDirectory) else {
         throw EarlierRemovalProblem.installRecordUncleared
       }
       only = !legacy.old.isEmpty && legacy.old.count == legacy.total ? nil : legacy.old
+      unconditionalClearRecoveryMarkers = false
       let hasNewerJournals = legacy.total > legacy.old.count
-      clearTrappedObservation =
-        !hasNewerJournals
-        && legacyRecoveryMarkerPredates(
+      if !hasNewerJournals {
+        eligibleLegacyTrappedMarker = legacyRecoveryMarkerIfPredating(
           named: InstallBootSessionMarker.trappedObservationFileName,
           recorded: legacy.recorded,
           in: workingDirectory
         )
-      clearInterruptedTightNotch =
-        !hasNewerJournals
-        && legacyRecoveryMarkerPredates(
+        eligibleLegacyTightNotchMarker = legacyRecoveryMarkerIfPredating(
           named: InstallBootSessionMarker.interruptedTightNotchFileName,
           recorded: legacy.recorded,
           in: workingDirectory
         )
+      }
     }
     do {
       let name = record.deletingPathExtension().lastPathComponent.dropFirst("removal-".count)
       try retireExecutionJournals(
         in: workingDirectory, removal: String(name), only: only, synchronize: synchronize)
-      if clearTrappedObservation {
+      if unconditionalClearRecoveryMarkers {
         try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
-      }
-      if clearInterruptedTightNotch {
         try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
+      } else {
+        if let trapped = eligibleLegacyTrappedMarker {
+          try clearLegacyRecoveryMarkerIfUnchanged(trapped, in: workingDirectory)
+        }
+        if let tightNotch = eligibleLegacyTightNotchMarker {
+          try clearLegacyRecoveryMarkerIfUnchanged(tightNotch, in: workingDirectory)
+        }
       }
       journal["executionJournalsRetired"] = true
       try writeRemovalRecord(
@@ -1043,27 +1127,97 @@
     }
   }
 
-  /// True only when a regular recovery-marker file exists in `workingDirectory`
-  /// and both its creation and modification timestamps are readable and `<= recorded`.
-  /// Newer, ambiguous, symlinked, or unreadable markers are preserved so
-  /// post-removal journal classification never loses newer recovery evidence.
-  private func legacyRecoveryMarkerPredates(
+  private struct EligibleLegacyRecoveryMarker {
+    let fileName: String
+    let dev: dev_t
+    let ino: ino_t
+    let size: off_t
+    let created: Date
+    let modified: Date
+  }
+
+  /// Captures the `(dev, ino, size, created, modified)` identity of a regular
+  /// recovery-marker file in `workingDirectory` only when both its creation
+  /// and modification timestamps are readable and `<= recorded`. Newer,
+  /// ambiguous, symlinked, or unreadable markers are preserved.
+  private func legacyRecoveryMarkerIfPredating(
     named fileName: String,
     recorded: Date,
     in workingDirectory: URL
-  ) -> Bool {
-    let url = workingDirectory.appendingPathComponent(fileName, isDirectory: false)
+  ) -> EligibleLegacyRecoveryMarker? {
+    let dirFD = Darwin.open(
+      workingDirectory.path,
+      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    )
+    guard dirFD >= 0 else { return nil }
+    defer { Darwin.close(dirFD) }
+
+    let fileFD = openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fileFD >= 0 else { return nil }
+    defer { Darwin.close(fileFD) }
+
     var st = stat()
-    guard lstat(url.path, &st) == 0,
+    let url = workingDirectory.appendingPathComponent(fileName, isDirectory: false)
+    guard fstat(fileFD, &st) == 0,
       (st.st_mode & S_IFMT) == S_IFREG,
       let values = try? url.resourceValues(
         forKeys: [.creationDateKey, .contentModificationDateKey]),
       let created = values.creationDate,
-      let modified = values.contentModificationDate
+      let modified = values.contentModificationDate,
+      created <= recorded,
+      modified <= recorded
     else {
-      return false
+      return nil
     }
-    return created <= recorded && modified <= recorded
+    return EligibleLegacyRecoveryMarker(
+      fileName: fileName,
+      dev: st.st_dev,
+      ino: st.st_ino,
+      size: st.st_size,
+      created: created,
+      modified: modified
+    )
+  }
+
+  /// Unlinks an eligible legacy recovery marker only if its inode, size, and
+  /// timestamps are still identical to the pre-retirement snapshot. If a newer
+  /// marker replaced it concurrently, it is preserved untouched.
+  private func clearLegacyRecoveryMarkerIfUnchanged(
+    _ marker: EligibleLegacyRecoveryMarker,
+    in workingDirectory: URL
+  ) throws {
+    let dirFD = Darwin.open(
+      workingDirectory.path,
+      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    )
+    guard dirFD >= 0 else {
+      throw RemovalFailure(message: "The working directory couldn’t be verified.")
+    }
+    defer { Darwin.close(dirFD) }
+
+    var st = stat()
+    guard fstatat(dirFD, marker.fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+      if errno == ENOENT { return }
+      throw RemovalFailure(message: "The recovery marker couldn’t be verified.")
+    }
+    let url = workingDirectory.appendingPathComponent(marker.fileName, isDirectory: false)
+    guard (st.st_mode & S_IFMT) == S_IFREG,
+      st.st_dev == marker.dev,
+      st.st_ino == marker.ino,
+      st.st_size == marker.size,
+      let values = try? url.resourceValues(
+        forKeys: [.creationDateKey, .contentModificationDateKey]),
+      values.creationDate == marker.created,
+      values.contentModificationDate == marker.modified
+    else {
+      return
+    }
+    if unlinkat(dirFD, marker.fileName, 0) != 0 && errno != ENOENT {
+      throw RemovalFailure(message: "The recovery marker couldn’t be cleared.")
+    }
+    guard fsync(dirFD) == 0 else {
+      throw RemovalFailure(message: "The removal record couldn’t be saved.")
+    }
   }
 
   /// The install journals created no later than the record, how many journals
@@ -1095,13 +1249,74 @@
     return (old, entries.count, recorded)
   }
 
-  /// Writes a removal record and makes it, and its name, durable.
+  /// Writes a removal record via temp file -> `fsync(file)` -> atomic
+  /// `renameat` -> `fsync(dir)` so its contents are durable before the record
+  /// path becomes visible.
   func writeRemovalRecord(_ data: Data, to record: URL, in workingDirectory: URL) throws {
-    try data.write(to: record, options: .atomic)
-    let file = try FileHandle(forWritingTo: record)
-    try file.synchronize()
-    try file.close()
-    try synchronizeDirectory(workingDirectory)
+    let targetDir = record.deletingLastPathComponent()
+    let dirFD = Darwin.open(
+      targetDir.path,
+      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    )
+    guard dirFD >= 0 else {
+      throw RemovalFailure(message: "The removal record couldn’t be saved.")
+    }
+    defer { Darwin.close(dirFD) }
+
+    let fileName = record.lastPathComponent
+    let tempName = ".\(fileName).\(getpid()).\(UUID().uuidString).tmp"
+    let fileFD = openat(
+      dirFD,
+      tempName,
+      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+      S_IRUSR | S_IWUSR
+    )
+    guard fileFD >= 0 else {
+      throw RemovalFailure(message: "The removal record couldn’t be saved.")
+    }
+
+    var fdOpen = true
+    var tempLinked = true
+    defer {
+      if fdOpen { _ = Darwin.close(fileFD) }
+      if tempLinked { _ = unlinkat(dirFD, tempName, 0) }
+    }
+
+    guard fchmod(fileFD, S_IRUSR | S_IWUSR) == 0 else {
+      throw RemovalFailure(message: "The removal record couldn’t be saved.")
+    }
+    try data.withUnsafeBytes { raw in
+      guard let base = raw.baseAddress else { return }
+      var written = 0
+      while written < raw.count {
+        let count = Darwin.write(fileFD, base.advanced(by: written), raw.count - written)
+        if count < 0 {
+          if errno == EINTR { continue }
+          throw RemovalFailure(message: "The removal record couldn’t be saved.")
+        }
+        if count == 0 {
+          throw RemovalFailure(message: "The removal record couldn’t be saved.")
+        }
+        written += count
+      }
+    }
+    guard fsync(fileFD) == 0 else {
+      throw RemovalFailure(message: "The removal record couldn’t be saved.")
+    }
+    fdOpen = false
+    guard Darwin.close(fileFD) == 0 else {
+      throw RemovalFailure(message: "The removal record couldn’t be saved.")
+    }
+    guard renameat(dirFD, tempName, dirFD, fileName) == 0 else {
+      throw RemovalFailure(message: "The removal record couldn’t be saved.")
+    }
+    tempLinked = false
+    guard fsync(dirFD) == 0 else {
+      throw RemovalFailure(message: "The removal record couldn’t be saved.")
+    }
+    if targetDir.standardizedFileURL != workingDirectory.standardizedFileURL {
+      try synchronizeDirectory(workingDirectory)
+    }
   }
 
   func synchronizeDirectory(_ directory: URL) throws {

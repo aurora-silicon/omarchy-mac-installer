@@ -345,9 +345,12 @@
           return await probe.observeWork() == .idle
         }
         // Whatever is installed now is asked first: a newer helper another
-        // app put in place meanwhile can be held, and must be.
+        // app put in place meanwhile can be held, and must be. Even if a
+        // newly re-enabled or reappearing helper answers `true`, verify
+        // `observeWork() == .idle` so an orphaned active helper holding the
+        // durable marker cannot be interrupted.
         switch await probe.prepareForReplacement(token: token) {
-        case true?: return true
+        case true?: return await probe.observeWork() == .idle
         case false?: return false
         case nil: return await probe.observeWork() == .idle
         }
@@ -578,8 +581,19 @@
       if let pid = helperPID {
         let table = runPS()
         guard table.status == 0 else { return .unknown }
-        let hasChild = table.output.split(separator: "\n").contains {
-          Int32($0.trimmingCharacters(in: .whitespaces)) == pid
+        let lines = table.output
+          .split(whereSeparator: \.isNewline)
+          .map { $0.trimmingCharacters(in: .whitespaces) }
+          .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return .unknown }
+        var hasChild = false
+        for line in lines {
+          guard let ppid = Int32(line), ppid >= 0 else {
+            return .unknown
+          }
+          if ppid == pid {
+            hasChild = true
+          }
         }
         if hasChild {
           return .working

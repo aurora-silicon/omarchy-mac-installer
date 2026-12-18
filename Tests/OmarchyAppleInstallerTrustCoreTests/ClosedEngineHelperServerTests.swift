@@ -527,7 +527,7 @@
         workingDirectory: workDir,
         currentBootSessionUUID: { currentBoot },
         currentPID: { 1234 },
-        isOtherHelperProcessAlive: { pid in pid == 9999 ? true : false }
+        isOtherHelperProcessAlive: { marker in marker.pid == 9999 ? true : false }
       )
       XCTAssertThrowsError(try busyState.beginJob()) { error in
         XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
@@ -538,6 +538,8 @@
       } else {
         XCTFail("Existing marker for live other helper must remain intact")
       }
+      // Replacement is also refused while another live helper holds active work.
+      XCTAssertFalse(busyState.beginReplacement(token: "replace-a"))
 
       // 2. Unverifiable other helper PID (nil) -> fails closed as .busy without overwriting.
       let unknownState = HelperWorkState(
@@ -549,6 +551,7 @@
       XCTAssertThrowsError(try unknownState.beginJob()) { error in
         XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
       }
+      XCTAssertFalse(unknownState.beginReplacement(token: "replace-b"))
 
       // 3. Crashed/dead other helper PID (false) -> replaces stale marker cleanly.
       let deadOtherState = HelperWorkState(
@@ -565,9 +568,39 @@
       } else {
         XCTFail("Marker should be updated to current helper PID after stale crash")
       }
+
+      // 4. Cross-process flock exclusion: while deadOtherState holds active-job.lock,
+      //    a second HelperWorkState fails beginJob() with .busy and beginReplacement() returns false,
+      //    and clearIfMatching for a foreign marker does not erase the holder's marker.
+      let competingState = HelperWorkState(
+        workingDirectory: workDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 5678 },
+        isOtherHelperProcessAlive: { _ in false }
+      )
+      XCTAssertThrowsError(try competingState.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
+      }
+      XCTAssertFalse(competingState.beginReplacement(token: "replace-c"))
+      HelperActiveJobMarker.clearIfMatching(
+        HelperActiveJobMarker(
+          pid: 5678,
+          bootSessionUUID: currentBoot,
+          startedAtUnixSeconds: Date().timeIntervalSince1970
+        ),
+        in: workDir,
+        expectedOwner: geteuid()
+      )
+      if case .present(let stillHeld) = HelperActiveJobMarker.read(
+        in: workDir, expectedOwner: geteuid())
+      {
+        XCTAssertEqual(stillHeld.pid, 1234)
+      } else {
+        XCTFail("clearIfMatching for a different PID must not delete the active holder's marker")
+      }
       deadOtherState.endJob()
 
-      // 4. Stale marker from prior boot session -> replaced cleanly even if PID was reused.
+      // 5. Stale marker from prior boot session -> replaced cleanly even if PID was reused.
       try HelperActiveJobMarker.write(
         HelperActiveJobMarker(
           pid: 9999,
@@ -592,6 +625,34 @@
         XCTFail("Marker from prior boot must be replaced cleanly")
       }
       afterRebootState.endJob()
+
+      // 6. Non-private (0755) primary workingDirectory fails closed on beginJob and write.
+      let relaxedDir = root.appendingPathComponent("relaxed", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: relaxedDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o755]
+      )
+      let relaxedState = HelperWorkState(
+        workingDirectory: relaxedDir,
+        currentBootSessionUUID: { currentBoot },
+        currentPID: { 3456 }
+      )
+      XCTAssertThrowsError(try relaxedState.beginJob()) { error in
+        XCTAssertEqual(error as? ClosedEngineHelperError, .bootSessionUnavailable)
+      }
+      XCTAssertThrowsError(
+        try HelperActiveJobMarker.write(
+          HelperActiveJobMarker(
+            pid: 3456,
+            bootSessionUUID: currentBoot,
+            startedAtUnixSeconds: Date().timeIntervalSince1970
+          ),
+          in: relaxedDir
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperActiveJobMarker.WriteError, .unsafeDirectory)
+      }
     }
 
     func testSubmitRecordsCurrentBootSessionMarker() async throws {

@@ -2,45 +2,85 @@
   import Darwin
   import Foundation
 
-  /// Durable root-owned marker written while the privileged helper holds an
-  /// active job (`HelperWorkState.beginJob()` -> `endJob()`).
+  /// Durable root-owned marker and cross-process lock written while the
+  /// privileged helper holds an active job (`HelperWorkState.beginJob()` ->
+  /// `endJob()`).
   ///
-  /// The authoritative `0600` marker lives inside the helper's private
-  /// `workingDirectory` (`<workingDirectory>/active-job.json`). Because
-  /// `workingDirectory` is `0700` root-only in production, a non-secret `0644`
-  /// root-owned status mirror is also maintained beside it
-  /// (`<parent>/<workingDirectoryName>.active-job.json`) so unprivileged
-  /// callers (`SystemInstallerHelperProbe.observeWork()`) can distinguish an
-  /// unreachable helper performing in-process mutations (with zero child
-  /// processes) from an idle helper.
+  /// The authoritative `0600` marker (`<workingDirectory>/active-job.json`)
+  /// lives inside the helper's private `0700` `workingDirectory`, serialized
+  /// across helper processes by an exclusive `flock` held directly on the
+  /// `workingDirectory` descriptor (avoiding lockfile clutter and any
+  /// `flock`+`unlink` inode-split race). Because `workingDirectory` is `0700`
+  /// root-only in production, a non-secret `0644` root-owned status mirror is
+  /// also maintained beside it (`<parent>/<workingDirectoryName>.active-job.json`)
+  /// so unprivileged callers (`SystemInstallerHelperProbe.observeWork()`) can
+  /// distinguish an unreachable helper performing in-process mutations (with
+  /// zero child processes) from an idle helper.
+  ///
+  /// Note on reverse `v2.4.2` compatibility: an older `v2.4.2` app does not read
+  /// `active-job.json` in its unreachable-helper fallback (it inspects only
+  /// other installer processes and `launchctl` helper children). Live
+  /// `SMJobBless` downgrade qualification against a childless newer helper
+  /// therefore gates Phase 4's in-process mutation cutover.
   struct HelperActiveJobMarker: Codable, Equatable, Sendable {
     static let currentFormat = 1
     static let fileName = "active-job.json"
     static let mirrorSuffix = ".active-job.json"
     static let maximumMarkerBytes = 4096
 
+    struct ProcessStartTime: Equatable, Sendable {
+      let seconds: Int64
+      let microseconds: Int32
+    }
+
+    struct KernelProcessInfo: Equatable, Sendable {
+      let uid: uid_t
+      let startTime: ProcessStartTime
+      let kernelComm: String
+    }
+
+    enum KernelProcessLookup: Equatable, Sendable {
+      case gone
+      case live(KernelProcessInfo)
+      case unreadable
+    }
+
     let format: Int
     let pid: Int32
     let bootSessionUUID: String
     let startedAtUnixSeconds: Double
+    let processStartTimeSeconds: Int64?
+    let processStartTimeMicroseconds: Int32?
 
     enum CodingKeys: String, CodingKey {
       case format
       case pid
       case bootSessionUUID = "boot_session_uuid"
       case startedAtUnixSeconds = "started_at_unix_seconds"
+      case processStartTimeSeconds = "process_start_time_sec"
+      case processStartTimeMicroseconds = "process_start_time_usec"
     }
 
     init(
       format: Int = Self.currentFormat,
       pid: Int32,
       bootSessionUUID: String,
-      startedAtUnixSeconds: Double
+      startedAtUnixSeconds: Double,
+      processStartTime: ProcessStartTime? = nil
     ) {
       self.format = format
       self.pid = pid
       self.bootSessionUUID = bootSessionUUID
       self.startedAtUnixSeconds = startedAtUnixSeconds
+      self.processStartTimeSeconds = processStartTime?.seconds
+      self.processStartTimeMicroseconds = processStartTime?.microseconds
+    }
+
+    var processStartTime: ProcessStartTime? {
+      guard let sec = processStartTimeSeconds, let usec = processStartTimeMicroseconds else {
+        return nil
+      }
+      return ProcessStartTime(seconds: sec, microseconds: usec)
     }
 
     enum ReadResult: Equatable, Sendable {
@@ -53,6 +93,12 @@
       case invalidMarker
       case unsafeDirectory
       case writeFailed(Int32)
+    }
+
+    enum LockError: Error, Equatable {
+      case heldByAnotherProcess
+      case unsafeDirectory
+      case lockFailed(Int32)
     }
 
     static func markerURL(in workingDirectory: URL) -> URL {
@@ -71,8 +117,83 @@
       )
     }
 
-    /// Durably writes the active-job marker inside `workingDirectory` (`0600`)
-    /// and its unprivileged-readable root-owned status mirror (`0644`).
+    /// Acquires a non-blocking cross-process exclusive `flock` directly on the
+    /// strictly private (`0700`) owner-only `workingDirectory` descriptor.
+    /// Locking the directory inode itself leaves no lockfile behind and is
+    /// immune to the `flock`+`unlink` inode-split race.
+    static func acquireJobLock(
+      in workingDirectory: URL,
+      expectedOwner: uid_t = geteuid()
+    ) throws -> Int32 {
+      let dirFD = Darwin.open(
+        workingDirectory.path,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      )
+      guard dirFD >= 0 else {
+        throw LockError.unsafeDirectory
+      }
+
+      var dirStat = stat()
+      guard fstat(dirFD, &dirStat) == 0,
+        (dirStat.st_mode & S_IFMT) == S_IFDIR,
+        dirStat.st_uid == expectedOwner,
+        dirStat.st_mode & 0o077 == 0
+      else {
+        _ = Darwin.close(dirFD)
+        throw LockError.unsafeDirectory
+      }
+
+      if flock(dirFD, LOCK_EX | LOCK_NB) == 0 {
+        return dirFD
+      }
+      let code = errno
+      _ = Darwin.close(dirFD)
+      if code == EWOULDBLOCK {
+        throw LockError.heldByAnotherProcess
+      }
+      throw LockError.lockFailed(code)
+    }
+
+    static func releaseJobLock(_ fd: Int32) {
+      _ = flock(fd, LOCK_UN)
+      _ = Darwin.close(fd)
+    }
+
+    /// Probes whether another process currently holds the exclusive job `flock`
+    /// on `workingDirectory`. Returns `true` if held, `false` if free or
+    /// absent, and `nil` on unsafe directory permissions or I/O errors.
+    static func isJobLockHeldByAnotherProcess(
+      in workingDirectory: URL,
+      expectedOwner: uid_t = geteuid()
+    ) -> Bool? {
+      let dirFD = Darwin.open(
+        workingDirectory.path,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      )
+      guard dirFD >= 0 else {
+        return errno == ENOENT ? false : nil
+      }
+      defer { Darwin.close(dirFD) }
+
+      var dirStat = stat()
+      guard fstat(dirFD, &dirStat) == 0,
+        (dirStat.st_mode & S_IFMT) == S_IFDIR,
+        dirStat.st_uid == expectedOwner,
+        dirStat.st_mode & 0o077 == 0
+      else {
+        return nil
+      }
+
+      if flock(dirFD, LOCK_EX | LOCK_NB) == 0 {
+        _ = flock(dirFD, LOCK_UN)
+        return false
+      }
+      return errno == EWOULDBLOCK ? true : nil
+    }
+
+    /// Durably writes the active-job marker inside a strictly private (`0700`)
+    /// `workingDirectory` (`0600`) and its unprivileged-readable owner-only
+    /// status mirror (`0644`).
     static func write(
       _ marker: HelperActiveJobMarker,
       in workingDirectory: URL,
@@ -90,7 +211,8 @@
         named: fileName,
         in: workingDirectory,
         mode: S_IRUSR | S_IWUSR,
-        requireOwner: geteuid()
+        requireOwner: geteuid(),
+        requirePrivateDirectory: true
       )
 
       if writeReadableMirror, let mirrorURL = readableMirrorURL(for: workingDirectory) {
@@ -102,6 +224,7 @@
             in: mirrorURL.deletingLastPathComponent(),
             mode: S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH,
             requireOwner: euid == 0 ? 0 : nil,
+            requirePrivateDirectory: false,
             requireSafeMirrorParent: true
           )
         } catch {
@@ -109,6 +232,26 @@
           throw error
         }
       }
+    }
+
+    /// Removes the status mirror and authoritative marker only when the on-disk
+    /// marker still belongs to `expected`, preventing a helper from clearing
+    /// another helper instance's active marker.
+    static func clearIfMatching(
+      _ expected: HelperActiveJobMarker,
+      in workingDirectory: URL,
+      expectedOwner: uid_t = geteuid(),
+      clearReadableMirror: Bool = true
+    ) {
+      guard
+        case .present(let current) = read(in: workingDirectory, expectedOwner: expectedOwner),
+        current.pid == expected.pid,
+        current.bootSessionUUID == expected.bootSessionUUID,
+        current.processStartTime == expected.processStartTime
+      else {
+        return
+      }
+      clear(in: workingDirectory, clearReadableMirror: clearReadableMirror)
     }
 
     /// Removes the status mirror first and then the authoritative primary
@@ -127,13 +270,13 @@
     }
 
     /// Reads and validates the active-job marker without following symlinks.
-    /// When `workingDirectory` is inaccessible (`EACCES`/`EPERM`, as when an
+    /// Always enforces strict `0700` privacy on the primary `workingDirectory`
+    /// when accessible; when inaccessible (`EACCES`/`EPERM`, as when an
     /// unprivileged app inspects root-owned `0700` `/var/db/...`), falls back
     /// to the root-owned non-writable status mirror.
     static func read(
       in workingDirectory: URL,
-      expectedOwner: uid_t = 0,
-      requirePrivateDirectory: Bool = true
+      expectedOwner: uid_t = 0
     ) -> ReadResult {
       let dirFD = Darwin.open(
         workingDirectory.path,
@@ -145,7 +288,7 @@
         guard fstat(dirFD, &dirStat) == 0,
           (dirStat.st_mode & S_IFMT) == S_IFDIR,
           dirStat.st_uid == expectedOwner,
-          !requirePrivateDirectory || dirStat.st_mode & 0o077 == 0
+          dirStat.st_mode & 0o077 == 0
         else {
           return .unreadable
         }
@@ -211,10 +354,12 @@
     /// - Unreadable, symlinked, wrong-owner, writable, or corrupt marker, or
     ///   unavailable boot session UUID -> `.unknown` (fail closed).
     /// - Marker from an earlier boot session -> `.idle` (stale after reboot).
-    /// - Marker from this boot session matching `helperPID` or a still-alive
-    ///   helper process -> `.working`.
-    /// - Marker from this boot session whose PID is dead or reused by an
-    ///   unrelated process -> `.idle` (stale after crash).
+    /// - Marker from this boot session matching a live helper process (verified
+    ///   via `kinfo_proc` UID + start time + executable path) -> `.working`.
+    /// - Marker from this boot session whose PID is dead, zombie, or reused by
+    ///   a different process/start-time/UID -> `.idle` (stale after crash).
+    /// - Marker whose live PID's comm name is truncated/parenthesized without a
+    ///   verified matching start time -> `.unknown` (fail closed).
     static func observeWork(
       in workingDirectory: URL,
       helperPID: pid_t?,
@@ -238,13 +383,21 @@
         guard marker.bootSessionUUID == currentBoot else {
           return .idle
         }
-        if let helperPID, marker.pid == helperPID {
-          return .working
+        if let customCheck = isHelperProcessAlive {
+          switch customCheck(marker.pid, helperPID) {
+          case true?:
+            return .working
+          case false?:
+            return .idle
+          case nil:
+            return .unknown
+          }
         }
-        let aliveCheck =
-          isHelperProcessAlive
-          ?? { Self.isHelperProcessAlive($0, liveHelperPID: $1, expectedOwner: expectedOwner) }
-        switch aliveCheck(marker.pid, helperPID) {
+        switch Self.isHelperProcessAlive(
+          marker,
+          liveHelperPID: helperPID,
+          expectedOwner: expectedOwner
+        ) {
         case true?:
           return .working
         case false?:
@@ -255,59 +408,147 @@
       }
     }
 
-    static func isHelperProcessAlive(
-      _ pid: pid_t,
-      liveHelperPID: pid_t?,
-      expectedOwner: uid_t = 0
-    ) -> Bool? {
-      guard pid > 0 else { return false }
-      if let liveHelperPID, pid == liveHelperPID {
-        return true
+    /// Unprivileged kernel record lookup (`sysctl` `KERN_PROC_PID`), readable
+    /// for root-owned helper processes even from an unprivileged app.
+    static func kernelProcessInfo(for pid: pid_t) -> KernelProcessLookup {
+      guard pid > 0 else { return .gone }
+      var info = kinfo_proc()
+      var size = MemoryLayout<kinfo_proc>.stride
+      var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+      guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else {
+        return errno == ESRCH ? .gone : .unreadable
       }
-      if Darwin.kill(pid, 0) != 0 {
-        if errno == ESRCH {
-          return false
-        }
-        if errno != EPERM {
-          return nil
-        }
+      guard size > 0, info.kp_proc.p_stat != SZOMB else {
+        return .gone
       }
-      let data: Data
-      do {
-        data = try BoundedProcessRunner.run(
+      let comm = withUnsafeBytes(of: info.kp_proc.p_comm) { bytes in
+        String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+      }
+      return .live(
+        KernelProcessInfo(
+          uid: info.kp_eproc.e_ucred.cr_uid,
+          startTime: ProcessStartTime(
+            seconds: Int64(info.kp_proc.p_starttime.tv_sec),
+            microseconds: Int32(info.kp_proc.p_starttime.tv_usec)
+          ),
+          kernelComm: comm
+        )
+      )
+    }
+
+    static func processStartTime(for pid: pid_t) -> ProcessStartTime? {
+      if case .live(let info) = kernelProcessInfo(for: pid) {
+        return info.startTime
+      }
+      return nil
+    }
+
+    static func executablePath(for pid: pid_t) -> String? {
+      guard pid > 0 else { return nil }
+      var path = [CChar](repeating: 0, count: 4096)
+      let length = proc_pidpath(pid, &path, UInt32(path.count))
+      guard length > 0 else { return nil }
+      let bytes = path.prefix(Int(length)).map { UInt8(bitPattern: $0) }
+      return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func psCommand(for pid: pid_t) -> String? {
+      guard pid > 0 else { return nil }
+      guard
+        let data = try? BoundedProcessRunner.run(
           executable: "/bin/ps",
-          arguments: ["-p", String(pid), "-o", "uid=,comm="],
+          arguments: ["-p", String(pid), "-o", "comm="],
           timeout: 5,
           outputLimit: 65_536
         )
-      } catch BoundedProcessError.nonZeroExit {
-        if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
-          return false
-        }
-        return nil
-      } catch {
+      else {
         return nil
       }
-      let line = String(decoding: data, as: UTF8.self)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      if line.isEmpty {
-        if Darwin.kill(pid, 0) != 0 && errno == ESRCH {
-          return false
-        }
+      return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Verifies whether the process described by `marker` is still the live
+    /// helper process using `kinfo_proc` UID + start-time matching and
+    /// fail-closed command verification.
+    static func isHelperProcessAlive(
+      _ marker: HelperActiveJobMarker,
+      liveHelperPID: pid_t?,
+      expectedOwner: uid_t = 0,
+      kernelLookup: (pid_t) -> KernelProcessLookup = HelperActiveJobMarker.kernelProcessInfo(for:),
+      pidPathLookup: (pid_t) -> String? = HelperActiveJobMarker.executablePath(for:),
+      psCommLookup: (pid_t) -> String? = HelperActiveJobMarker.psCommand(for:)
+    ) -> Bool? {
+      guard marker.pid > 0 else { return false }
+      let kernel: KernelProcessInfo
+      switch kernelLookup(marker.pid) {
+      case .gone:
+        return false
+      case .unreadable:
         return nil
+      case .live(let info):
+        kernel = info
       }
-      let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-      guard parts.count == 2, let processUID = uid_t(parts[0]) else {
-        return nil
-      }
-      guard processUID == expectedOwner else {
+
+      guard kernel.uid == expectedOwner else {
         return false
       }
-      let executableName = URL(
-        fileURLWithPath: String(parts[1]).trimmingCharacters(in: .whitespaces)
-      ).lastPathComponent
-      return executableName == InstallerProductIdentity.helperIdentifier
-        || executableName == "OmarchyAppleInstallerHelper"
+
+      var verifiedStartTime = false
+      if let expectedStart = marker.processStartTime {
+        guard kernel.startTime == expectedStart else {
+          return false
+        }
+        verifiedStartTime = true
+      }
+
+      if let liveHelperPID, marker.pid == liveHelperPID {
+        return true
+      }
+
+      if let path = pidPathLookup(marker.pid), !path.isEmpty {
+        let executableName = URL(fileURLWithPath: path).lastPathComponent
+        return executableName == InstallerProductIdentity.helperIdentifier
+          || executableName == "OmarchyAppleInstallerHelper"
+      }
+
+      guard
+        let rawComm = psCommLookup(marker.pid)?
+          .trimmingCharacters(in: .whitespacesAndNewlines),
+        !rawComm.isEmpty
+      else {
+        if case .gone = kernelLookup(marker.pid) {
+          return false
+        }
+        return verifiedStartTime ? true : nil
+      }
+
+      // Parenthesized kernel fallback names (e.g. `(OmarchyAppleInst)` or
+      // `(com.omarchy.appl)`) cannot prove non-helper identity: when exact
+      // (pid, uid, p_starttime) matched, this is the helper incarnation;
+      // otherwise fail closed (`nil` -> `.unknown`) instead of `.idle`.
+      if rawComm.hasPrefix("(") {
+        return verifiedStartTime ? true : nil
+      }
+
+      if rawComm.contains("/") {
+        let executableName = URL(fileURLWithPath: rawComm).lastPathComponent
+        return executableName == InstallerProductIdentity.helperIdentifier
+          || executableName == "OmarchyAppleInstallerHelper"
+      }
+
+      if rawComm == InstallerProductIdentity.helperIdentifier
+        || rawComm == "OmarchyAppleInstallerHelper"
+      {
+        return true
+      }
+
+      if verifiedStartTime {
+        return true
+      }
+
+      // Bare/16-char truncated kernel comm name without a full path cannot
+      // reliably prove an unrelated executable: fail closed (`nil`).
+      return nil
     }
 
     private static func canonicalized(_ marker: HelperActiveJobMarker) -> HelperActiveJobMarker? {
@@ -319,11 +560,24 @@
       else {
         return nil
       }
+      let startTime: ProcessStartTime?
+      switch (marker.processStartTimeSeconds, marker.processStartTimeMicroseconds) {
+      case (nil, nil):
+        startTime = nil
+      case (let sec?, let usec?):
+        guard sec >= 0, usec >= 0, usec < 1_000_000 else {
+          return nil
+        }
+        startTime = ProcessStartTime(seconds: sec, microseconds: usec)
+      default:
+        return nil
+      }
       return HelperActiveJobMarker(
         format: currentFormat,
         pid: marker.pid,
         bootSessionUUID: normalizedUUID,
-        startedAtUnixSeconds: marker.startedAtUnixSeconds
+        startedAtUnixSeconds: marker.startedAtUnixSeconds,
+        processStartTime: startTime
       )
     }
 
@@ -333,6 +587,7 @@
       in directory: URL,
       mode: mode_t,
       requireOwner: uid_t?,
+      requirePrivateDirectory: Bool,
       requireSafeMirrorParent: Bool = false
     ) throws {
       let dirFD = Darwin.open(
@@ -348,6 +603,7 @@
       guard fstat(dirFD, &dirStat) == 0,
         (dirStat.st_mode & S_IFMT) == S_IFDIR,
         requireOwner == nil || dirStat.st_uid == requireOwner,
+        !requirePrivateDirectory || dirStat.st_mode & 0o077 == 0,
         !requireSafeMirrorParent || isSafeMirrorParentStat(dirStat, expectedOwner: geteuid())
       else {
         throw WriteError.unsafeDirectory

@@ -850,6 +850,58 @@
         XCTAssertEqual(outcome, .busy)
         XCTAssertEqual(blesser.calls, [.silent("owner"), .declined])
       }
+
+      // 4. Disabled/reappearing helper whose prepareForReplacement returns true while an
+      //    orphaned active helper holds work (.working) must still decline blessing (.busy).
+      do {
+        let probe = FakeProbe(
+          registered: true, answering: false, loaded: false, installsVersion: "28",
+          replacement: true, work: .idle, laterWork: .working)
+        let blesser = FakeBlesser(silent: .blessed, installing: probe)
+        let outcome = await provisioner(
+          probe,
+          blesser: blesser,
+          bundled: "28"
+        ).ensureCurrent(owner, reenablingSwitchedOff: true)
+        XCTAssertEqual(outcome, .busy)
+        XCTAssertEqual(blesser.calls, [.silent("owner"), .declined])
+      }
+    }
+
+    func testEmptyOrMalformedPSOutputFailsClosedAsUnknown() throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("helper-ps-failclosed-\(UUID().uuidString)", isDirectory: true)
+      let workDir = root.appendingPathComponent("state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: workDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      // Empty `ps -axo ppid=` with status 0 must fail closed (.unknown), never .idle.
+      XCTAssertEqual(
+        SystemInstallerHelperProbe.observeWorkSnapshot(
+          workingDirectory: workDir,
+          expectedMarkerOwner: geteuid(),
+          anotherInstallerIsOpen: { false },
+          runLaunchctl: { _ in (0, "state = running\npid = 4242\n") },
+          runPS: { (0, "") }
+        ),
+        .unknown
+      )
+
+      // Non-numeric / malformed `ps` output with status 0 must fail closed (.unknown).
+      XCTAssertEqual(
+        SystemInstallerHelperProbe.observeWorkSnapshot(
+          workingDirectory: workDir,
+          expectedMarkerOwner: geteuid(),
+          anotherInstallerIsOpen: { false },
+          runLaunchctl: { _ in (0, "state = running\npid = 4242\n") },
+          runPS: { (0, "1\nnot-a-pid\n") }
+        ),
+        .unknown
+      )
     }
 
     func testMirrorParentPermissionsPrimaryDirectoryPrivacyAndProcessIdentityFailClosed() throws {
@@ -913,36 +965,102 @@
       )
 
       // 3. PID reuse by an unrelated process (the current test process) does not match the helper.
+      let selfMarker = HelperActiveJobMarker(
+        pid: getpid(),
+        bootSessionUUID: bootUUID,
+        startedAtUnixSeconds: Date().timeIntervalSince1970
+      )
       XCTAssertEqual(
         HelperActiveJobMarker.isHelperProcessAlive(
-          getpid(),
+          selfMarker,
           liveHelperPID: nil,
           expectedOwner: geteuid()
         ),
         false
       )
+
+      // 4. Parenthesized / truncated kernel comm name `(OmarchyAppleInst)`:
+      //    - Without matching start time -> nil (.unknown, fail closed — NEVER false/.idle).
+      //    - With matching (pid, uid, p_starttime) -> true (.working).
+      //    - With mismatched p_starttime (PID reuse) -> false (.idle).
+      let startA = HelperActiveJobMarker.ProcessStartTime(seconds: 1_750_000_000, microseconds: 123)
+      let startB = HelperActiveJobMarker.ProcessStartTime(seconds: 1_750_000_050, microseconds: 456)
+      let liveKernelInfo = HelperActiveJobMarker.KernelProcessInfo(
+        uid: 0,
+        startTime: startA,
+        kernelComm: "OmarchyAppleInst"
+      )
+      let markerWithoutStart = HelperActiveJobMarker(
+        pid: 4242,
+        bootSessionUUID: bootUUID,
+        startedAtUnixSeconds: Date().timeIntervalSince1970
+      )
+      XCTAssertNil(
+        HelperActiveJobMarker.isHelperProcessAlive(
+          markerWithoutStart,
+          liveHelperPID: nil,
+          expectedOwner: 0,
+          kernelLookup: { _ in .live(liveKernelInfo) },
+          pidPathLookup: { _ in nil },
+          psCommLookup: { _ in "(OmarchyAppleInst)\n" }
+        )
+      )
+
+      let markerWithMatchingStart = HelperActiveJobMarker(
+        pid: 4242,
+        bootSessionUUID: bootUUID,
+        startedAtUnixSeconds: Date().timeIntervalSince1970,
+        processStartTime: startA
+      )
       XCTAssertEqual(
         HelperActiveJobMarker.isHelperProcessAlive(
-          4242,
-          liveHelperPID: 4242,
-          expectedOwner: geteuid()
+          markerWithMatchingStart,
+          liveHelperPID: nil,
+          expectedOwner: 0,
+          kernelLookup: { _ in .live(liveKernelInfo) },
+          pidPathLookup: { _ in nil },
+          psCommLookup: { _ in "(OmarchyAppleInst)\n" }
         ),
         true
+      )
+
+      let markerWithStaleStart = HelperActiveJobMarker(
+        pid: 4242,
+        bootSessionUUID: bootUUID,
+        startedAtUnixSeconds: Date().timeIntervalSince1970,
+        processStartTime: startB
+      )
+      XCTAssertEqual(
+        HelperActiveJobMarker.isHelperProcessAlive(
+          markerWithStaleStart,
+          liveHelperPID: 4242,
+          expectedOwner: 0,
+          kernelLookup: { _ in .live(liveKernelInfo) },
+          pidPathLookup: { _ in nil },
+          psCommLookup: { _ in
+            "/Library/PrivilegedHelperTools/\(InstallerProductIdentity.helperIdentifier)\n"
+          }
+        ),
+        false
       )
     }
 
     func testReverseCompatibilityOldAppCannotReplaceHigherVersionOrOverwriteLiveHelperMarker()
       async throws
     {
-      // Reverse boundary: an older app (e.g. v2.4.2, build 27) encountering an
-      // unreachable childless newer helper (build 28) is protected on two levels:
+      // Reverse boundary modeling v2.4.2's exact marker-blind fallback (which inspects only
+      // open installer apps + helper child processes and therefore sees `.idle` on an
+      // unreachable childless newer helper):
       // 1. SMJobBless refuses to downgrade a higher CFBundleVersion, so confirmCurrent
       //    detects build 28 still answering and declines silently running build 27.
-      // 2. Even if two helper processes overlapped, HelperWorkState.beginJob() refuses
-      //    to overwrite an active same-boot marker owned by another live helper PID.
+      // 2. Even if two helper processes overlapped, HelperWorkState's cross-process flock
+      //    and durable marker refuse to let a second helper begin a job or clear the active
+      //    holder's marker. (Live SMJobBless downgrade qualification against a childless
+      //    newer helper still gates Phase 4's in-process mutation cutover.)
+      let v242MarkerBlindWork: InstallerHelperWorkObservation = .idle
       let probe = FakeProbe(
         registered: true, answering: false, loaded: true, installsVersion: "28",
-        replacement: nil, work: .idle)
+        replacement: nil, work: v242MarkerBlindWork)
       let blesser = FakeBlesser(silent: .blessed, installing: probe)
       let outcome = await provisioner(
         probe,
@@ -973,7 +1091,7 @@
         workingDirectory: workDir,
         currentBootSessionUUID: { bootUUID },
         currentPID: { 9002 },
-        isOtherHelperProcessAlive: { pid in pid == 9001 }
+        isOtherHelperProcessAlive: { marker in marker.pid == 9001 }
       )
       XCTAssertThrowsError(try competingHelper.beginJob()) { error in
         XCTAssertEqual(error as? ClosedEngineHelperError, .busy)
