@@ -1588,6 +1588,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
         work_dir, out_dir = self._fresh_dirs()
         req_path = self.root / "b1-req.json"
         res_path = self.root / "b1-res.json"
+        res_path.write_text("prior-result-preserved", encoding="utf-8")
         req_path.write_text(
             json.dumps(
                 {
@@ -1618,12 +1619,12 @@ class StubWorkerExecutionTests(unittest.TestCase):
             rc = worker.main(["--request", str(req_path), "--result", str(res_path)], upstream=upstream)
         self.assertEqual(rc, 1)
         self.assertIn("result_write_failed", err_buf.getvalue())
-        # B5: published vendorfw/ and asahi/ rolled back cleanly when result publication fails
+        # B5: Pre-replace failure rolls back output_dir WITHOUT deleting pre-existing result file
         self.assertEqual(list(out_dir.iterdir()), [])
-        self.assertFalse(res_path.exists())
+        self.assertEqual(res_path.read_text(encoding="utf-8"), "prior-result-preserved")
 
         # B5: Post-replace os.fsync(result_dir_fd) failure must unlink the already-renamed ok:true JSON
-        # AND roll back output_dir so exit 1 never leaves ok:true beside rolled-back firmware.
+        # FIRST, then roll back output_dir so exit 1 never leaves ok:true beside rolled-back firmware.
         work2, out2 = self._fresh_dirs()
         res_dir2 = self.root / "b5-res-dir"
         res_dir2.mkdir(mode=0o700)
@@ -1646,6 +1647,9 @@ class StubWorkerExecutionTests(unittest.TestCase):
         orig_fsync = os.fsync
         res_dir_stat = os.lstat(res_dir2)
         tripped = {"once": False}
+        rollback_order: list[str] = []
+        orig_rb_res = worker._rollback_published_result
+        orig_rb_out = worker._rollback_published_outputs
 
         def fail_result_dir_fsync_once(fd):
             st = os.fstat(fd)
@@ -1662,10 +1666,21 @@ class StubWorkerExecutionTests(unittest.TestCase):
         with (
             patch.object(omarchy_apple_aea, "decoder", return_value="/private/bin/decoder"),
             patch.object(os, "fsync", side_effect=fail_result_dir_fsync_once),
+            patch.object(
+                worker,
+                "_rollback_published_result",
+                side_effect=lambda *a: rollback_order.append("result") or orig_rb_res(*a),
+            ),
+            patch.object(
+                worker,
+                "_rollback_published_outputs",
+                side_effect=lambda *a: rollback_order.append("outputs") or orig_rb_out(*a),
+            ),
         ):
             rc2 = worker.main(["--request", str(req_path2), "--result", str(res_path2)], upstream=upstream2)
         self.assertEqual(rc2, 1)
         self.assertTrue(tripped["once"])
+        self.assertEqual(rollback_order, ["result", "outputs"])
         self.assertEqual(list(out2.iterdir()), [])
         self.assertFalse(res_path2.exists())
 
@@ -2230,6 +2245,30 @@ class StubWorkerExecutionTests(unittest.TestCase):
                 upstream=upstream_def,
             )
         self.assertEqual(rc_def, 2)
+        self.assertEqual(res_inside_assets.read_text(encoding="utf-8"), "preserve-default-asset")
+
+        # B7: Invalid schema (parse_request failure) with --result overlapping default assets_dir
+        # ALSO exits 2 with 0 result writes (never overwrites inside default assets_dir).
+        req_def_bad_schema = self.root / "b7-def-bad-schema.json"
+        req_def_bad_schema.write_text(
+            json.dumps(
+                {
+                    "schema_version": 99,
+                    "target_partition": "disk0s4",
+                    "expected_partition_uuid": PART_UUID,
+                    "source_os_vgid": SOURCE_VGID,
+                    "ipsw": {"version": "26.6.2", "url": VALID_IPSW_URL},
+                    "work_dir": str(work_def),
+                    "output_dir": str(out_def),
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc_def_schema = worker.main(
+            ["--request", str(req_def_bad_schema), "--result", str(res_inside_assets)],
+            upstream=upstream_def,
+        )
+        self.assertEqual(rc_def_schema, 2)
         self.assertEqual(res_inside_assets.read_text(encoding="utf-8"), "preserve-default-asset")
 
         # B8: Normal hdiutil detach enforces unified _verify_owned_recovery_mount (mismatch, None, equal)

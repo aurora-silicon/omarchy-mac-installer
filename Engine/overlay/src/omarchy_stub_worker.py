@@ -498,6 +498,18 @@ class StubWorkerError(RuntimeError):
         super().__init__(self.safe_message)
 
 
+class _PostReplaceFsyncError(OSError):
+    """Raised when os.fsync(dir_fd) fails after os.replace() already published the file."""
+
+
+class _ResultWriteError(StubWorkerError):
+    """Raised when publishing the result JSON fails, tracking whether os.replace landed."""
+
+    def __init__(self, message: str, *, result_replaced: bool):
+        self.result_replaced = result_replaced
+        super().__init__("result_write_failed", message)
+
+
 class InvalidRequestError(StubWorkerError):
     """Raised when CLI arguments or the JSON request fail strict validation."""
 
@@ -809,7 +821,10 @@ def _atomic_write_at(dir_fd: int, name: str, data: bytes, *, mode: int = 0o600) 
         fd = -1
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         created = False
-        os.fsync(dir_fd)
+        try:
+            os.fsync(dir_fd)
+        except OSError as error:
+            raise _PostReplaceFsyncError(error.errno, error.strerror) from error
     finally:
         if fd >= 0:
             os.close(fd)
@@ -3708,14 +3723,28 @@ def _build_verified_stub_summary(installer, request: WorkerRequest) -> dict[str,
     }
 
 
-def _resolve_effective_assets_dir(request: WorkerRequest, modules: UpstreamModules) -> Path | None:
-    if request.assets_dir is not None:
-        return request.assets_dir
-    stub_file = getattr(modules.stub, "__file__", None)
+def _resolve_default_assets_dir(modules: UpstreamModules | None) -> Path | None:
+    """Resolve the default stub assets directory from stub.__file__ if available."""
+    stub_mod = modules.stub if modules is not None else None
+    if stub_mod is None:
+        try:
+            import stub as stub_mod
+        except ModuleNotFoundError:
+            return None
+    stub_file = getattr(stub_mod, "__file__", None)
     if isinstance(stub_file, str) and stub_file:
         candidate = Path(stub_file).resolve().parent
         if candidate.is_dir():
-            return _validate_assets_directory(str(candidate), "assets_dir")
+            return candidate
+    return None
+
+
+def _resolve_effective_assets_dir(request: WorkerRequest, modules: UpstreamModules) -> Path | None:
+    if request.assets_dir is not None:
+        return request.assets_dir
+    default_dir = _resolve_default_assets_dir(modules)
+    if default_dir is not None:
+        return _validate_assets_directory(str(default_dir), "assets_dir")
     return None
 
 
@@ -3908,20 +3937,25 @@ def _write_result_json(
 ) -> None:
     if result_dir_fd is None or result_name is None:
         if raise_on_error:
-            raise StubWorkerError("result_write_failed", "result destination is unavailable")
+            raise _ResultWriteError("result destination is unavailable", result_replaced=False)
         return
     try:
         encoded = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
         _atomic_write_at(result_dir_fd, result_name, encoded, mode=0o600)
     except Exception as error:
         if raise_on_error:
-            raise StubWorkerError(
-                "result_write_failed",
+            raise _ResultWriteError(
                 f"failed to publish result JSON: {sanitize_message(error)}",
+                result_replaced=isinstance(error, _PostReplaceFsyncError),
             ) from error
 
 
-def _result_overlaps_raw_paths(result_canonical: Path, raw: object) -> bool:
+def _result_overlaps_raw_paths(
+    result_canonical: Path,
+    raw: object,
+    *,
+    default_assets_dir: Path | None = None,
+) -> bool:
     if not isinstance(raw, dict):
         return True
     candidates: list[str] = []
@@ -3940,6 +3974,9 @@ def _result_overlaps_raw_paths(result_canonical: Path, raw: object) -> bool:
         except OSError:
             return True
         if _paths_overlap(result_canonical, candidate):
+            return True
+    if default_assets_dir is not None and not isinstance(raw.get("assets_dir"), str):
+        if _paths_overlap(result_canonical, default_assets_dir):
             return True
     return False
 
@@ -4024,10 +4061,14 @@ def main(argv: list[str] | None = None, *, upstream: UpstreamModules | None = No
                 raise
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
                 raise InvalidRequestError(f"request JSON could not be parsed: {error}") from error
+            # Resolve default assets_dir up front so even invalid-schema errors never write --result into it (B7).
+            default_assets_dir = _resolve_default_assets_dir(upstream)
             try:
                 request = parse_request(raw)
             except InvalidRequestError:
-                result_safe_to_write = not _result_overlaps_raw_paths(result_canonical, raw)
+                result_safe_to_write = not _result_overlaps_raw_paths(
+                    result_canonical, raw, default_assets_dir=default_assets_dir
+                )
                 raise
             _require_all_paths_disjoint(
                 request_canonical,
@@ -4058,9 +4099,13 @@ def main(argv: list[str] | None = None, *, upstream: UpstreamModules | None = No
             )
             try:
                 _write_result_json(result_dir_fd, result_name, payload, raise_on_error=True)
-            except StubWorkerError as write_error:
-                rollback_errors = _rollback_published_outputs(request.output_dir)
-                rollback_errors.extend(_rollback_published_result(result_dir_fd, result_name))
+            except _ResultWriteError as write_error:
+                rollback_errors: list[str] = []
+                # If os.replace already published "ok": true, unlink result FIRST before rolling back firmware (B5).
+                # If failure happened before os.replace, preserve any pre-existing result file untouched.
+                if write_error.result_replaced:
+                    rollback_errors.extend(_rollback_published_result(result_dir_fd, result_name))
+                rollback_errors.extend(_rollback_published_outputs(request.output_dir))
                 if rollback_errors:
                     raise StubWorkerError(
                         "result_write_failed",
