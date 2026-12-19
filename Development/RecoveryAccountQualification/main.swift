@@ -16,9 +16,14 @@ import RecoveryAccountCore
         exit(2)
       }
       do {
+        let appArg = CommandLine.arguments[2]
+        let outputArg = CommandLine.arguments[3]
+        guard !appArg.isEmpty, !outputArg.isEmpty, !outputArg.hasSuffix("/") else {
+          throw AccountSetupFailure("Recovery inventory CLI paths are invalid")
+        }
         try RecoveryInstallData.writeAppInventory(
-          appURL: URL(fileURLWithPath: CommandLine.arguments[2]),
-          outputURL: URL(fileURLWithPath: CommandLine.arguments[3])
+          appURL: URL(fileURLWithPath: appArg, isDirectory: true),
+          outputURL: URL(fileURLWithPath: outputArg, isDirectory: false)
         )
         return
       } catch {

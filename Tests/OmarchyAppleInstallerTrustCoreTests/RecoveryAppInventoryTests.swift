@@ -29,34 +29,78 @@
         .deletingLastPathComponent()
     }
 
-    private func pythonAppInventoryJSON(for appURL: URL) throws -> (status: Int32, stdout: Data) {
-      let overlaySrc = repositoryRoot().appendingPathComponent("Engine/overlay/src").path
+    private final class OutputBox: @unchecked Sendable {
+      private let lock = NSLock()
+      private var storage = Data()
+      var data: Data {
+        get {
+          lock.lock()
+          defer { lock.unlock() }
+          return storage
+        }
+        set {
+          lock.lock()
+          storage = newValue
+          lock.unlock()
+        }
+      }
+    }
+
+    private func runProcessCapturingOutput(
+      executableURL: URL,
+      arguments: [String],
+      environment: [String: String]? = nil
+    ) throws -> (status: Int32, stdout: Data, stderr: Data) {
       let process = Process()
-      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-      process.arguments = [
-        "python3",
-        "-c",
-        """
-        import json
-        from pathlib import Path
-        import sys
-        from omarchy_recovery import app_inventory
-        sys.stdout.write(json.dumps(app_inventory(Path(sys.argv[1])), sort_keys=True, indent=2) + "\\n")
-        """,
-        appURL.path,
-      ]
-      var env = ProcessInfo.processInfo.environment
-      env["PYTHONPATH"] = overlaySrc
-      process.environment = env
+      process.executableURL = executableURL
+      process.arguments = arguments
+      if let environment {
+        process.environment = environment
+      }
       let stdoutPipe = Pipe()
       let stderrPipe = Pipe()
       process.standardOutput = stdoutPipe
       process.standardError = stderrPipe
       try process.run()
-      let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-      _ = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+      // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks (N5).
+      let group = DispatchGroup()
+      let stdoutBox = OutputBox()
+      let stderrBox = OutputBox()
+      group.enter()
+      DispatchQueue.global(qos: .userInitiated).async {
+        stdoutBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        group.leave()
+      }
+      group.enter()
+      DispatchQueue.global(qos: .userInitiated).async {
+        stderrBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        group.leave()
+      }
       process.waitUntilExit()
-      return (process.terminationStatus, stdoutData)
+      group.wait()
+      return (process.terminationStatus, stdoutBox.data, stderrBox.data)
+    }
+
+    private func pythonAppInventoryJSON(for appURL: URL) throws -> (status: Int32, stdout: Data) {
+      let overlaySrc = repositoryRoot().appendingPathComponent("Engine/overlay/src").path
+      var env = ProcessInfo.processInfo.environment
+      env["PYTHONPATH"] = overlaySrc
+      let result = try runProcessCapturingOutput(
+        executableURL: URL(fileURLWithPath: "/usr/bin/env"),
+        arguments: [
+          "python3",
+          "-c",
+          """
+          import json
+          from pathlib import Path
+          import sys
+          from omarchy_recovery import app_inventory
+          sys.stdout.write(json.dumps(app_inventory(Path(sys.argv[1])), sort_keys=True, indent=2) + "\\n")
+          """,
+          appURL.path,
+        ],
+        environment: env)
+      return (result.status, result.stdout)
     }
 
     private func makeValidAppBundle(named name: String = "Omarchy Installer.app") throws -> URL {
@@ -261,6 +305,71 @@
         parsed.orderedFiles.contains {
           Array($0.path.utf8).contains(0x5F) && $0.path.contains("._")
         })
+
+      // R1/B14: Multi-byte UTF-8 filename exceeding 255 UTF-8 bytes must not be truncated.
+      // 100 x U+3042 (3 UTF-8 bytes each, no NFD expansion) + ".txt" = 304 UTF-8 bytes (< 255 chars).
+      let longUTF8Name = String(repeating: "\u{3042}", count: 100) + ".txt"
+      XCTAssertGreaterThan(longUTF8Name.utf8.count, 255)
+      try Data("long-utf8".utf8).write(
+        to: app.appendingPathComponent("Contents/Resources/\(longUTF8Name)"))
+      let longSwift = try RecoveryInstallData.appInventoryJSON(at: app)
+      let longPython = try pythonAppInventoryJSON(for: app)
+      XCTAssertEqual(longPython.status, 0)
+      XCTAssertEqual(longSwift, longPython.stdout)
+      let longParsed = try RecoveryInstallData.appInventory(at: app)
+      XCTAssertNotNil(longParsed.files["Contents/Resources/\(longUTF8Name)"])
+    }
+
+    func testWriteAppInventoryRejectsInBundleSymlinkParentAndNonRegularOutputs() throws {
+      let app = try makeValidAppBundle()
+
+      // B16: Output equal to appURL or nested anywhere inside appURL must be rejected.
+      XCTAssertThrowsError(
+        try RecoveryInstallData.writeAppInventory(appURL: app, outputURL: app))
+      XCTAssertThrowsError(
+        try RecoveryInstallData.writeAppInventory(
+          appURL: app,
+          outputURL: app.appendingPathComponent("omarchy-recovery-app.json")))
+      XCTAssertThrowsError(
+        try RecoveryInstallData.writeAppInventory(
+          appURL: app,
+          outputURL: app.appendingPathComponent("Contents/Resources/nested/out.json")))
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: app.appendingPathComponent("Contents/Resources/nested/out.json").path))
+
+      // B16: Symlinked parent directory is rejected via O_NOFOLLOW.
+      let realOutDir = temporaryRoot.appendingPathComponent("real-out", isDirectory: true)
+      try FileManager.default.createDirectory(at: realOutDir, withIntermediateDirectories: true)
+      let symlinkOutDir = temporaryRoot.appendingPathComponent("link-out")
+      try FileManager.default.createSymbolicLink(at: symlinkOutDir, withDestinationURL: realOutDir)
+      XCTAssertThrowsError(
+        try RecoveryInstallData.writeAppInventory(
+          appURL: app,
+          outputURL: symlinkOutDir.appendingPathComponent("out.json")))
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: realOutDir.appendingPathComponent("out.json").path))
+
+      // B16: FIFO and directory outputs are rejected without disturbing them.
+      let fifoOut = realOutDir.appendingPathComponent("pipe.json")
+      XCTAssertEqual(mkfifo(fifoOut.path, 0o600), 0)
+      XCTAssertThrowsError(
+        try RecoveryInstallData.writeAppInventory(appURL: app, outputURL: fifoOut))
+      XCTAssertThrowsError(
+        try RecoveryInstallData.writeAppInventory(
+          appURL: app,
+          outputURL: URL(fileURLWithPath: realOutDir.path + "/", isDirectory: true)))
+
+      // Atomic replacement of an existing regular file leaves no stray temporary files.
+      let validOut = realOutDir.appendingPathComponent("omarchy-recovery-app.json")
+      try Data("stale".utf8).write(to: validOut)
+      try RecoveryInstallData.writeAppInventory(appURL: app, outputURL: validOut)
+      let pythonResult = try pythonAppInventoryJSON(for: app)
+      XCTAssertEqual(pythonResult.status, 0)
+      XCTAssertEqual(try Data(contentsOf: validOut), pythonResult.stdout)
+      let dirEntries = try FileManager.default.contentsOfDirectory(atPath: realOutDir.path)
+      XCTAssertFalse(dirEntries.contains { $0.hasPrefix(".omarchy-inventory-") })
     }
 
     func testRecoveryAccountQualificationCLIGeneratesByteIdenticalInventoryAndFailsClosed() throws {
@@ -274,24 +383,23 @@
       let outputURL = temporaryRoot.appendingPathComponent("cli-inventory.json")
 
       let runCLI: ([String]) throws -> Int32 = { arguments in
-        let process = Process()
-        process.executableURL = debugBinary
-        process.arguments = arguments
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        try process.run()
-        _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        _ = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return process.terminationStatus
+        try self.runProcessCapturingOutput(executableURL: debugBinary, arguments: arguments).status
       }
 
       XCTAssertEqual(try runCLI(["--app-inventory", app.path, outputURL.path]), 0)
       let pythonResult = try pythonAppInventoryJSON(for: app)
       XCTAssertEqual(pythonResult.status, 0)
       XCTAssertEqual(try Data(contentsOf: outputURL), pythonResult.stdout)
+
+      // Trailing-slash output and in-bundle output fail closed via CLI.
+      XCTAssertEqual(try runCLI(["--app-inventory", app.path, outputURL.path + "/"]), 1)
+      XCTAssertEqual(
+        try runCLI([
+          "--app-inventory", app.path, app.appendingPathComponent("inside.json").path,
+        ]),
+        1)
+      XCTAssertFalse(
+        FileManager.default.fileExists(atPath: app.appendingPathComponent("inside.json").path))
 
       // Bad arg count and missing app both fail closed with non-zero status.
       XCTAssertEqual(try runCLI(["--app-inventory", app.path]), 2)

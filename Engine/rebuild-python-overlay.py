@@ -175,6 +175,20 @@ def repack_archive(
         macho_paths=set(macho_dict),
     )
     with tarfile.open(fileobj=io.BytesIO(base_bytes), mode='r:gz') as archive:
+        members = archive.getmembers()
+        excluded_indices = (
+            VERIFY.collect_excluded_member_indices(members, excluded) if excluded else set()
+        )
+        if excluded_indices:
+            for idx in sorted(excluded_indices):
+                member = members[idx]
+                if member.isfile():
+                    header = archive.extractfile(member).read(4)
+                    if MACHO.is_macho(header):
+                        canon = VERIFY.canonicalize_archive_member(member.name)
+                        raise ValueError(
+                            'exclude_members cannot exclude native Mach-O: ' + canon
+                        )
         output.parent.mkdir(parents=True, exist_ok=True)
         # Open with 'xb' before arming cleanup so FileExistsError never deletes an existing output.
         raw = output.open('xb')
@@ -184,19 +198,9 @@ def repack_archive(
                 filename='', mode='wb', fileobj=raw, mtime=0, compresslevel=9
             ) as gz:
                 with tarfile.open(fileobj=gz, mode='w|', format=tarfile.PAX_FORMAT) as result:
-                    for member in archive.getmembers():
-                        if excluded:
-                            canon = VERIFY.canonicalize_archive_member(member.name)
-                            if VERIFY.should_exclude_member(canon, excluded) or VERIFY.link_targets_excluded(
-                                member, excluded
-                            ):
-                                if member.isfile():
-                                    header = archive.extractfile(member).read(4)
-                                    if MACHO.is_macho(header):
-                                        raise ValueError(
-                                            'exclude_members cannot exclude native Mach-O: ' + canon
-                                        )
-                                continue
+                    for idx, member in enumerate(members):
+                        if idx in excluded_indices:
+                            continue
                         name = member.name.removeprefix('./')
                         if name in overlay or (name.startswith('._') and name[2:] in overlay):
                             continue

@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
+import plistlib
 import stat
 import struct
 import subprocess
@@ -397,21 +400,23 @@ class RequestValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(worker.InvalidRequestError, "symbolic link"):
             worker.parse_request(self._valid_request(output_dir=str(sym_parent / "output")))
 
-        # W3: 0755 is NOT private 0700 and must be rejected
-        non_private = self.root / "mode-0755"
-        non_private.mkdir(mode=0o700)
-        os.chmod(non_private, 0o755)
-        with self.assertRaisesRegex(worker.InvalidRequestError, "0700"):
-            worker.parse_request(self._valid_request(work_dir=str(non_private)))
-        with self.assertRaisesRegex(worker.InvalidRequestError, "0700"):
-            worker.parse_request(self._valid_request(output_dir=str(non_private)))
+        # W3/B5: 0755 and 0500 are NOT exact private 0700 and must be rejected
+        for bad_mode in (0o755, 0o500):
+            non_private = self.root / f"mode-{bad_mode:04o}"
+            non_private.mkdir(mode=0o700)
+            os.chmod(non_private, bad_mode)
+            self.addCleanup(lambda p=non_private: os.chmod(p, 0o700) if p.exists() else None)
+            with self.assertRaisesRegex(worker.InvalidRequestError, "0700"):
+                worker.parse_request(self._valid_request(work_dir=str(non_private)))
+            with self.assertRaisesRegex(worker.InvalidRequestError, "0700"):
+                worker.parse_request(self._valid_request(output_dir=str(non_private)))
 
         nested_out = self.work_dir / "nested"
         nested_out.mkdir(mode=0o700)
         with self.assertRaisesRegex(worker.InvalidRequestError, "disjoint"):
             worker.parse_request(self._valid_request(output_dir=str(nested_out)))
 
-    def test_w2_rejects_untrusted_malformed_ipsw_urls_and_unpinned_local_files(self):
+    def test_w2_b3_rejects_untrusted_malformed_ipsw_urls_suffixes_remote_sha_and_exec_local(self):
         for bad_url in (
             "http://updates.cdn-apple.com/a.ipsw",
             "file:///tmp/a.ipsw",
@@ -422,6 +427,8 @@ class RequestValidationTests(unittest.TestCase):
             "https://user:pass@updates.cdn-apple.com/a.ipsw",
             "https://updates.cdn-apple.com:8443/a.ipsw",
             "https://updates.cdn-apple.com/a.ipsw?token=secret",
+            "https://updates.cdn-apple.com/a.ipsw?",
+            "https://updates.cdn-apple.com/a.ipsw#",
             "https://updates.cdn-apple.com/not-an-ipsw.txt",
         ):
             with self.subTest(bad_url=bad_url):
@@ -429,6 +436,18 @@ class RequestValidationTests(unittest.TestCase):
                     worker.parse_request(
                         self._valid_request(ipsw={"version": "26.6.2", "url": bad_url})
                     )
+
+        # B3: ipsw.sha256 with remote HTTPS URL must be rejected instead of silently ignored
+        with self.assertRaisesRegex(worker.InvalidRequestError, "local IPSW"):
+            worker.parse_request(
+                self._valid_request(
+                    ipsw={
+                        "version": "26.6.2",
+                        "url": VALID_IPSW_URL,
+                        "sha256": "a" * 64,
+                    }
+                )
+            )
 
         local_dir = self.root / "local-ipsw"
         local_dir.mkdir(mode=0o700)
@@ -441,6 +460,20 @@ class RequestValidationTests(unittest.TestCase):
             worker.parse_request(
                 self._valid_request(ipsw={"version": "26.6.2", "url": str(local_ipsw)})
             )
+
+        # B3: executable 0700 local IPSW is rejected
+        os.chmod(local_ipsw, 0o700)
+        with self.assertRaisesRegex(worker.InvalidRequestError, "0400 or 0600"):
+            worker.parse_request(
+                self._valid_request(
+                    ipsw={
+                        "version": "26.6.2",
+                        "url": str(local_ipsw),
+                        "sha256": hashlib.sha256(b"ipsw-bytes").hexdigest(),
+                    }
+                )
+            )
+        os.chmod(local_ipsw, 0o600)
 
         # Pinned local IPSW inside 0700 dir with 0600 file parses cleanly
         req = worker.parse_request(
@@ -464,11 +497,11 @@ class RequestValidationTests(unittest.TestCase):
                 self._valid_request(collect_firmware=False, device_class="j700ap")
             )
 
-    def test_w5_w9_w10_cli_disjointness_duplicate_json_keys_flags_and_redaction(self):
+    def test_w5_b7_b9_w10_cli_disjointness_case_aliases_duplicate_json_and_redaction(self):
         req_file = self.root / "req.json"
         res_file = self.root / "res.json"
 
-        # W10: duplicate JSON keys rejected
+        # W10 & B7: duplicate JSON keys rejected with exit 2 WITHOUT creating/overwriting --result
         dup_json = (
             '{"schema_version": 2, "schema_version": 1, "target_partition": "disk0s4", '
             f'"expected_partition_uuid": "{PART_UUID}", "source_os_vgid": "{SOURCE_VGID}", '
@@ -476,13 +509,22 @@ class RequestValidationTests(unittest.TestCase):
             f'"work_dir": "{self.work_dir}", "output_dir": "{self.output_dir}"}}'
         )
         req_file.write_text(dup_json, encoding="utf-8")
-        rc = worker.main(["--request", str(req_file), "--result", str(res_file)])
+        err_buf = io.StringIO()
+        with patch.object(sys, "stderr", err_buf):
+            rc = worker.main(["--request", str(req_file), "--result", str(res_file)])
         self.assertEqual(rc, 2)
-        payload = json.loads(res_file.read_text(encoding="utf-8"))
-        self.assertEqual(payload["error"]["code"], "invalid_request")
-        self.assertIn("duplicate JSON key", payload["error"]["message"])
+        self.assertFalse(res_file.exists())
+        self.assertIn("duplicate JSON key", err_buf.getvalue())
 
-        # W5: --result inside output_dir or equal to --request is refused without overwriting
+        # B7: malformed JSON preserves pre-existing file at --result (never overwrites before disjointness)
+        res_file.write_text("keep-existing-result", encoding="utf-8")
+        req_file.write_text("{not valid json", encoding="utf-8")
+        rc_bad = worker.main(["--request", str(req_file), "--result", str(res_file)])
+        self.assertEqual(rc_bad, 2)
+        self.assertEqual(res_file.read_text(encoding="utf-8"), "keep-existing-result")
+        res_file.unlink()
+
+        # W5 & B7: --result inside output_dir, equal to --request, case-alias, or equal to local IPSW refused
         req_file.write_text(json.dumps(self._valid_request()), encoding="utf-8")
         out_collision = self.output_dir / "manifest.txt"
         out_collision.write_text("do-not-touch", encoding="utf-8")
@@ -493,7 +535,32 @@ class RequestValidationTests(unittest.TestCase):
         self.assertEqual(rc_same, 2)
         self.assertEqual(json.loads(req_file.read_text(encoding="utf-8"))["schema_version"], 1)
 
-        # W10: abbreviated and repeated CLI flags rejected with sanitized exit code 2
+        # B7: Case-insensitive alias overlap detection (REQ.JSON vs req.json, WORK vs work)
+        self.assertTrue(worker._paths_overlap(req_file, self.root / "REQ.JSON"))
+        self.assertTrue(worker._paths_overlap(self.work_dir, self.root / "WORK"))
+        rc_case = worker.main(["--request", str(req_file), "--result", str(self.root / "REQ.JSON")])
+        self.assertEqual(rc_case, 2)
+        self.assertEqual(json.loads(req_file.read_text(encoding="utf-8"))["schema_version"], 1)
+
+        # B7: local ipsw.url overlapping --result is rejected without overwriting the IPSW
+        ipsw_dir = self.root / "ipsw-box"
+        ipsw_dir.mkdir(mode=0o700)
+        local_ipsw = ipsw_dir / "pinned.ipsw"
+        local_ipsw.write_bytes(b"real-ipsw-bytes")
+        os.chmod(local_ipsw, 0o600)
+        req_local = self._valid_request(
+            ipsw={
+                "version": "26.6.2",
+                "url": str(local_ipsw),
+                "sha256": hashlib.sha256(b"real-ipsw-bytes").hexdigest(),
+            }
+        )
+        req_file.write_text(json.dumps(req_local), encoding="utf-8")
+        rc_ipsw_alias = worker.main(["--request", str(req_file), "--result", str(local_ipsw)])
+        self.assertEqual(rc_ipsw_alias, 2)
+        self.assertEqual(local_ipsw.read_bytes(), b"real-ipsw-bytes")
+
+        # W10 & B9: abbreviated, repeated, and unknown CLI flags with secrets never leak values
         self.assertEqual(worker.main(["--req", str(req_file), "--res", str(res_file)]), 2)
         self.assertEqual(
             worker.main(
@@ -501,18 +568,62 @@ class RequestValidationTests(unittest.TestCase):
             ),
             2,
         )
+        secret_err = io.StringIO()
+        with patch.object(sys, "stderr", secret_err):
+            rc_unk = worker.main(
+                ["--request", str(req_file), "--result", str(res_file), "--token", "CLI_CANARY_99"]
+            )
+        self.assertEqual(rc_unk, 2)
+        self.assertNotIn("CLI_CANARY_99", secret_err.getvalue())
 
-        # W9: Bearer, Basic, URL query/userinfo, quoted passwords with spaces redacted
+        # W9 & B9: Bearer, Basic, URL query/userinfo, escaped quotes, CalledProcessError & log filter
         msg = worker.sanitize_message(
             'fail\x1b[31m\nAuthorization: Bearer CANARY1 Basic CANARY2 '
             'https://user:CANARY3@example.com/p?access_token=CANARY4 '
-            'password="my CANARY5 pass" --stdinpass "CANARY6" ' + ("x" * 900)
+            'password="my \\"CANARY5\\" pass" --stdinpass "CANARY6" --token=CANARY7 '
+            "Command ['bputil', '-p', 'CANARY8'] returned non-zero exit status 1 " + ("x" * 900)
         )
-        for canary in ("CANARY1", "CANARY2", "CANARY3", "CANARY4", "CANARY5", "CANARY6"):
+        for canary in (
+            "CANARY1",
+            "CANARY2",
+            "CANARY3",
+            "CANARY4",
+            "CANARY5",
+            "CANARY6",
+            "CANARY7",
+            "CANARY8",
+        ):
             self.assertNotIn(canary, msg)
         self.assertNotIn("\n", msg)
         self.assertNotIn("\x1b", msg)
         self.assertLessEqual(len(msg), worker.MAX_ERROR_MESSAGE_CHARS)
+
+        cpe_msg = worker.sanitize_message(
+            subprocess.CalledProcessError(1, ["/usr/bin/bputil", "-p", "CPE_CANARY"])
+        )
+        self.assertNotIn("CPE_CANARY", cpe_msg)
+        self.assertIn("bputil", cpe_msg)
+
+        # B9: Redacting logging filter scrubs upstream logger messages
+        captured_logs: list[str] = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record):
+                captured_logs.append(self.format(record))
+
+        handler = _ListHandler()
+        root_logger = logging.getLogger()
+        root_logger.addHandler(handler)
+        try:
+            with worker._redacting_logging():
+                logging.getLogger("urlcache").warning(
+                    "HEAD failed Authorization: Bearer LOG_CANARY https://u:LOG_PASS@h/a?t=LOG_Q"
+                )
+        finally:
+            root_logger.removeHandler(handler)
+        self.assertEqual(len(captured_logs), 1)
+        for canary in ("LOG_CANARY", "LOG_PASS", "LOG_Q"):
+            self.assertNotIn(canary, captured_logs[0])
 
     def test_module_cli_subprocess_entrypoint(self):
         req_file = self.root / "subproc-req.json"
@@ -541,8 +652,21 @@ class StubWorkerExecutionTests(unittest.TestCase):
         self.stub_system = self.root / "stub-system"
         self.stub_recovery = self.root / "stub-recovery"
         self.stub_preboot = self.root / "stub-preboot"
-        for d in (self.stub_system, self.stub_recovery, self.stub_preboot):
+        self.source_preboot = self.root / "source-preboot"
+        for d in (self.stub_system, self.stub_recovery, self.stub_preboot, self.source_preboot):
             d.mkdir(mode=0o700)
+        admin_plist = self.source_preboot / SOURCE_VGID / "var/db/AdminUserRecoveryInfo.plist"
+        admin_plist.parent.mkdir(parents=True, exist_ok=True)
+        admin_plist.write_bytes(
+            plistlib.dumps(
+                {
+                    "alice": {
+                        "GeneratedUID": "12345678-1234-4123-8123-1234567890AB",
+                        "RealName": "Alice",
+                    }
+                }
+            )
+        )
         self._run_counter = 0
 
     def _fresh_dirs(self):
@@ -557,7 +681,13 @@ class StubWorkerExecutionTests(unittest.TestCase):
         assets = self.root / f"assets-{self._run_counter}-{complete}"
         assets.mkdir(mode=0o700, exist_ok=True)
         (assets / "logo.icns").write_bytes(b"icns")
-        (assets / "step2/Finish Installation.app/Contents/Resources").mkdir(parents=True, exist_ok=True)
+        app_contents = assets / "step2/Finish Installation.app/Contents"
+        (app_contents / "MacOS").mkdir(parents=True, exist_ok=True)
+        (app_contents / "Resources").mkdir(parents=True, exist_ok=True)
+        (app_contents / "Info.plist").write_text("<plist/>", encoding="utf-8")
+        launcher = app_contents / "MacOS/step2_launcher.sh"
+        launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(launcher, 0o755)
         (assets / "step2/IAPhysicalMedia.plist").write_bytes(b"plist")
         if complete:
             (assets / "step2/step2.sh").write_text("#!/bin/sh\n", encoding="utf-8")
@@ -845,6 +975,10 @@ class StubWorkerExecutionTests(unittest.TestCase):
         self.assertNotIn("bputil -nca", step2_text)
         self.assertEqual(stat.S_IMODE(step2.stat().st_mode), 0o755)
 
+        # N2: Staged step2 Finish Installation.app launcher preserves 0755 executable mode
+        staged_launcher = work_dir / "step2/Finish Installation.app/Contents/MacOS/step2_launcher.sh"
+        self.assertEqual(stat.S_IMODE(staged_launcher.stat().st_mode), 0o755)
+
         # W12: 0700 dirs and 0600 files (including AdminUserRecoveryInfo.plist)
         self.assertEqual(stat.S_IMODE((out_dir / "vendorfw").stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((out_dir / "asahi").stat().st_mode), 0o700)
@@ -1012,10 +1146,14 @@ class StubWorkerExecutionTests(unittest.TestCase):
 
         def run_ok(command, **kwargs):
             runs.append(command)
+            if command[:2] == ["hdiutil", "attach"]:
+                Path("recovery").mkdir(exist_ok=True)
             return subprocess.CompletedProcess(command, 0)
 
         def run_detach_fail(command, **kwargs):
             runs.append(command)
+            if command[:2] == ["hdiutil", "attach"]:
+                Path("recovery").mkdir(exist_ok=True)
             if command[:2] == ["hdiutil", "detach"]:
                 return subprocess.CompletedProcess(command, 1)
             return subprocess.CompletedProcess(command, 0)
@@ -1401,6 +1539,412 @@ class StubWorkerExecutionTests(unittest.TestCase):
 }
 """
         self.assertEqual(worker.parse_console_user(scutil_out), "alice")
+
+    def test_b1_success_result_write_failure_exits_nonzero(self):
+        def collect_min(stub_ins, pkg, fake_stub):
+            pkg.add_file("brcm/x.bin", ReferenceFWFile("brcm/x.bin", b"ok"))
+            with tarfile.open("all_firmware.tar.gz", "w:gz") as fallback:
+                info = tarfile.TarInfo("fud_firmware/x")
+                info.size = 2
+                fallback.addfile(info, io.BytesIO(b"ok"))
+
+        upstream, _, _, _ = self._build_upstream(device_class="j715ap", collect_fn=collect_min)
+        work_dir, out_dir = self._fresh_dirs()
+        req_path = self.root / "b1-req.json"
+        res_path = self.root / "b1-res.json"
+        req_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "target_partition": "disk0s4",
+                    "expected_partition_uuid": PART_UUID,
+                    "source_os_vgid": SOURCE_VGID,
+                    "ipsw": {"version": "26.6.2", "url": VALID_IPSW_URL},
+                    "work_dir": str(work_dir),
+                    "output_dir": str(out_dir),
+                }
+            ),
+            encoding="utf-8",
+        )
+        orig_atomic_write = worker._atomic_write_at
+
+        def fail_on_result(dir_fd, name, data, *, mode=0o600):
+            if name == res_path.name:
+                raise OSError(errno.ENOSPC, "disk full")
+            return orig_atomic_write(dir_fd, name, data, mode=mode)
+
+        err_buf = io.StringIO()
+        with (
+            patch.object(omarchy_apple_aea, "decoder", return_value="/private/bin/decoder"),
+            patch.object(worker, "_atomic_write_at", side_effect=fail_on_result),
+            patch.object(sys, "stderr", err_buf),
+        ):
+            rc = worker.main(["--request", str(req_path), "--result", str(res_path)], upstream=upstream)
+        self.assertEqual(rc, 1)
+        self.assertIn("result_write_failed", err_buf.getvalue())
+
+    def test_b2_rejects_recovery_only_source_and_populated_or_mismatched_target(self):
+        # Case 1: Recovery-only source OS with preboot=None fails BEFORE prepare_volume
+        def recovery_only_source():
+            return [
+                SimpleNamespace(
+                    name="disk0s2",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=SOURCE_PART_UUID,
+                    container={"ContainerReference": "disk3", "Volumes": [{"Roles": ["Recovery"]}]},
+                    os=[SimpleNamespace(vgid=SOURCE_VGID, preboot=None, recovery="/r")],
+                ),
+                SimpleNamespace(
+                    name="disk0s4",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=PART_UUID,
+                    container={"ContainerReference": "disk4", "Volumes": [{"Roles": []}]},
+                    os=[],
+                ),
+            ]
+
+        upstream1, calls1, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=lambda *a: None, parts_factory=recovery_only_source
+        )
+        rc1, res1, _, _ = self._run_cli(upstream1)
+        self.assertEqual(rc1, 1)
+        self.assertEqual(res1["error"]["code"], "source_os_invalid")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls1))
+
+        # Case 2: Populated roleless target volume (existing user file in MountPoint or high CapacityInUse)
+        populated_mount = self.root / "populated-target-vol"
+        populated_mount.mkdir(mode=0o700)
+        (populated_mount / "Users").mkdir()
+
+        def populated_target():
+            return [
+                SimpleNamespace(
+                    name="disk0s2",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=SOURCE_PART_UUID,
+                    container={"ContainerReference": "disk3", "Volumes": [{"Roles": ["System"]}]},
+                    os=[],
+                ),
+                SimpleNamespace(
+                    name="disk0s4",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=PART_UUID,
+                    offset=1024,
+                    size=2_500_000_000,
+                    container={
+                        "ContainerReference": "disk4",
+                        "Volumes": [{"Roles": [], "MountPoint": str(populated_mount)}],
+                    },
+                    os=[],
+                ),
+            ]
+
+        upstream2, calls2, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=lambda *a: None, parts_factory=populated_target
+        )
+        rc2, res2, _, _ = self._run_cli(upstream2)
+        self.assertEqual(rc2, 1)
+        self.assertEqual(res2["error"]["code"], "target_partition_not_empty")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls2))
+
+        # Case 3: High CapacityInUse on unmounted roleless target volume fails closed
+        def high_used_target():
+            return [
+                SimpleNamespace(
+                    name="disk0s2",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=SOURCE_PART_UUID,
+                    container={"ContainerReference": "disk3", "Volumes": [{"Roles": ["System"]}]},
+                    os=[],
+                ),
+                SimpleNamespace(
+                    name="disk0s4",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=PART_UUID,
+                    offset=4096,
+                    size=2_500_000_000,
+                    container={
+                        "ContainerReference": "disk4",
+                        "Volumes": [{"Roles": [], "CapacityInUse": 500_000_000}],
+                    },
+                    os=[],
+                ),
+            ]
+
+        upstream3, calls3, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=lambda *a: None, parts_factory=high_used_target
+        )
+        rc3, res3, _, _ = self._run_cli(upstream3)
+        self.assertEqual(rc3, 1)
+        self.assertEqual(res3["error"]["code"], "target_partition_not_empty")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls3))
+
+        # Case 4: expected_offset_bytes mismatch fails BEFORE prepare_volume
+        def geom_target():
+            return [
+                SimpleNamespace(
+                    name="disk0s2",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=SOURCE_PART_UUID,
+                    container={"ContainerReference": "disk3", "Volumes": [{"Roles": ["System"]}]},
+                    os=[],
+                ),
+                SimpleNamespace(
+                    name="disk0s4",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=PART_UUID,
+                    offset=8192,
+                    size=2_500_000_000,
+                    container={"ContainerReference": "disk4", "Volumes": [{"Roles": []}]},
+                    os=[],
+                ),
+            ]
+
+        upstream4, calls4, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=lambda *a: None, parts_factory=geom_target
+        )
+        rc4, res4, _, _ = self._run_cli(upstream4, expected_offset_bytes=4096)
+        self.assertEqual(rc4, 1)
+        self.assertEqual(res4["error"]["code"], "target_partition_geometry_mismatch")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls4))
+
+    def test_b3_local_ipsw_staged_to_private_work_dir_and_urlcache_redirects_confined(self):
+        ipsw_box = self.root / "pinned-local-ipsw"
+        ipsw_box.mkdir(mode=0o700)
+        local_ipsw = ipsw_box / "UniversalMac_26.6.2.ipsw"
+        local_ipsw.write_bytes(b"verified-ipsw-payload")
+        os.chmod(local_ipsw, 0o600)
+        expected_sha = hashlib.sha256(b"verified-ipsw-payload").hexdigest()
+
+        def collect_ok(stub_ins, pkg, fake_stub):
+            pkg.add_file("brcm/x.bin", ReferenceFWFile("brcm/x.bin", b"ok"))
+            with tarfile.open("all_firmware.tar.gz", "w:gz") as fallback:
+                info = tarfile.TarInfo("fud_firmware/x")
+                info.size = 2
+                fallback.addfile(info, io.BytesIO(b"ok"))
+
+        upstream, calls, _, _ = self._build_upstream(device_class="j715ap", collect_fn=collect_ok)
+        rc, res, work_dir, _ = self._run_cli(
+            upstream,
+            ipsw={"version": "26.6.2", "url": str(local_ipsw), "sha256": expected_sha},
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(res["ok"])
+        load_call = [c for c in calls if c[0] == "stub.load_ipsw"][0]
+        # load_ipsw receives the staged copy inside work_dir, NOT the external path (no TOCTOU!)
+        staged_path = Path(load_call[2])
+        self.assertTrue(staged_path.is_relative_to(work_dir.resolve()))
+        self.assertTrue(load_call[2].endswith(".ipsw"))
+        self.assertEqual(staged_path.read_bytes(), b"verified-ipsw-payload")
+
+        # B3: _confined_urlcache allows Apple CDN HTTPS redirect and blocks evil / HTTP redirects
+        class FakeResponse:
+            def __init__(self, headers, status=200):
+                self._headers = headers
+                self.status = status
+
+            def read(self):
+                return b""
+
+            def getheader(self, key, default=None):
+                return self._headers.get(key, default)
+
+        responses = []
+
+        class FakeCon:
+            def request(self, method, path, headers=None):
+                pass
+
+            def getresponse(self):
+                return responses.pop(0)
+
+            def close(self):
+                pass
+
+        class FakeURLCache:
+            def __init__(self, url):
+                self.url_str = url
+                self.url = worker.urllib.parse.urlparse(url)
+                self.con = None
+                self.size = self.get_size()
+
+            def close_connection(self):
+                self.con = None
+
+            def get_con(self):
+                return FakeCon()
+
+        fake_stub_mod = SimpleNamespace(urlcache=SimpleNamespace(URLCache=FakeURLCache))
+        with worker._confined_urlcache(fake_stub_mod):
+            # Allowlisted Apple CDN HTTPS redirect succeeds
+            responses[:] = [
+                FakeResponse({"Location": "https://swcdn.apple.com/content/pkg.ipsw"}, status=302),
+                FakeResponse({"Content-length": "4096"}, status=200),
+            ]
+            cache = fake_stub_mod.urlcache.URLCache(VALID_IPSW_URL)
+            self.assertEqual(cache.size, 4096)
+
+            # HTTP downgrade redirect fails closed
+            responses[:] = [
+                FakeResponse({"Location": "http://updates.cdn-apple.com/downgrade.ipsw"}, status=302),
+            ]
+            with self.assertRaises(worker.StubWorkerError) as ctx_http:
+                fake_stub_mod.urlcache.URLCache(VALID_IPSW_URL)
+            self.assertEqual(ctx_http.exception.code, "ipsw_redirect_rejected")
+
+            # Off-CDN host redirect fails closed
+            responses[:] = [
+                FakeResponse({"Location": "https://evil.example/hijack.ipsw"}, status=302),
+            ]
+            with self.assertRaises(worker.StubWorkerError) as ctx_host:
+                fake_stub_mod.urlcache.URLCache(VALID_IPSW_URL)
+            self.assertEqual(ctx_host.exception.code, "ipsw_redirect_rejected")
+
+    def test_b5_b6_b10_atomic_output_cleanup_asset_provenance_and_archive_gaps(self):
+        # B6: Group-writable file deep inside Finish Installation.app fails BEFORE prepare_volume
+        bad_assets = self._make_assets_dir(complete=True)
+        writable = bad_assets / "step2/Finish Installation.app/Contents/Resources/writable.txt"
+        writable.write_text("oops", encoding="utf-8")
+        os.chmod(writable, 0o664)
+        upstream, calls, _, _ = self._build_upstream(device_class="j715ap", collect_fn=lambda *a: None)
+        rc, res, _, _ = self._run_cli(upstream, assets_dir=str(bad_assets))
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["error"]["code"], "unsafe_assets")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls))
+
+        # B10: CPIO trailing non-zero bytes after TRAILER!!! rejected
+        tmp = self.root / "b10-checks"
+        tmp.mkdir(mode=0o700)
+        pkg = ReferenceFWPackage(str(tmp))
+        pkg.add_file("a.bin", ReferenceFWFile("a.bin", b"data-a"))
+        pkg.close()
+        raw_cpio = (tmp / "firmware.cpio").read_bytes()
+        with self.assertRaisesRegex(worker.StubWorkerError, "trailing data"):
+            worker._parse_cpio_entries(raw_cpio + b"070701GARBAGE")
+
+        # B10: CPIO vendorfw/.vendorfw.manifest as S_IFDIR rejected
+        dir_manifest_path = tmp / "dir-manifest.cpio"
+        cpio_w = ReferenceCPIO(str(dir_manifest_path))
+        cpio_w.cpio_hdr("vendorfw", ReferenceCPIO.DIR, 0)
+        cpio_w.cpio_hdr("vendorfw/.vendorfw.manifest", ReferenceCPIO.DIR, 0)
+        cpio_w.close()
+        with self.assertRaisesRegex(worker.StubWorkerError, "must be a regular file"):
+            worker._parse_cpio_entries(dir_manifest_path.read_bytes())
+
+        # B10: CPIO hardlink entries keyed by (devmajor, devminor, inode) catch devmajor mismatch
+        (tmp / "devkey").mkdir(mode=0o700)
+        pkg2 = ReferenceFWPackage(str(tmp / "devkey"))
+        pkg2.add_file("a.bin", ReferenceFWFile("a.bin", b"same"))
+        pkg2.add_file("b.bin", ReferenceFWFile("b.bin", b"same"))
+        pkg2.close()
+        dev_cpio = bytearray((tmp / "devkey/firmware.cpio").read_bytes())
+        b_idx = dev_cpio.index(b"vendorfw/b.bin")
+        hdr_start = dev_cpio.rfind(b"070701", 0, b_idx)
+        # devmajor is field index 7 (0-indexed: ino, mode, uid, gid, nlink, mtime, filesize, devmajor)
+        devmaj_off = hdr_start + 6 + 7 * 8
+        dev_cpio[devmaj_off : devmaj_off + 8] = b"00000001"
+        with self.assertRaisesRegex(worker.StubWorkerError, "disagrees with entry count"):
+            worker._parse_cpio_entries(bytes(dev_cpio))
+
+        # B10: Fallback all_firmware.tar.gz hardlink to absent regular file rejected
+        bad_fallback = tmp / "bad-fallback.tar.gz"
+        with tarfile.open(bad_fallback, "w:gz") as tf:
+            ti = tarfile.TarInfo("fud_firmware/a")
+            ti.size = 1
+            tf.addfile(ti, io.BytesIO(b"x"))
+            hl = tarfile.TarInfo("fud_firmware/bad-link")
+            hl.type = tarfile.LNKTYPE
+            hl.linkname = "fud_firmware/missing"
+            tf.addfile(hl)
+        with self.assertRaisesRegex(worker.StubWorkerError, "absent regular entry"):
+            worker._verify_fallback_tar_gz(bad_fallback)
+
+        # B10 & B5: Tampered optional asm2214a-apple.bin fails closed AND leaves output_dir empty
+        def collect_tampered_asmedia(stub_ins, fw_pkg, fake_stub):
+            fw_pkg.add_file(
+                "asmedia/asm2214a-apple.bin",
+                ReferenceFWFile("asmedia/asm2214a-apple.bin", b"REAL-ASMEDIA-BYTES"),
+            )
+            # Corrupt the standalone u-boot/asmedia copy after FWPackage writes it
+            (Path(fw_pkg.path) / "u-boot/asmedia/asm2214a-apple.bin").write_bytes(b"TAMPERED-BYTES!!!!")
+            with tarfile.open("all_firmware.tar.gz", "w:gz") as fallback:
+                info = tarfile.TarInfo("fud_firmware/x")
+                info.size = 2
+                fallback.addfile(info, io.BytesIO(b"ok"))
+
+        upstream_asm, _, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=collect_tampered_asmedia
+        )
+        rc_asm, res_asm, _, out_asm = self._run_cli(upstream_asm)
+        self.assertEqual(rc_asm, 1)
+        self.assertEqual(res_asm["error"]["code"], "invalid_firmware_output")
+        self.assertEqual(list(out_asm.iterdir()), [])
+
+    def test_b8_detach_recovery_ramdisk_enforces_st_dev_and_fails_closed(self):
+        mp = self.root / "b8-recovery-mp"
+        mp.mkdir(mode=0o700)
+        actual_dev = os.lstat(mp).st_dev
+        # Refuses to detach when st_dev no longer matches expected_dev
+        with self.assertRaises(worker.StubWorkerError) as ctx_dev:
+            worker._detach_recovery_ramdisk(
+                str(mp), expected_dev=actual_dev + 1, parent_dev=actual_dev + 2
+            )
+        self.assertEqual(ctx_dev.exception.code, "ramdisk_detach_failed")
+
+        # Fails closed on OSError from subprocess.run instead of silently swallowing
+        with (
+            patch.object(os.path, "ismount", return_value=True),
+            patch.object(worker.subprocess, "run", side_effect=OSError(errno.EPERM, "denied")),
+            self.assertRaises(worker.StubWorkerError) as ctx_os,
+        ):
+            worker._detach_recovery_ramdisk(str(mp))
+        self.assertEqual(ctx_os.exception.code, "ramdisk_detach_failed")
+
+    def test_b4_restore_bundle_confinement_lstat_root_and_atomic_replace_with_enospc_fallback(self):
+        # Symlinked pb_vgid root fails closed even via O_NOFOLLOW
+        real_pb = self.root / "real-pb"
+        real_pb.mkdir(mode=0o700)
+        sym_pb = self.root / "sym-pb"
+        sym_pb.symlink_to(real_pb)
+        with self.assertRaises(worker.StubWorkerError) as ctx_sym:
+            worker._validate_restore_bundle_path(str(sym_pb), "./Restore")
+        self.assertEqual(ctx_sym.exception.code, "unsafe_restore_bundle")
+
+        # Symlinked parent of an absent pb_vgid fails closed instead of returning early
+        with self.assertRaises(worker.StubWorkerError) as ctx_parent:
+            worker._validate_restore_bundle_path(str(sym_pb / "absent-vgid"), "./Restore")
+        self.assertEqual(ctx_parent.exception.code, "unsafe_restore_bundle")
+
+        # _replace_confined_regular_at stages atomically and handles ENOSPC fallback on regular files
+        box = self.root / "b4-replace"
+        box.mkdir(mode=0o700)
+        (box / "src.bin").write_bytes(b"NEW-CONTENT")
+        (box / "dst.bin").write_bytes(b"OLD-CONTENT")
+        box_fd = os.open(box, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            orig_copy = worker._atomic_copy_at
+            attempts = {"n": 0}
+
+            def enospc_once(sfd, sname, dfd, dname, *, mode=0o600):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise OSError(errno.ENOSPC, "no space left on stub container")
+                return orig_copy(sfd, sname, dfd, dname, mode=mode)
+
+            with patch.object(worker, "_atomic_copy_at", side_effect=enospc_once):
+                worker._replace_confined_regular_at(box_fd, "src.bin", box_fd, "dst.bin")
+            self.assertEqual(attempts["n"], 2)
+            self.assertEqual((box / "dst.bin").read_bytes(), b"NEW-CONTENT")
+        finally:
+            os.close(box_fd)
 
 
 if __name__ == "__main__":

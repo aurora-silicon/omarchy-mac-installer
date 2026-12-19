@@ -159,6 +159,12 @@ def require_upstream_delta(delta: dict, patch: str, base_patch: str) -> None:
 
 PROTECTED_BASE_MEMBERS = frozenset(
     {
+        "stub.py",
+        "diskutil.py",
+        "system.py",
+        "util.py",
+        "urlcache.py",
+        "m1n1.py",
         "osinstall.py",
         "osenum.py",
         "installer_data.json",
@@ -168,6 +174,7 @@ PROTECTED_BASE_MEMBERS = frozenset(
     }
 )
 PROTECTED_EXCLUDE_PREFIXES = (
+    "asahi_firmware/",
     "Frameworks/",
     "step2/",
     "m1n1/",
@@ -222,7 +229,7 @@ def _matches_excluded_path(name: str, excluded_set: frozenset[str] | set[str]) -
         if name in legacy:
             return True
         if candidate.parent == cache_dir and re.fullmatch(
-            re.escape(stem) + r"\.[A-Za-z0-9_-]+(?:\.opt-[12])?\.py[co]",
+            re.escape(stem) + r"\.[A-Za-z0-9_-]+(?:\.opt-\d+)?\.py[co]",
             candidate.name,
         ):
             return True
@@ -242,45 +249,147 @@ def should_exclude_member(
         else frozenset(excluded_members)
     )
     name = canonicalize_archive_member(member_name)
+    if not name:
+        return False
     if _matches_excluded_path(name, excluded_set):
         return True
     candidate = PurePosixPath(name)
     if candidate.name.startswith("._") and len(candidate.name) > 2:
         companion_name = candidate.name[2:]
-        companion = (
-            companion_name
-            if candidate.parent == PurePosixPath(".")
-            else f"{candidate.parent}/{companion_name}"
-        )
-        if _matches_excluded_path(companion, excluded_set):
-            return True
+        if companion_name not in (".", ".."):
+            companion = (
+                companion_name
+                if candidate.parent == PurePosixPath(".")
+                else f"{candidate.parent}/{companion_name}"
+            )
+            if _matches_excluded_path(companion, excluded_set):
+                return True
     return False
+
+
+def resolve_link_target(member: tarfile.TarInfo) -> str:
+    """Resolve and validate a tar hardlink/symlink target inside the archive root.
+
+    Raises ValueError (fail-closed) on empty, absolute, backslash/NUL, or escaping targets.
+    """
+    if not (member.islnk() or member.issym()):
+        raise ValueError(f"archive member is not a link: {member.name!r}")
+    member_canon = canonicalize_archive_member(member.name)
+    if not member_canon:
+        raise ValueError(f"invalid link member at archive root: {member.name!r}")
+    linkname = member.linkname
+    if (
+        not isinstance(linkname, str)
+        or not linkname
+        or "\x00" in linkname
+        or "\\" in linkname
+    ):
+        raise ValueError(
+            f"invalid link target in archive: {member.name!r} -> {linkname!r}"
+        )
+    if linkname.startswith("/"):
+        raise ValueError(
+            f"absolute link target in archive: {member.name!r} -> {linkname!r}"
+        )
+    if member.islnk():
+        resolved = posixpath.normpath(linkname)
+    else:
+        resolved = posixpath.normpath(
+            posixpath.join(posixpath.dirname(member_canon), linkname)
+        )
+    if resolved in ("", ".", "..") or resolved.startswith("../") or resolved.startswith("/"):
+        raise ValueError(
+            f"escaping link target in archive: {member.name!r} -> {linkname!r}"
+        )
+    return resolved
 
 
 def link_targets_excluded(
     member: tarfile.TarInfo,
     excluded_members: frozenset[str] | set[str] | tuple[str, ...] | list[str],
 ) -> bool:
-    """Return True if a tar hardlink or symlink targets any excluded member."""
+    """Return True if a tar hardlink or symlink targets any excluded member.
+
+    Raises ValueError on invalid/escaping link targets (fail-closed).
+    """
     if not excluded_members or not (member.islnk() or member.issym()):
         return False
-    linkname = member.linkname
-    if not isinstance(linkname, str) or not linkname:
-        return False
-    if member.islnk():
-        try:
-            target = canonicalize_archive_member(linkname)
-        except ValueError:
-            return False
-        return should_exclude_member(target, excluded_members)
-    # Symlink: resolve relative target against member's canonical directory.
-    if linkname.startswith("/") or "\\" in linkname or "\x00" in linkname:
-        return False
-    member_canon = canonicalize_archive_member(member.name)
-    joined = posixpath.normpath(posixpath.join(posixpath.dirname(member_canon), linkname))
-    if joined in (".", "..") or joined.startswith("../") or joined.startswith("/"):
-        return False
-    return should_exclude_member(joined, excluded_members)
+    target = resolve_link_target(member)
+    return should_exclude_member(target, excluded_members)
+
+
+def _companion_canonical_name(canon: str) -> str | None:
+    if not canon:
+        return None
+    candidate = PurePosixPath(canon)
+    if candidate.name.startswith("._") and len(candidate.name) > 2:
+        companion_name = candidate.name[2:]
+        if companion_name not in (".", ".."):
+            return (
+                companion_name
+                if candidate.parent == PurePosixPath(".")
+                else f"{candidate.parent}/{companion_name}"
+            )
+    return None
+
+
+def collect_excluded_member_indices(
+    members: list[tarfile.TarInfo],
+    excluded_members: frozenset[str] | set[str] | tuple[str, ...] | list[str],
+) -> set[int]:
+    """Return indices of all archive members excluded directly or transitively via links.
+
+    Fails closed (raises ValueError) on invalid member names or invalid/escaping link targets.
+    """
+    if not excluded_members:
+        return set()
+    excluded_set = (
+        excluded_members
+        if isinstance(excluded_members, (set, frozenset))
+        else frozenset(excluded_members)
+    )
+    excluded_indices: set[int] = set()
+    excluded_canon: set[str] = set()
+    canon_by_idx: list[str] = []
+    link_entries: list[tuple[int, str, str]] = []
+
+    for idx, member in enumerate(members):
+        canon = canonicalize_archive_member(member.name)
+        canon_by_idx.append(canon)
+        if not canon:
+            if member.islnk() or member.issym():
+                raise ValueError(f"invalid link member at archive root: {member.name!r}")
+            continue
+        if should_exclude_member(member.name, excluded_set):
+            excluded_indices.add(idx)
+            excluded_canon.add(canon)
+        if member.islnk() or member.issym():
+            target = resolve_link_target(member)
+            link_entries.append((idx, canon, target))
+            if should_exclude_member(target, excluded_set):
+                excluded_indices.add(idx)
+                excluded_canon.add(canon)
+
+    # Fixed-point transitive closure over indirect link chains (e.g. C -> B -> A -> excluded)
+    # and ._ AppleDouble companions of excluded link members.
+    changed = True
+    while changed:
+        changed = False
+        for idx, canon, target in link_entries:
+            if idx not in excluded_indices and target in excluded_canon:
+                excluded_indices.add(idx)
+                if canon not in excluded_canon:
+                    excluded_canon.add(canon)
+                changed = True
+        for idx, canon in enumerate(canon_by_idx):
+            if idx not in excluded_indices and canon:
+                companion = _companion_canonical_name(canon)
+                if companion is not None and companion in excluded_canon:
+                    excluded_indices.add(idx)
+                    if canon not in excluded_canon:
+                        excluded_canon.add(canon)
+                    changed = True
+    return excluded_indices
 
 
 def validate_exclude_member_paths(
@@ -361,24 +470,41 @@ def require_exclude_members(
     return excluded
 
 
-def verify_archive_exclusions(archive_path: Path, exclude_members: tuple[str, ...] | list[str] | frozenset[str]) -> list[str]:
+def verify_archive_exclusions(
+    archive_path: Path,
+    exclude_members: tuple[str, ...] | list[str] | frozenset[str],
+) -> list[str]:
     """Return findings if ARCHIVE_PATH still contains any excluded member, bytecode, or link."""
     excluded = frozenset(validate_exclude_member_paths(list(exclude_members)))
     if not excluded:
         return []
     findings: list[str] = []
     with tarfile.open(archive_path, mode="r:*") as archive:
-        for member in archive.getmembers():
+        members = archive.getmembers()
+        valid_members: list[tarfile.TarInfo] = []
+        for member in members:
             try:
                 canon = canonicalize_archive_member(member.name)
+                if member.islnk() or member.issym():
+                    if not canon:
+                        raise ValueError(f"invalid link member at archive root: {member.name!r}")
+                    resolve_link_target(member)
             except ValueError as error:
                 findings.append(str(error))
                 continue
-            if should_exclude_member(canon, excluded):
+            valid_members.append(member)
+        excluded_indices = collect_excluded_member_indices(valid_members, excluded)
+        for idx in sorted(excluded_indices):
+            member = valid_members[idx]
+            if should_exclude_member(member.name, excluded):
                 findings.append(f"excluded member survived in archive: {member.name}")
-            elif link_targets_excluded(member, excluded):
+            elif member.islnk() or member.issym():
                 findings.append(
                     f"link targeting excluded member survived in archive: {member.name} -> {member.linkname}"
+                )
+            else:
+                findings.append(
+                    f"companion of excluded member survived in archive: {member.name}"
                 )
     return findings
 

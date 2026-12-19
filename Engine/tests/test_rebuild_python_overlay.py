@@ -307,10 +307,16 @@ class CanonicalArchiveHeaderTests(unittest.TestCase):
                          "53ba00026f5c20a4a0f58bce194f9287225a029fc5d0a76c8668643d1feff007")
 
 
-def gzipped_tar_with(files, *, links=()):
+def gzipped_tar_with(files, *, links=(), dirs=()):
     raw = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
         with tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as archive:
+            for dirname in dirs:
+                member = tarfile.TarInfo(dirname)
+                member.type = tarfile.DIRTYPE
+                member.mode = 0o755
+                member.mtime = 1786436181
+                archive.addfile(member)
             for name, content in files.items():
                 member = tarfile.TarInfo(name)
                 member.mode = 0o644
@@ -453,19 +459,65 @@ class ExcludeMembersRepackTests(unittest.TestCase):
         self.assertTrue(existing.exists())
         self.assertEqual(existing.read_bytes(), b"preserve-existing-artifact")
 
-    def test_t3_non_canonical_aliases_and_links_targeting_excluded_members_are_stripped(self):
+    def test_b11_dot_and_appledouble_root_entries_matching_dot28_do_not_crash(self):
+        # Real .28 tarballs start with './._.' and '.' directory root entries.
+        dot28_like = gzipped_tar_with(
+            {
+                "./._.": b"appledouble-root",
+                **self.base_files,
+                "./__pycache__/omarchy_planner.cpython-313.opt-12.pyc": b"opt-12 bytecode",
+            },
+            links=self.base_links,
+            dirs=(".", "./", "./pkg", "./__pycache__"),
+        )
+        output = self.root / "dot28-repacked.tar.gz"
+        REBUILD.repack_archive(
+            dot28_like,
+            {"omarchy_stub_worker.py": b"worker\n"},
+            output,
+            exclude_members=["omarchy_planner.py", "pkg/obsolete.py"],
+            macho_paths=self.macho_pin,
+        )
+        records = tar_member_records(output)
+        names = [name for name, _, _, _ in records]
+        self.assertIn(".", names)
+        self.assertIn("./._.", names)
+        self.assertNotIn("./omarchy_planner.py", names)
+        self.assertNotIn("./__pycache__/omarchy_planner.cpython-313.opt-12.pyc", names)
+        self.assertNotIn("./pkg/obsolete.py", names)
+        self.assertEqual(
+            REBUILD.VERIFY.verify_archive_exclusions(
+                output, ["omarchy_planner.py", "pkg/obsolete.py"]
+            ),
+            [],
+        )
+        self.assertFalse(REBUILD.should_exclude_member(".", frozenset({"omarchy_planner.py"})))
+        self.assertFalse(REBUILD.should_exclude_member("./", frozenset({"omarchy_planner.py"})))
+        self.assertFalse(REBUILD.should_exclude_member("./._.", frozenset({"omarchy_planner.py"})))
+        with self.assertRaises(ValueError):
+            REBUILD.VERIFY.canonicalize_archive_member("")
+
+    def test_t3_b13_aliases_parent_relative_hardlinks_indirect_chains_and_invalid_links(self):
         aliased_base = gzipped_tar_with(
             {
+                "./._.": b"appledouble-root",
                 **self.base_files,
                 "./pkg/./obsolete.py": b"alias dot\n",
                 "pkg//obsolete.py": b"alias slash\n",
+                "./._chain_b.py": b"appledouble for indirect chain link",
             },
             links=(
                 *self.base_links,
                 ("./alias_hard.py", tarfile.LNKTYPE, "./pkg/./obsolete.py"),
+                ("./parent_rel_hard.py", tarfile.LNKTYPE, "./pkg/sub/../obsolete.py"),
                 ("./pkg/alias_sym.py", tarfile.SYMTYPE, "obsolete.py"),
                 ("./top_alias_sym.py", tarfile.SYMTYPE, "pkg/obsolete.py"),
+                # Indirect 3-hop chain: chain_c -> chain_b -> chain_a -> pkg/obsolete.py
+                ("./chain_a.py", tarfile.SYMTYPE, "pkg/obsolete.py"),
+                ("./chain_b.py", tarfile.LNKTYPE, "./chain_a.py"),
+                ("./chain_c.py", tarfile.SYMTYPE, "chain_b.py"),
             ),
+            dirs=(".",),
         )
         output = self.root / "stripped-aliases.tar.gz"
         REBUILD.repack_archive(
@@ -482,8 +534,13 @@ class ExcludeMembersRepackTests(unittest.TestCase):
             "./pkg/./obsolete.py",
             "pkg//obsolete.py",
             "./alias_hard.py",
+            "./parent_rel_hard.py",
             "./pkg/alias_sym.py",
             "./top_alias_sym.py",
+            "./chain_a.py",
+            "./chain_b.py",
+            "./chain_c.py",
+            "./._chain_b.py",
         ):
             self.assertNotIn(forbidden, all_names)
         self.assertEqual(
@@ -491,11 +548,44 @@ class ExcludeMembersRepackTests(unittest.TestCase):
             [],
         )
 
-        # verify_archive_exclusions catches surviving aliases and links on unstripped archives.
+        # verify_archive_exclusions catches surviving aliases and indirect chains on unstripped archives.
         unstripped = self.root / "unstripped.tar.gz"
         unstripped.write_bytes(aliased_base)
         findings = REBUILD.VERIFY.verify_archive_exclusions(unstripped, ["pkg/obsolete.py"])
-        self.assertGreaterEqual(len(findings), 5)
+        self.assertGreaterEqual(len(findings), 10)
+
+        # B13: invalid/escaping/absolute hardlink & symlink targets must FAIL CLOSED.
+        for bad_name, bad_kind, bad_target in (
+            ("./bad_hard_escape.py", tarfile.LNKTYPE, "../etc/passwd"),
+            ("./bad_hard_abs.py", tarfile.LNKTYPE, "/etc/passwd"),
+            ("./bad_hard_empty.py", tarfile.LNKTYPE, ""),
+            ("./bad_sym_escape.py", tarfile.SYMTYPE, "../../etc/passwd"),
+            ("./bad_sym_abs.py", tarfile.SYMTYPE, "/etc/passwd"),
+        ):
+            with self.subTest(bad_name=bad_name, bad_target=bad_target):
+                bad_archive = gzipped_tar_with(
+                    self.base_files,
+                    links=(*self.base_links, (bad_name, bad_kind, bad_target)),
+                )
+                bad_out = self.root / f"fail-{Path(bad_name).stem}.tar.gz"
+                with self.assertRaises(ValueError):
+                    REBUILD.repack_archive(
+                        bad_archive,
+                        {},
+                        bad_out,
+                        exclude_members=["pkg/obsolete.py"],
+                        macho_paths=self.macho_pin,
+                    )
+                self.assertFalse(bad_out.exists())
+                bad_in = self.root / f"verify-{Path(bad_name).stem}.tar.gz"
+                bad_in.write_bytes(bad_archive)
+                bad_findings = REBUILD.VERIFY.verify_archive_exclusions(
+                    bad_in, ["pkg/obsolete.py"]
+                )
+                self.assertTrue(
+                    any("link target" in f for f in bad_findings),
+                    bad_findings,
+                )
 
     def test_empty_exclude_members_preserves_exact_legacy_output_bytes(self):
         out_default = self.root / "legacy-default.tar.gz"
@@ -537,8 +627,16 @@ class ExcludeMembersRepackTests(unittest.TestCase):
                 macho_paths=set(self.macho_pin),
             )
 
-        # T2 & T4: protected runtime paths, Frameworks/, step2/, non-.py, traversal, duplicates
+        # T2, T4 & B12: protected Phase 4 runtime deps, Frameworks/, step2/, non-.py, traversal, duplicates
         for bad_list in (
+            ["stub.py"],
+            ["diskutil.py"],
+            ["system.py"],
+            ["util.py"],
+            ["urlcache.py"],
+            ["m1n1.py"],
+            ["asahi_firmware/core.py"],
+            ["asahi_firmware/cpio.py"],
             ["Frameworks/Python.framework/Versions/Current"],
             ["Frameworks/Python.framework/Versions/3.13/lib/python3.13/os.py"],
             ["step2/step2.sh"],
@@ -658,11 +756,18 @@ class ExcludeMembersRepackTests(unittest.TestCase):
             ("obsolete_removed_module.py",),
         )
 
-        # T2 & T4: protected runtime/hook members, Frameworks, non-.py, overlay/delta/Mach-O overlaps fail closed.
+        # T2, T4 & B12: protected runtime/hook/worker members, asahi_firmware/, Frameworks, non-.py, overlaps fail closed.
         for bad_excludes, pattern in (
             (["omarchy_planner.py"], "overlaps downstream_overlay"),
             (["main.py"], "overlaps upstream_delta"),
-            (["asahi_firmware/bluetooth.py"], "overlaps upstream_delta"),
+            (["stub.py"], "protected runtime member"),
+            (["diskutil.py"], "protected runtime member"),
+            (["system.py"], "protected runtime member"),
+            (["util.py"], "protected runtime member"),
+            (["urlcache.py"], "protected runtime member"),
+            (["m1n1.py"], "protected runtime member"),
+            (["asahi_firmware/core.py"], "protected runtime path"),
+            (["asahi_firmware/bluetooth.py"], "protected runtime path"),
             (["osinstall.py"], "protected runtime member"),
             (["osenum.py"], "protected runtime member"),
             (["version.tag"], "protected runtime member"),
