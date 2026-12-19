@@ -1,0 +1,1168 @@
+# SPDX-License-Identifier: MIT
+"""Unit and integration tests for the minimal offline-only firmware worker (Phase 5B)."""
+
+from __future__ import annotations
+
+import ast
+import errno
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+TESTS_DIR = Path(__file__).resolve().parent
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+import omarchy_als  # noqa: E402
+import omarchy_isp  # noqa: E402
+import omarchy_mesa  # noqa: E402
+import omarchy_mt7932  # noqa: E402
+import omarchy_mt7932_policy  # noqa: E402
+import omarchy_offline_firmware_worker as worker  # noqa: E402
+import omarchy_wifi  # noqa: E402
+from test_omarchy_mesa import SEAL as MESA_SEAL, TRUST as MESA_TRUST, img4 as mesa_img4, sealed as mesa_sealed  # noqa: E402
+from test_omarchy_mt7932 import (  # noqa: E402
+    bluetooth_firmware as mt_bt_fw,
+    bwc2 as mt_bwc2,
+    config as mt_config,
+    oca2 as mt_oca2,
+    ptx as mt_ptx,
+)
+from test_omarchy_mt7932_policy import synthetic_pins, synthetic_tables  # noqa: E402
+
+
+FORBIDDEN_MODULES = frozenset(
+    {
+        "main",
+        "stub",
+        "diskutil",
+        "system",
+        "osenum",
+        "osinstall",
+        "urlcache",
+        "omarchy_asahi",
+        "omarchy_runtime",
+        "omarchy_planner",
+        "omarchy_execution",
+        "omarchy_contract",
+        "omarchy_stage1",
+        "omarchy_image",
+        "omarchy_recovery",
+        "omarchy_stub_worker",
+        "omarchy_apple_aea",
+        "omarchy_repair",
+        "omarchy_firmware",
+        "omarchy_chip",
+        "omarchy_macho",
+        "subprocess",
+        "pty",
+        "shutil",
+        "urllib",
+        "socket",
+        "http",
+    }
+)
+
+ALLOWED_NON_STDLIB_MODULES = frozenset(
+    {
+        "asahi_firmware",
+        "omarchy_als",
+        "omarchy_isp",
+        "omarchy_mesa",
+        "omarchy_mt7932",
+        "omarchy_mt7932_policy",
+        "omarchy_wifi",
+    }
+)
+
+CACHED_28_ENGINE = Path.home() / ".cache" / "omarchy-engine" / "0cf1aa87760f90a545298b7cef737c9b497f2cad421d79ac59f557a81f2eb146"
+
+
+# MARK: - Synthetic Reference `asahi_firmware` Test Doubles (Exact Upstream Contract)
+
+
+class ReferenceCPIO:
+    DIR = 0o040755
+    FILE = 0o100644
+
+    def __init__(self, filename):
+        self.fd = open(filename, "wb")
+        self.closed = False
+        self.dirs = set()
+        self.inode = 1
+        self.nlink = {}
+        self.nlinkoff = {}
+        self.inodemap = {}
+
+    def cpio_hdr(self, name, mode, size, target=None):
+        if target is not None:
+            inode = self.inodemap[target]
+            self.nlink[inode] += 1
+            pos = self.fd.tell()
+            for off in self.nlinkoff[inode]:
+                self.fd.seek(off)
+                self.fd.write(b"%08x" % self.nlink[inode])
+            self.fd.seek(pos)
+        else:
+            inode = self.inode
+            self.inode += 1
+            self.nlink[inode] = 1
+            self.nlinkoff[inode] = []
+        self.inodemap[name] = inode
+        pos = self.fd.tell()
+        if pos & 3:
+            self.fd.write(bytes(4 - (pos & 3)))
+        self.fd.write(b"070701")
+        self.nlinkoff[inode].append(self.fd.tell() + 8 * 4)
+        hdr = [inode, mode, 0, 0, self.nlink[inode], 0, size, 0, 0, 0, 0, len(name) + 1, 0]
+        self.fd.write(b"".join(b"%08x" % v for v in hdr))
+        self.fd.write(name.encode("ascii") + b"\x00")
+        pos = self.fd.tell()
+        if pos & 3:
+            self.fd.write(bytes(4 - (pos & 3)))
+
+    def addfile(self, ti, fd):
+        path = ""
+        for comp in ti.name.split("/")[:-1]:
+            if not comp:
+                continue
+            path = os.path.join(path, comp)
+            if path not in self.dirs:
+                self.cpio_hdr(path, self.DIR, 0)
+                self.dirs.add(path)
+        if ti.type == tarfile.LNKTYPE:
+            self.cpio_hdr(ti.name, self.FILE, 0, ti.linkname)
+        elif ti.type == tarfile.REGTYPE:
+            self.cpio_hdr(ti.name, self.FILE, ti.size)
+            self.fd.write(fd.read())
+        else:
+            raise AssertionError(f"unsupported tar type {ti.type}")
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.cpio_hdr("TRAILER!!!", self.FILE, 0)
+        self.fd.close()
+
+
+class ReferenceFWFile:
+    def __init__(self, name, data):
+        self.name = name
+        self.data = data
+        self.sha = hashlib.sha256(data).hexdigest()
+
+
+class ReferenceFWPackage:
+    UBOOT_FILES = {"asmedia/asm2214a-apple.bin"}
+
+    def __init__(self, path):
+        self.closed = False
+        self.path = path
+        self.tarfile = tarfile.open(os.path.join(path, "firmware.tar"), mode="w")
+        self.cpiofile = ReferenceCPIO(os.path.join(path, "firmware.cpio"))
+        self.hashes = {}
+        self.manifest = []
+
+    def add_file(self, name, data):
+        ti = tarfile.TarInfo(name)
+        fd = None
+        if data.sha in self.hashes:
+            ti.type = tarfile.LNKTYPE
+            ti.linkname = self.hashes[data.sha]
+            self.manifest.append(f"LINK {name} {ti.linkname}")
+        else:
+            ti.type = tarfile.REGTYPE
+            ti.size = len(data.data)
+            fd = io.BytesIO(data.data)
+            self.hashes[data.sha] = name
+            self.manifest.append(f"FILE {name} SHA256 {data.sha}")
+        self.tarfile.addfile(ti, fd)
+        if fd is not None:
+            fd.seek(0)
+        ti.name = os.path.join("vendorfw", ti.name)
+        if ti.linkname:
+            ti.linkname = os.path.join("vendorfw", ti.linkname)
+        self.cpiofile.addfile(ti, fd)
+        if name in self.UBOOT_FILES:
+            out_path = os.path.join(self.path, "u-boot", name)
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            with open(out_path, "wb") as out:
+                out.write(data.data)
+
+    def add_files(self, items):
+        for name, data in items:
+            self.add_file(name, data)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        ti = tarfile.TarInfo("vendorfw/.vendorfw.manifest")
+        ti.type = tarfile.REGTYPE
+        buf = io.BytesIO("".join(line + "\n" for line in self.manifest).encode("ascii"))
+        ti.size = len(buf.getvalue())
+        self.cpiofile.addfile(ti, buf)
+        self.tarfile.close()
+        self.cpiofile.close()
+        with open(os.path.join(self.path, "manifest.txt"), "w", encoding="utf-8") as fd:
+            for line in self.manifest:
+                fd.write(line + "\n")
+
+
+class ReferenceFWNode:
+    def __init__(self, this=None, leaves=None):
+        self.this = this
+        self.leaves = {} if leaves is None else leaves
+
+
+class ReferenceWiFiBase:
+    EXTMAP = {"trx": "bin", "txt": "txt", "clmb": "clm_blob", "txcb": "txcap_blob", "sig": "sig"}
+    DIMS = ["C", "s", "P", "M", "V", "m", "A"]
+
+    def __init__(self, source_path):
+        self.root = ReferenceFWNode()
+        self.load(source_path)
+
+    def process_nvram(self, data):
+        return data
+
+    def files(self):
+        out = []
+
+        def walk(node, path):
+            if node.this is not None:
+                ext = path[0]
+                chip = path[1].lower()
+                step = path[2].lower()
+                rest = path[3:]
+                board = rest[0].lower() if rest else ""
+                suffix = "-" + "-".join(rest[1:]) if len(rest) > 1 else ""
+                if board:
+                    name = f"brcm/brcmfmac{chip}{step}-pcie.apple,{board}{suffix}.{self.EXTMAP[ext]}"
+                else:
+                    name = f"brcm/brcmfmac{chip}{step}-pcie.apple.{self.EXTMAP[ext]}"
+                out.append((name, node.this))
+            for k, child in sorted(node.leaves.items()):
+                walk(child, path + [k])
+
+        walk(self.root, [])
+        return out
+
+
+class ReferenceBluetoothFWCollection:
+    VENDORMAP = {"AMKOR": "a", "MUR": "m", "USI": "u", "GEN": None}
+
+    def __init__(self, source_path):
+        self._files = []
+        for fname in sorted(os.listdir(source_path)):
+            root, ext = os.path.splitext(fname)
+            if ext not in (".bin", ".ptb"):
+                continue
+            parts = root.split("_")
+            if not parts[0].lower().startswith("bcm"):
+                continue
+            chip_step = parts[0].lower()[3:]
+            pcie_idx = parts.index("PCIE")
+            board = parts[pcie_idx + 1].lower()
+            vendor = next((v for k, v in self.VENDORMAP.items() if k in parts), None)
+            base = f"brcm/brcmbt{chip_step}-apple,{board}"
+            if vendor:
+                base += f"-{vendor}"
+            data = (Path(source_path) / fname).read_bytes()
+            self._files.append((base + ext, ReferenceFWFile(fname, data)))
+
+    def files(self):
+        return self._files
+
+
+class ReferenceISPBase:
+    def __init__(self, source_path):
+        self.fwfiles = []
+        self.load(source_path)
+
+    def files(self):
+        return self.fwfiles
+
+
+def _make_isp_blob(entry, fill_byte):
+    aligned = (entry.size + 63) & ~63
+    header = struct.pack(">8I", entry.magic, 1, 0, 0, 0x01000000, 0x00010000, 0, 0x03C00000)
+    payload = header + bytes([fill_byte]) * (aligned - len(header))
+    rem = len(payload) % omarchy_isp.ALIGNMENT
+    if rem:
+        payload += b"\x00" * (omarchy_isp.ALIGNMENT - rem)
+    return payload
+
+
+def _make_lsci_blob() -> bytes:
+    buf = bytearray(omarchy_als.LSCI_SIZE)
+    buf[0:2] = b"\x05\x04"
+    struct.pack_into("<H", buf, 4, omarchy_als.LSCI_SIZE)
+    struct.pack_into("<5i", buf, 28, 65536, 131072, -32768, 65536, 0)
+    for offset in (58, 60, 62, 64, 66, 68):
+        struct.pack_into("<H", buf, offset, 255)
+    return bytes(buf)
+
+
+def _make_exbright_plist(lsci: bytes) -> bytes:
+    return plistlib.dumps([{"IORegistryEntryName": "exbright", "LSCI": lsci}])
+
+
+def _make_non_neo_als_plist(cal: bytes) -> bytes:
+    return plistlib.dumps(
+        [
+            {
+                "IORegistryEntryName": "als",
+                "IORegistryEntryChildren": [
+                    {
+                        "IORegistryEntryChildren": [
+                            {"IORegistryEntryChildren": [{"CalibrationData": cal}]}
+                        ]
+                    }
+                ],
+            }
+        ]
+    )
+
+
+def _make_wlan_plist(board: str, *, vendor_id: int = 0x14E4) -> bytes:
+    return plistlib.dumps(
+        [
+            {
+                "IORegistryEntryName": "wlan",
+                "compatible": b"wlan-pcie,bcm4387\x00",
+                "vendor-id": struct.pack("<I", vendor_id),
+                "module-instance": board.encode("ascii") + b"\x00",
+            }
+        ]
+    )
+
+
+def _make_arm_io_plist(*, with_spi2: bool) -> bytes:
+    children = [{"IORegistryEntryName": "spi3@7510C000"}]
+    if with_spi2:
+        children.insert(0, {"IORegistryEntryName": "spi2@385108000"})
+    return plistlib.dumps([{"IORegistryEntryName": "arm-io", "IORegistryEntryChildren": children}])
+
+
+def _make_chosen_plist(mac: bytes = b"\x11\x22\x33\x44\x55\x66") -> bytes:
+    return plistlib.dumps([{"IORegistryEntryName": "chosen", "mac-address-bluetooth0": mac}])
+
+
+def _make_reference_firmware_modules() -> worker.FirmwareModules:
+    isp_setfiles = (
+        omarchy_isp.SetFile(0x558, 0x19210101, "1921_01XX", 0x100),
+        omarchy_isp.SetFile(0x558, 0x19220201, "1922_02XX", 0x100),
+    )
+
+    mt_mod = SimpleNamespace(
+        DEVICE_KIND_TRACKPAD="trackpad",
+        DEVICE_KIND_TOUCHBAR="touchbar",
+        DEVICE_KIND_UNKNOWN="unknown",
+    )
+
+    def device_key_to_kind(key):
+        if key.startswith("C1FD"):
+            return mt_mod.DEVICE_KIND_TRACKPAD
+        if key.startswith("C1FB"):
+            return mt_mod.DEVICE_KIND_TOUCHBAR
+        return mt_mod.DEVICE_KIND_UNKNOWN
+
+    mt_mod.device_key_to_kind = device_key_to_kind
+
+    class ReferenceMultitouchFWCollection:
+        def __init__(self, source_path):
+            self.fwfiles = []
+            root = Path(source_path)
+            if not root.exists():
+                return
+            for machine_dir in sorted(root.iterdir()):
+                if not machine_dir.name.startswith("j") or not machine_dir.is_dir():
+                    continue
+                mtfw = machine_dir / "Multitouch.im4p"
+                if not mtfw.is_file():
+                    continue
+                plist = plistlib.loads(mtfw.read_bytes())
+                for key, val in sorted(plist.items()):
+                    kind = mt_mod.device_key_to_kind(key)
+                    if kind == mt_mod.DEVICE_KIND_TRACKPAD:
+                        name = f"apple/tpmtfw-{machine_dir.name}.bin"
+                        self.fwfiles.append((name, ReferenceFWFile(name, bytes(val))))
+
+        def files(self):
+            return self.fwfiles
+
+    mt_mod.MultitouchFWCollection = ReferenceMultitouchFWCollection
+
+    class ReferenceKernelFWCollection:
+        def __init__(self, source_path):
+            self.fwfiles = []
+            raw = Path(source_path).read_bytes()
+            off = raw.index(b"2214A_RCFG")
+            size = struct.unpack("<I", raw[off + 0x2F : off + 0x33])[0]
+            blob = raw[off + 0x33 : off + 0x33 + size]
+            self.fwfiles.append(("asmedia/asm2214a-apple.bin", ReferenceFWFile("asmedia/asm2214a-apple.bin", blob)))
+
+        def files(self):
+            return self.fwfiles
+
+    return worker.FirmwareModules(
+        core=SimpleNamespace(FWFile=ReferenceFWFile, FWPackage=ReferenceFWPackage),
+        cpio=SimpleNamespace(CPIO=ReferenceCPIO),
+        bluetooth=SimpleNamespace(BluetoothFWCollection=ReferenceBluetoothFWCollection),
+        wifi=SimpleNamespace(FWFile=ReferenceFWFile, FWNode=ReferenceFWNode, WiFiFWCollection=ReferenceWiFiBase),
+        isp=SimpleNamespace(FWFile=ReferenceFWFile, ISP_SETFILES=isp_setfiles, ISPFWCollection=ReferenceISPBase),
+        multitouch=mt_mod,
+        kernel=SimpleNamespace(KernelFWCollection=ReferenceKernelFWCollection),
+        asmedia=SimpleNamespace(),
+    )
+
+
+def _make_synthetic_kernelcache(asmedia_payload: bytes | None = None) -> bytes:
+    payload = asmedia_payload if asmedia_payload is not None else (b"\xAB" * 0x18000)
+    return b"KERNEL_PREFIX" + b"2214A_RCFG" + b"\x00" * (0x2F - 10) + struct.pack("<I", len(payload)) + payload
+
+
+def _write_bundle_file(bundle_dir: Path, rel_path: str, data: bytes, category: str) -> dict[str, object]:
+    dest = bundle_dir / rel_path
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Enforce 0700 on all intermediate dirs within bundle_dir.
+    cur = bundle_dir
+    for part in Path(rel_path).parts[:-1]:
+        cur = cur / part
+        os.chmod(cur, 0o700)
+    dest.write_bytes(data)
+    os.chmod(dest, 0o600)
+    return {
+        "relative_path": rel_path,
+        "size_bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "category": category,
+    }
+
+
+def _write_manifest(bundle_dir: Path, manifest: dict[str, object]) -> None:
+    path = bundle_dir / worker.MANIFEST_FILENAME
+    path.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def _base_manifest(
+    *,
+    device_class: str = "j314sap",
+    device_identifier: str = "apple,j314s",
+    chip_id: str = "0x6000",
+    required_peripherals: list[str] | None = None,
+    optional_peripherals: list[str] | None = None,
+) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "host": {
+            "device_class": device_class,
+            "device_identifier": device_identifier,
+            "chip_id": chip_id,
+            "macos_version": "26.6.2",
+            "sfr_version": "26.6.83.0.0,0",
+            "required_peripherals": [] if required_peripherals is None else required_peripherals,
+            "optional_peripherals": [] if optional_peripherals is None else optional_peripherals,
+        },
+        "isc_factory": {
+            "hmca_records": [],
+        },
+        "ioreg_snapshots": {},
+        "recovery_inputs": {
+            "wifi_files": [],
+            "bluetooth_files": [],
+            "camera_daemons": [],
+            "multitouch_files": [],
+            "kernel_files": [],
+            "als_files": [],
+            "asmedia_files": [],
+        },
+        "ipsw_inputs": {
+            "fud_firmware_files": [],
+            "pinned_radio_25g83_files": [],
+        },
+        "installed_system_wifi": {
+            "source_volume_read_only": False,
+            "files": [],
+        },
+    }
+
+
+def _imported_top_level_modules(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                found.add(node.module.split(".", 1)[0])
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                raise AssertionError(f"dynamic __import__ forbidden in {path.name}")
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "import_module",
+                "system",
+                "popen",
+                "spawnl",
+                "spawnv",
+                "spawnlp",
+                "spawnvp",
+                "execv",
+                "execl",
+                "execve",
+                "posix_spawn",
+                "posix_spawnp",
+                "fork",
+                "forkpty",
+            }:
+                raise AssertionError(f"forbidden call .{node.func.attr} in {path.name}")
+    return found
+
+
+class ImportIsolationAndSubprocessBanTests(unittest.TestCase):
+    def test_ast_zero_forbidden_imports_and_no_subprocess_or_dynamic_imports(self):
+        worker_path = SRC_DIR / "omarchy_offline_firmware_worker.py"
+        imported = _imported_top_level_modules(worker_path)
+        self.assertEqual(imported & FORBIDDEN_MODULES, set())
+        stdlib = set(sys.stdlib_module_names)
+        non_stdlib = imported - stdlib
+        self.assertTrue(
+            non_stdlib.issubset(ALLOWED_NON_STDLIB_MODULES),
+            f"unexpected non-stdlib imports: {sorted(non_stdlib - ALLOWED_NON_STDLIB_MODULES)}",
+        )
+        # Ensure asahi_firmware.als (which invokes ioreg via subprocess) is never referenced.
+        source_text = worker_path.read_text(encoding="utf-8")
+        self.assertNotIn("import asahi_firmware.als", source_text)
+        self.assertNotIn("from asahi_firmware import als", source_text)
+
+    def test_fresh_interpreter_import_loads_no_forbidden_control_plane_modules(self):
+        forbidden = sorted(FORBIDDEN_MODULES - {"subprocess", "shutil", "urllib", "socket", "http", "pty"})
+        code = (
+            "import json, sys; import omarchy_offline_firmware_worker; "
+            f"forbidden = {forbidden!r}; "
+            "print(json.dumps([m for m in forbidden if m in sys.modules]))"
+        )
+        env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(SRC_DIR), "PYTHONDONTWRITEBYTECODE": "1"}
+        proc = subprocess.run(
+            [sys.executable, "-B", "-s", "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(proc.stdout), [])
+
+
+class BundleValidationSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        os.chmod(self.root, 0o700)
+        self.bundle = self.root / "bundle"
+        self.output = self.root / "output"
+        self.result_dir = self.root / "result"
+        for d in (self.bundle, self.output, self.result_dir):
+            d.mkdir(mode=0o700)
+            os.chmod(d, 0o700)
+        self.result_file = self.result_dir / "result.json"
+
+    def _populate_minimal_valid_bundle(self):
+        m = _base_manifest()
+        m["recovery_inputs"]["bluetooth_files"].append(
+            _write_bundle_file(
+                self.bundle,
+                "recovery_inputs/bluetooth/bcm4387c2_PCIE_tokara_USI.bin",
+                b"bt-bin",
+                "recovery_input",
+            )
+        )
+        _write_manifest(self.bundle, m)
+        return m
+
+    def test_rejects_symlink_inside_bundle(self):
+        self._populate_minimal_valid_bundle()
+        (self.bundle / "recovery_inputs" / "evil-link").symlink_to("/etc/hosts")
+        with self.assertRaisesRegex(worker.InvalidBundleError, "symbolic link"):
+            worker.load_and_verify_bundle(self.bundle)
+
+    def test_rejects_unlisted_file_and_empty_unlisted_dir(self):
+        self._populate_minimal_valid_bundle()
+        extra = self.bundle / "recovery_inputs" / "extra.bin"
+        extra.write_bytes(b"extra")
+        os.chmod(extra, 0o600)
+        with self.assertRaisesRegex(worker.InvalidBundleError, "unlisted file"):
+            worker.load_and_verify_bundle(self.bundle)
+        extra.unlink()
+
+        empty_dir = self.bundle / "empty_dir"
+        empty_dir.mkdir(mode=0o700)
+        os.chmod(empty_dir, 0o700)
+        with self.assertRaisesRegex(worker.InvalidBundleError, "empty unlisted"):
+            worker.load_and_verify_bundle(self.bundle)
+
+    def test_rejects_non_0700_dir_non_0600_file_and_hardlinked_file(self):
+        self._populate_minimal_valid_bundle()
+        os.chmod(self.bundle, 0o755)
+        self.addCleanup(lambda: os.chmod(self.bundle, 0o700))
+        with self.assertRaisesRegex(worker.InvalidBundleError, "0700"):
+            worker.load_and_verify_bundle(self.bundle)
+        os.chmod(self.bundle, 0o700)
+
+        bt = self.bundle / "recovery_inputs/bluetooth/bcm4387c2_PCIE_tokara_USI.bin"
+        os.chmod(bt, 0o644)
+        with self.assertRaisesRegex(worker.InvalidBundleError, "0600"):
+            worker.load_and_verify_bundle(self.bundle)
+        os.chmod(bt, 0o600)
+
+        outside_link = self.root / "outside-hardlink.bin"
+        os.link(bt, outside_link)
+        with self.assertRaisesRegex(worker.InvalidBundleError, "hardlinked"):
+            worker.load_and_verify_bundle(self.bundle)
+
+    def test_rejects_sha256_mismatch_duplicate_json_keys_and_forbidden_root_keys(self):
+        self._populate_minimal_valid_bundle()
+        bt = self.bundle / "recovery_inputs/bluetooth/bcm4387c2_PCIE_tokara_USI.bin"
+        bt.write_bytes(b"BT-TAM")
+        os.chmod(bt, 0o600)
+        with self.assertRaisesRegex(worker.InvalidBundleError, "SHA-256"):
+            worker.load_and_verify_bundle(self.bundle)
+
+        # Duplicate JSON key
+        dup_json = '{"schema_version": 1, "schema_version": 1}'
+        (self.bundle / worker.MANIFEST_FILENAME).write_text(dup_json, encoding="utf-8")
+        os.chmod(self.bundle / worker.MANIFEST_FILENAME, 0o600)
+        with self.assertRaisesRegex(worker.InvalidBundleError, "duplicate JSON key"):
+            worker.load_and_verify_bundle(self.bundle)
+
+        # Forbidden MSRk / root_key file in bundle
+        self._populate_minimal_valid_bundle()
+        msrk = self.bundle / "isc_factory" / "MSRk-0000"
+        msrk.parent.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(msrk.parent, 0o700)
+        msrk.write_bytes(b"secret")
+        os.chmod(msrk, 0o600)
+        with self.assertRaisesRegex(worker.InvalidBundleError, "forbidden device-private key"):
+            worker.load_and_verify_bundle(self.bundle)
+
+    def test_rejects_non_readonly_system_wifi_and_overlapping_cli_paths(self):
+        m = _base_manifest()
+        m["installed_system_wifi"] = {
+            "source_volume_read_only": False,
+            "files": [
+                _write_bundle_file(
+                    self.bundle,
+                    "installed_system_wifi/C-4388__s-C2/aruba.trx",
+                    b"wifi",
+                    "installed_system_wifi",
+                )
+            ],
+        }
+        _write_manifest(self.bundle, m)
+        with self.assertRaisesRegex(worker.InvalidBundleError, "read-only"):
+            worker.load_and_verify_bundle(self.bundle)
+
+        # Overlapping --bundle and --result must not touch --result.
+        rc = worker.main(
+            ["--bundle", str(self.bundle), "--output", str(self.output), "--result", str(self.bundle / "x.json")],
+            firmware_modules=_make_reference_firmware_modules(),
+        )
+        self.assertEqual(rc, 2)
+        self.assertFalse((self.bundle / "x.json").exists())
+
+
+class BoardFamilyAndPeripheralRulesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        os.chmod(self.root, 0o700)
+        self.fw = _make_reference_firmware_modules()
+
+    def _new_dirs(self, label: str) -> tuple[Path, Path, Path]:
+        base = self.root / label
+        base.mkdir(mode=0o700)
+        os.chmod(base, 0o700)
+        bundle = base / "bundle"
+        output = base / "output"
+        result_dir = base / "result"
+        for d in (bundle, output, result_dir):
+            d.mkdir(mode=0o700)
+            os.chmod(d, 0o700)
+        return bundle, output, result_dir / "result.json"
+
+    def _run_with_subprocess_banned(self, bundle: Path, output: Path, result_file: Path) -> tuple[int, dict]:
+        def forbid(*_a, **_kw):
+            raise AssertionError("subprocess is strictly forbidden in offline firmware worker")
+
+        with mock.patch("subprocess.run", side_effect=forbid), mock.patch("subprocess.Popen", side_effect=forbid):
+            rc = worker.main(
+                ["--bundle", str(bundle), "--output", str(output), "--result", str(result_file)],
+                firmware_modules=self.fw,
+            )
+        payload = json.loads(result_file.read_text(encoding="utf-8"))
+        return rc, payload
+
+    def test_m1_pro_full_offline_collection_hardlinks_cpio_asmedia_als(self):
+        bundle, output, result_file = self._new_dirs("m1pro")
+        m = _base_manifest(
+            device_class="j314sap",
+            device_identifier="apple,j314s",
+            chip_id="0x6000",
+            required_peripherals=["wifi", "bluetooth", "camera", "multitouch", "asmedia", "als"],
+        )
+        shared_wifi_blob = b"SHARED_WIFI_FIRMWARE_BYTES_FOR_HARDLINK_DEDUP"
+        m["recovery_inputs"]["wifi_files"] = [
+            _write_bundle_file(bundle, "recovery_inputs/wifi/C-4387__s-C2/P-j314s_M-SPPR.txt", b"nvram=1\n", "recovery_input"),
+            _write_bundle_file(bundle, "recovery_inputs/wifi/C-4387__s-C2/j314s.trx", shared_wifi_blob, "recovery_input"),
+            _write_bundle_file(bundle, "recovery_inputs/wifi/C-4387__s-C2/j314s.clmb", shared_wifi_blob, "recovery_input"),
+        ]
+        m["recovery_inputs"]["bluetooth_files"] = [
+            _write_bundle_file(bundle, "recovery_inputs/bluetooth/bcm4387c2_PCIE_j314s_USI.bin", b"bt-bin", "recovery_input"),
+            _write_bundle_file(bundle, "recovery_inputs/bluetooth/bcm4387c2_PCIE_j314s_USI.ptb", b"bt-ptb", "recovery_input"),
+        ]
+        m["recovery_inputs"]["camera_daemons"] = [
+            _write_bundle_file(
+                bundle,
+                "recovery_inputs/usr/sbin/appleh13camerad",
+                _make_isp_blob(omarchy_isp.SetFile(0x558, 0x19210101, "1921_01XX", 0x100), 0x41),
+                "recovery_input",
+            )
+        ]
+        m["ipsw_inputs"]["fud_firmware_files"] = [
+            _write_bundle_file(
+                bundle,
+                "ipsw_inputs/fud_firmware/j314s/Multitouch.im4p",
+                plistlib.dumps({"C1FD0,0": b"mt-trackpad"}),
+                "ipsw_input",
+            )
+        ]
+        m["ipsw_inputs"]["kernelcache"] = _write_bundle_file(
+            bundle, "ipsw_inputs/kernelcache/kernelcache.release.mac13g", _make_synthetic_kernelcache(), "ipsw_input"
+        )
+        m["ioreg_snapshots"]["wlan_plist"] = _write_bundle_file(
+            bundle, "ioreg_snapshots/wlan.plist", _make_wlan_plist("j314s"), "ioreg_snapshot"
+        )
+        m["ioreg_snapshots"]["als_plist"] = _write_bundle_file(
+            bundle, "ioreg_snapshots/als.plist", _make_non_neo_als_plist(b"ALS_CAL_DATA"), "ioreg_snapshot"
+        )
+        m["isc_factory"]["hmca_records"] = [
+            _write_bundle_file(bundle, "isc_factory/hmca/HmCA0001", b"RAW_HMCA_DATA", "isc_factory")
+        ]
+        _write_manifest(bundle, m)
+
+        rc, payload = self._run_with_subprocess_banned(bundle, output, result_file)
+        self.assertEqual(rc, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["optional_asmedia_present"])
+
+        manifest_text = (output / "vendorfw" / "manifest.txt").read_text(encoding="utf-8")
+        # Duplicate shared_wifi_blob produces a LINK entry (TAR hardlink + CPIO nlink=2).
+        self.assertIn("LINK ", manifest_text)
+        self.assertIn("asmedia/asm2214a-apple.bin", manifest_text)
+        self.assertIn("apple/aop-als-cal.bin", manifest_text)
+        self.assertIn("apple/HmCA0001", manifest_text)
+        self.assertTrue((output / "vendorfw/u-boot/asmedia/asm2214a-apple.bin").is_file())
+
+        # Verify fallback archive contains zero symlinks and zero MSRk entries.
+        with tarfile.open(output / "asahi/all_firmware.tar.gz", mode="r:gz") as tf:
+            names = {member.name for member in tf.getmembers()}
+            for member in tf.getmembers():
+                self.assertFalse(member.issym())
+            self.assertIn("appleh13camerad", names)
+            self.assertIn("apple/HmCA0001", names)
+
+    def test_m4_j715_decoupled_h16_libexec_and_installed_system_c2_wifi(self):
+        bundle, output, result_file = self._new_dirs("j715")
+        m = _base_manifest(
+            device_class="j715ap",
+            device_identifier="apple,j715",
+            chip_id="0x8132",
+            required_peripherals=["wifi", "bluetooth", "camera"],
+        )
+        # Recovery has dangling/empty Wi-Fi for aruba, while installed read-only system has full C2 set.
+        m["recovery_inputs"]["bluetooth_files"] = [
+            _write_bundle_file(bundle, "recovery_inputs/bluetooth/bcm4388c2_PCIE_aruba_USI.bin", b"bt-bin", "recovery_input"),
+            _write_bundle_file(bundle, "recovery_inputs/bluetooth/bcm4388c2_PCIE_aruba_USI.ptb", b"bt-ptb", "recovery_input"),
+        ]
+        m["recovery_inputs"]["camera_daemons"] = [
+            _write_bundle_file(
+                bundle,
+                "recovery_inputs/usr/libexec/appleh16camerad",
+                _make_isp_blob(omarchy_isp.IMX958_2224, 0x24) + _make_isp_blob(omarchy_isp.IMX958_2226, 0x26),
+                "recovery_input",
+            )
+        ]
+        m["ioreg_snapshots"]["wlan_plist"] = _write_bundle_file(
+            bundle, "ioreg_snapshots/wlan.plist", _make_wlan_plist("aruba"), "ioreg_snapshot"
+        )
+        m["installed_system_wifi"] = {
+            "source_volume_read_only": True,
+            "files": [
+                _write_bundle_file(bundle, "installed_system_wifi/C-4388__s-C2/aruba.trx", b"c2-bin", "installed_system_wifi"),
+                _write_bundle_file(bundle, "installed_system_wifi/C-4388__s-C2/aruba.clmb", b"c2-clmb", "installed_system_wifi"),
+                _write_bundle_file(bundle, "installed_system_wifi/C-4388__s-C2/P-aruba_M-SPPR.txt", b"nvram=c2\n", "installed_system_wifi"),
+            ],
+        }
+        _write_manifest(bundle, m)
+
+        rc, payload = self._run_with_subprocess_banned(bundle, output, result_file)
+        self.assertEqual(rc, 0, payload)
+        manifest_text = (output / "vendorfw" / "manifest.txt").read_text(encoding="utf-8")
+        self.assertIn("apple/isp_2224_01XX.dat", manifest_text)
+        self.assertIn("apple/isp_2226_02XX.dat", manifest_text)
+        self.assertIn("brcm/brcmfmac4388c2-pcie.apple,aruba.bin", manifest_text)
+        with tarfile.open(output / "asahi/all_firmware.tar.gz", mode="r:gz") as tf:
+            names = {member.name for member in tf.getmembers()}
+            self.assertIn("appleh16camerad", names)
+            self.assertIn("firmware/wifi/C-4388__s-C2/aruba.trx", names)
+
+    def _populate_neo_bundle(
+        self,
+        bundle: Path,
+        *,
+        required_peripherals: list[str],
+        optional_peripherals: list[str],
+        include_radio: bool = True,
+        break_policy: bool = False,
+        include_spi2: bool = True,
+        include_isc: bool = True,
+    ) -> None:
+        m = _base_manifest(
+            device_class="j700ap",
+            device_identifier="apple,j700",
+            chip_id="0x8140",
+            required_peripherals=required_peripherals,
+            optional_peripherals=optional_peripherals,
+        )
+        m["ipsw_inputs"]["fud_firmware_files"] = [
+            _write_bundle_file(
+                bundle,
+                "ipsw_inputs/fud_firmware/j700/Multitouch.im4p",
+                plistlib.dumps({"C1FE0,0": b"neo-trackpad"}),
+                "ipsw_input",
+            )
+        ]
+        m["recovery_inputs"]["camera_daemons"] = [
+            _write_bundle_file(
+                bundle,
+                "recovery_inputs/usr/libexec/appleh16camerad",
+                _make_isp_blob(omarchy_isp.SetFile(0x558, 0x19210101, "1921_01XX", 0x100), 0x21)
+                + _make_isp_blob(omarchy_isp.SetFile(0x558, 0x19220201, "1922_02XX", 0x100), 0x22)
+                + _make_isp_blob(omarchy_isp.IMX558_1925, 0x25),
+                "recovery_input",
+            )
+        ]
+        m["ioreg_snapshots"]["exbright_lsci_plist"] = _write_bundle_file(
+            bundle, "ioreg_snapshots/exbright_lsci.plist", _make_exbright_plist(_make_lsci_blob()), "ioreg_snapshot"
+        )
+        m["ioreg_snapshots"]["arm_io_spi2_plist"] = _write_bundle_file(
+            bundle, "ioreg_snapshots/arm_io_spi2.plist", _make_arm_io_plist(with_spi2=include_spi2), "ioreg_snapshot"
+        )
+        if include_isc:
+            m["isc_factory"]["isc_partition_image"] = _write_bundle_file(
+                bundle, "isc_factory/isc_partition.img", b"\x00" * 512 + mesa_img4() + b"\x00" * 512, "isc_factory"
+            )
+            m["isc_factory"]["seal_record"] = _write_bundle_file(
+                bundle, "isc_factory/factory/seal-0000", MESA_SEAL, "isc_factory"
+            )
+            trust_hex = hashlib.sha256(MESA_TRUST).hexdigest()
+            m["isc_factory"]["trust_object"] = _write_bundle_file(
+                bundle, f"isc_factory/factory/trustobject-{trust_hex}", MESA_TRUST, "isc_factory"
+            )
+            m["isc_factory"]["trust_object_current"] = _write_bundle_file(
+                bundle, "isc_factory/factory/trustobject-current", MESA_TRUST, "isc_factory"
+            )
+        if include_radio:
+            m["ioreg_snapshots"]["chosen_plist"] = _write_bundle_file(
+                bundle, "ioreg_snapshots/chosen.plist", _make_chosen_plist(), "ioreg_snapshot"
+            )
+            bwc2_blob = mt_bwc2({b"OCA2": mt_oca2(), b"WCAL": b"BLOB" + b"w" * 100, b"BCAL": b"BLOB" + b"b" * 100})
+            m["ioreg_snapshots"]["bwc2_record"] = _write_bundle_file(
+                bundle, "ioreg_snapshots/BWC2-0000", bwc2_blob, "ioreg_snapshot"
+            )
+            radio_files = [
+                _write_bundle_file(bundle, f"ipsw_inputs/radio_25g83/sunrise/{omarchy_mt7932.WIFI_PATCH}", b"patch", "ipsw_input"),
+                _write_bundle_file(bundle, f"ipsw_inputs/radio_25g83/sunrise/{omarchy_mt7932.WIFI_RAM}", b"ram", "ipsw_input"),
+                _write_bundle_file(bundle, "ipsw_inputs/radio_25g83/sunrise/IZUBA_PPR_MT7932.bin", b"BLOB" + b"p" * 408, "ipsw_input"),
+                _write_bundle_file(bundle, "ipsw_inputs/radio_25g83/sunrise/IZUBA_wifi.cfg", mt_config().encode("ascii"), "ipsw_input"),
+                _write_bundle_file(bundle, f"ipsw_inputs/radio_25g83/bluetooth/{omarchy_mt7932.BT_FIRMWARE[0]}", mt_bt_fw(), "ipsw_input"),
+                _write_bundle_file(bundle, f"ipsw_inputs/radio_25g83/bluetooth/{omarchy_mt7932.BT_FIRMWARE[1]}", mt_bt_fw(), "ipsw_input"),
+                _write_bundle_file(bundle, f"ipsw_inputs/radio_25g83/bluetooth/{omarchy_mt7932.BT_PTX}", mt_ptx(), "ipsw_input"),
+            ]
+            tables = synthetic_tables()
+            for tname, tdata in sorted(tables.items()):
+                blob = b"BROKEN" if (break_policy and tname == omarchy_mt7932_policy.POWER_NAME) else tdata
+                radio_files.append(
+                    _write_bundle_file(bundle, f"ipsw_inputs/radio_25g83/sunrise/{tname}", blob, "ipsw_input")
+                )
+            m["ipsw_inputs"]["pinned_radio_25g83_files"] = radio_files
+        _write_manifest(bundle, m)
+
+    def _patch_synthetic_policy_pins(self):
+        original_derive = omarchy_mt7932_policy.derive
+        expected_inv = omarchy_mt7932_policy.inventory_digest(
+            original_derive(synthetic_tables(), pins=None, input_pins=None)
+        )
+
+        def derive(tables, *args, **kwargs):
+            kwargs.setdefault("inventory_pin", expected_inv)
+            return original_derive(tables, *args, **kwargs)
+
+        stack = [
+            mock.patch.object(omarchy_mt7932_policy, "derive", derive),
+            mock.patch.dict(omarchy_mt7932_policy.PINNED_OUTPUT, synthetic_pins(), clear=True),
+            mock.patch.dict(
+                omarchy_mt7932_policy.PINNED_INPUT,
+                {n: hashlib.sha256(d).hexdigest() for n, d in synthetic_tables().items()},
+                clear=True,
+            ),
+        ]
+        for p in stack:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_neo_full_offline_parse_and_zero_root_key_collection(self):
+        self._patch_synthetic_policy_pins()
+        bundle, output, result_file = self._new_dirs("neo-full")
+        self._populate_neo_bundle(bundle, required_peripherals=["radio", "touch-id"], optional_peripherals=[])
+
+        rc, payload = self._run_with_subprocess_banned(bundle, output, result_file)
+        self.assertEqual(rc, 0, payload)
+        self.assertTrue(payload["ok"])
+        manifest_text = (output / "vendorfw/manifest.txt").read_text(encoding="utf-8")
+        self.assertIn("apple/tpmtfw-j700.bin", manifest_text)
+        self.assertIn("apple/j700-aop-als-cal.bin", manifest_text)
+        self.assertIn("apple/isp_1925_03XX.dat", manifest_text)
+        self.assertIn("apple/mesacal-j700.bin", manifest_text)
+        self.assertIn("mediatek/mt7932/policy/world-XZ.bin", manifest_text)
+        self.assertIn("mediatek/j700-mt7932-bdaddr.bin", manifest_text)
+        # Hard invariant: NEVER emit device-private root key!
+        self.assertNotIn("msrk", manifest_text.lower())
+
+        # Verify resealed Mesa calibration bytes match omarchy_mesa expected output.
+        with tarfile.open(output / "vendorfw/firmware.tar", mode="r:") as tf:
+            mesa_bytes = tf.extractfile("apple/mesacal-j700.bin").read()
+            self.assertEqual(mesa_bytes, mesa_sealed())
+
+    def test_neo_required_vs_optional_peripheral_rules(self):
+        self._patch_synthetic_policy_pins()
+
+        # Optional radio policy failure keeps BT/radio firmware and warns.
+        b1, o1, r1 = self._new_dirs("neo-opt-policy")
+        self._populate_neo_bundle(
+            b1, required_peripherals=[], optional_peripherals=["radio", "touch-id"], break_policy=True, include_isc=False
+        )
+        rc, payload = self._run_with_subprocess_banned(b1, o1, r1)
+        self.assertEqual(rc, 0, payload)
+        warning_codes = {w["code"] for w in payload["warnings"]}
+        self.assertIn("neo_wifi_policy_optional_unavailable", warning_codes)
+        self.assertIn("neo_touch_id_optional_unavailable", warning_codes)
+        manifest_text = (o1 / "vendorfw/manifest.txt").read_text(encoding="utf-8")
+        self.assertIn("mediatek/j700-mt7932-bdaddr.bin", manifest_text)
+        self.assertNotIn("mediatek/mt7932/policy/world-XZ.bin", manifest_text)
+
+        # Required radio policy failure fails closed and leaves output empty.
+        b2, o2, r2 = self._new_dirs("neo-req-radio")
+        self._populate_neo_bundle(
+            b2, required_peripherals=["radio"], optional_peripherals=["touch-id"], break_policy=True, include_isc=False
+        )
+        rc2, payload2 = self._run_with_subprocess_banned(b2, o2, r2)
+        self.assertEqual(rc2, 1)
+        self.assertEqual(payload2["error"]["code"], "neo_radio_firmware_failed")
+        self.assertEqual(os.listdir(o2), [])
+
+        # Required touch-id fails closed when spi2 is present and ISC is missing.
+        b3, o3, r3 = self._new_dirs("neo-req-touchid")
+        self._populate_neo_bundle(
+            b3, required_peripherals=["touch-id"], optional_peripherals=["radio"], include_radio=False, include_spi2=True, include_isc=False
+        )
+        rc3, payload3 = self._run_with_subprocess_banned(b3, o3, r3)
+        self.assertEqual(rc3, 1)
+        self.assertEqual(payload3["error"]["code"], "neo_touch_id_failed")
+        self.assertEqual(os.listdir(o3), [])
+
+        # J700 variant WITHOUT spi2 cleanly skips Touch ID even when touch-id is required.
+        b4, o4, r4 = self._new_dirs("neo-no-spi2")
+        self._populate_neo_bundle(
+            b4, required_peripherals=["touch-id"], optional_peripherals=["radio"], include_radio=False, include_spi2=False, include_isc=False
+        )
+        rc4, payload4 = self._run_with_subprocess_banned(b4, o4, r4)
+        self.assertEqual(rc4, 0, payload4)
+        self.assertNotIn("apple/mesacal-j700.bin", (o4 / "vendorfw/manifest.txt").read_text(encoding="utf-8"))
+
+
+class AtomicResultRollbackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        os.chmod(self.root, 0o700)
+        self.bundle = self.root / "bundle"
+        self.output = self.root / "output"
+        self.result_dir = self.root / "result"
+        for d in (self.bundle, self.output, self.result_dir):
+            d.mkdir(mode=0o700)
+            os.chmod(d, 0o700)
+        self.result_file = self.result_dir / "result.json"
+
+        m = _base_manifest()
+        m["recovery_inputs"]["bluetooth_files"].append(
+            _write_bundle_file(
+                self.bundle,
+                "recovery_inputs/bluetooth/bcm4387c2_PCIE_j314s_USI.bin",
+                b"bt-bin",
+                "recovery_input",
+            )
+        )
+        _write_manifest(self.bundle, m)
+        self.fw = _make_reference_firmware_modules()
+
+    def test_pre_replace_failure_preserves_existing_result_and_rolls_back_output(self):
+        self.result_file.write_text('{"previous": true}\n', encoding="utf-8")
+        os.chmod(self.result_file, 0o600)
+        with mock.patch.object(
+            worker,
+            "_write_result_json",
+            side_effect=worker._ResultWriteError("disk full", result_replaced=False),
+        ):
+            rc = worker.main(
+                ["--bundle", str(self.bundle), "--output", str(self.output), "--result", str(self.result_file)],
+                firmware_modules=self.fw,
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.result_file.read_text(encoding="utf-8"), '{"previous": true}\n')
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_post_replace_fsync_failure_unlinks_result_and_rolls_back_output(self):
+        real_atomic_write = worker._atomic_write_at
+
+        def fail_post_replace(dir_fd, name, data, *, mode=0o600):
+            real_atomic_write(dir_fd, name, data, mode=mode)
+            if name == "result.json":
+                raise worker._PostReplaceFsyncError(errno.EIO, "fsync failed")
+
+        with mock.patch.object(worker, "_atomic_write_at", side_effect=fail_post_replace):
+            rc = worker.main(
+                ["--bundle", str(self.bundle), "--output", str(self.output), "--result", str(self.result_file)],
+                firmware_modules=self.fw,
+            )
+        self.assertEqual(rc, 1)
+        self.assertFalse(self.result_file.exists())
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_post_replace_fsync_plus_unlink_failure_keeps_output_consistent(self):
+        real_atomic_write = worker._atomic_write_at
+
+        def fail_post_replace(dir_fd, name, data, *, mode=0o600):
+            real_atomic_write(dir_fd, name, data, mode=mode)
+            if name == "result.json":
+                raise worker._PostReplaceFsyncError(errno.EIO, "fsync failed")
+
+        with mock.patch.object(worker, "_atomic_write_at", side_effect=fail_post_replace), mock.patch.object(
+            worker, "_rollback_published_result", return_value=["unlink result: EPERM"]
+        ):
+            rc = worker.main(
+                ["--bundle", str(self.bundle), "--output", str(self.output), "--result", str(self.result_file)],
+                firmware_modules=self.fw,
+            )
+        self.assertEqual(rc, 1)
+        # Because unlinking ok:true result failed, published firmware MUST remain intact!
+        self.assertTrue(self.result_file.exists())
+        self.assertTrue((self.output / "vendorfw/firmware.tar").is_file())
+
+
+class RealLockedAsahiFirmwareIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(CACHED_28_ENGINE.is_file(), "locked .28 engine cache not present")
+    def test_real_locked_28_asahi_firmware_end_to_end_with_subprocess_banned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            extracted = root / "asahi_pkg"
+            extracted.mkdir(mode=0o700)
+            with tarfile.open(CACHED_28_ENGINE, "r:*") as tf:
+                for member in tf.getmembers():
+                    clean = member.name.lstrip("./")
+                    if clean.startswith("asahi_firmware/") and clean.endswith(".py") and "/._" not in clean:
+                        dest = extracted / clean
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        stream = tf.extractfile(member)
+                        assert stream is not None
+                        dest.write_bytes(stream.read())
+
+            bundle = root / "bundle"
+            output = root / "output"
+            result_dir = root / "result"
+            for d in (bundle, output, result_dir):
+                d.mkdir(mode=0o700)
+                os.chmod(d, 0o700)
+
+            m = _base_manifest(
+                device_class="j715ap",
+                device_identifier="apple,j715",
+                chip_id="0x8132",
+                required_peripherals=["bluetooth", "camera"],
+            )
+            bt_blob = b"REAL_28_BT_BLOB"
+            m["recovery_inputs"]["bluetooth_files"] = [
+                _write_bundle_file(bundle, "recovery_inputs/bluetooth/bcm4388c2_PCIE_aruba_USI.bin", bt_blob, "recovery_input"),
+                _write_bundle_file(bundle, "recovery_inputs/bluetooth/bcm4388c2_PCIE_aruba_USI.ptb", bt_blob, "recovery_input"),
+            ]
+            m["recovery_inputs"]["camera_daemons"] = [
+                _write_bundle_file(
+                    bundle,
+                    "recovery_inputs/usr/libexec/appleh16camerad",
+                    _make_isp_blob(omarchy_isp.IMX958_2224, 0x77),
+                    "recovery_input",
+                )
+            ]
+            _write_manifest(bundle, m)
+
+            code = (
+                "import json, subprocess, sys; "
+                "subprocess.run = lambda *a, **k: (_ for _ in ()).throw(AssertionError('no subprocess')); "
+                "subprocess.Popen = lambda *a, **k: (_ for _ in ()).throw(AssertionError('no subprocess')); "
+                "import omarchy_offline_firmware_worker as w; "
+                f"rc = w.main(['--bundle', {str(bundle)!r}, '--output', {str(output)!r}, '--result', {str(result_dir / 'result.json')!r}]); "
+                "assert 'asahi_firmware.als' not in sys.modules; "
+                "raise SystemExit(rc)"
+            )
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "PYTHONPATH": f"{SRC_DIR}:{extracted}",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONNOUSERSITE": "1",
+            }
+            proc = subprocess.run([sys.executable, "-B", "-s", "-c", code], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            res = json.loads((result_dir / "result.json").read_text(encoding="utf-8"))
+            self.assertTrue(res["ok"])
+            manifest_text = (output / "vendorfw/manifest.txt").read_text(encoding="utf-8")
+            self.assertIn("brcm/brcmbt4388c2-apple,aruba-u.bin", manifest_text)
+            self.assertIn("LINK brcm/brcmbt4388c2-apple,aruba-u.ptb brcm/brcmbt4388c2-apple,aruba-u.bin", manifest_text)
+            self.assertIn("apple/isp_2224_01XX.dat", manifest_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
