@@ -1264,6 +1264,173 @@
       XCTAssertEqual(try signedStableResolved.load()?.sequence, 41)
     }
 
+    func testSealedStoreResolutionPreservesPreambleOutdatedErrorsAndRejectsTamperedOrMismatched()
+      throws
+    {
+      let privateKey = Curve25519.Signing.PrivateKey()
+      let rawKey = privateKey.publicKey.rawRepresentation
+      let trustRoot = try AppOwnedTrustRoot(
+        rawRepresentation: rawKey,
+        expectedFingerprint: SHA256Digest(hashing: rawKey).rawValue
+      )
+      let stateDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-sealed-preamble-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      try FileManager.default.createDirectory(
+        at: stateDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      defer { try? FileManager.default.removeItem(at: stateDir) }
+
+      let endpoints = try XCTUnwrap(
+        ReleaseChannelEndpoints(endpoints: [
+          .stable: URL(string: "https://example.invalid/stable/catalog.json")!,
+          .rc: URL(string: "https://example.invalid/rc/catalog.json")!,
+          .edge: URL(string: "https://example.invalid/edge/catalog.json")!,
+        ])
+      )
+      let now = Date(timeIntervalSince1970: 1_760_000_000)
+
+      func makeSealedConfig(payload: Data, signature: Data) -> InstallerReleaseConfiguration {
+        InstallerReleaseConfiguration(
+          channels: endpoints,
+          defaultChannel: .stable,
+          trustRoot: trustRoot,
+          helperMachServiceName: InstallerProductIdentity.helperIdentifier,
+          helperCodeSigningRequirement: "identifier \"test\"",
+          sealedCatalogDocuments: InstallerReleaseCatalogDocuments(
+            payload: payload,
+            signature: signature
+          )
+        )
+      }
+
+      // 1. Signed sealed Schema-6 catalog resolves its isolated store without throwing
+      //    `unsupportedSchema(6)`, allowing full validation to emit typed `.installerOutdated`.
+      let schema6JSON = Data(
+        """
+        {
+          "schemaVersion": 6,
+          "installer": {
+            "minimumVersion": "3.0.0",
+            "latestVersion": "3.0.0",
+            "downloadURL": "https://omarchy.org/download/Omarchy.dmg"
+          },
+          "futureOnlyField": true
+        }
+        """.utf8
+      )
+      let schema6Sig = try privateKey.signature(for: schema6JSON)
+      let schema6Store = try AcceptedCatalogIdentityStore.resolveStoreForRelease(
+        directory: stateDir,
+        configuration: makeSealedConfig(payload: schema6JSON, signature: schema6Sig),
+        channel: .stable,
+        validationTime: now
+      )
+      XCTAssertNil(try schema6Store.load())
+      XCTAssertThrowsError(
+        try AppleInstallerTrustCore().validateSupportCatalog(
+          payload: schema6JSON,
+          signature: schema6Sig,
+          trustRoot: trustRoot,
+          now: now,
+          expectedChannel: "stable",
+          previouslyAccepted: try schema6Store.load(),
+          isSealedCatalog: true,
+          currentInstallerVersion: InstallerVersion(major: 2, minor: 5, patch: 0),
+          installerVersionPolicy: .failClosed
+        )
+      ) { error in
+        guard case SupportCatalogError.installerOutdated(let current, let minimum, _) = error
+        else {
+          return XCTFail("Expected .installerOutdated, got \(error)")
+        }
+        XCTAssertEqual(current, InstallerVersion(major: 2, minor: 5, patch: 0))
+        XCTAssertEqual(minimum, InstallerVersion(major: 3, minor: 0, patch: 0))
+      }
+
+      // 2. Signed sealed incompatible Schema-5 manifest also preserves `.installerOutdated`.
+      let incompatible5JSON = Data(
+        """
+        {
+          "schemaVersion": 5,
+          "installer": {
+            "minimumVersion": "2.9.0",
+            "latestVersion": "2.9.0",
+            "downloadURL": "https://omarchy.org/download/Omarchy.dmg"
+          },
+          "models": "breaking-future-shape"
+        }
+        """.utf8
+      )
+      let incompatible5Sig = try privateKey.signature(for: incompatible5JSON)
+      let incompatible5Store = try AcceptedCatalogIdentityStore.resolveStoreForRelease(
+        directory: stateDir,
+        configuration: makeSealedConfig(payload: incompatible5JSON, signature: incompatible5Sig),
+        channel: .stable,
+        validationTime: now
+      )
+      XCTAssertNil(try incompatible5Store.load())
+      XCTAssertThrowsError(
+        try AppleInstallerTrustCore().validateSupportCatalog(
+          payload: incompatible5JSON,
+          signature: incompatible5Sig,
+          trustRoot: trustRoot,
+          now: now,
+          expectedChannel: "stable",
+          previouslyAccepted: try incompatible5Store.load(),
+          isSealedCatalog: true,
+          currentInstallerVersion: InstallerVersion(major: 2, minor: 5, patch: 0),
+          installerVersionPolicy: .failClosed
+        )
+      ) { error in
+        guard case SupportCatalogError.installerOutdated(_, let minimum, _) = error else {
+          return XCTFail("Expected .installerOutdated, got \(error)")
+        }
+        XCTAssertEqual(minimum, InstallerVersion(major: 2, minor: 9, patch: 0))
+      }
+
+      // 3. Invalid Ed25519 signature and channel mismatch fail closed before any store mutation.
+      XCTAssertThrowsError(
+        try AcceptedCatalogIdentityStore.resolveStoreForRelease(
+          directory: stateDir,
+          configuration: makeSealedConfig(
+            payload: schema6JSON, signature: Data(repeating: 0, count: 64)),
+          channel: .stable,
+          validationTime: now
+        )
+      ) { error in
+        XCTAssertEqual(error as? SupportCatalogError, .invalidSignature)
+      }
+
+      let edgeSignedJSON = Data(
+        """
+        {
+          "schemaVersion": 6,
+          "channel": "edge"
+        }
+        """.utf8
+      )
+      let edgeSignedSig = try privateKey.signature(for: edgeSignedJSON)
+      XCTAssertThrowsError(
+        try AcceptedCatalogIdentityStore.resolveStoreForRelease(
+          directory: stateDir,
+          configuration: makeSealedConfig(payload: edgeSignedJSON, signature: edgeSignedSig),
+          channel: .stable,
+          validationTime: now
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? SupportCatalogError,
+          .channelMismatch(expected: "stable", found: "edge")
+        )
+      }
+      // No rollback files were written in `stateDir` by any of the read-only checks.
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: stateDir.path), [])
+    }
+
     // MARK: Fixture builder
 
     private struct AuthFixture {

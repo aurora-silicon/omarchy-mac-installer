@@ -132,6 +132,7 @@
       validationTime: Date,
       expectedOwner: uid_t = geteuid()
     ) throws -> AcceptedCatalogIdentityStore {
+      _ = validationTime
       guard let sealed = configuration.sealedCatalogDocuments else {
         return AcceptedCatalogIdentityStore(
           directory: directory,
@@ -139,20 +140,20 @@
           expectedOwner: expectedOwner
         )
       }
-      let validated = try AppleInstallerTrustCore().validateSupportCatalog(
+      // Authenticate ONLY the Ed25519 signature and frozen compatibility
+      // preamble channel so future-schema (6+) or breaking-manifest sealed
+      // catalogs still reach full validation and emit typed `installerOutdated`
+      // upgrade actions without touching any store.
+      let declaredChannel = try SignedSupportCatalogVerifier().authenticatePreambleChannel(
         payload: sealed.payload,
         signature: sealed.signature,
-        trustRoot: configuration.trustRoot,
-        now: validationTime,
+        publicKey: configuration.trustRoot.rawRepresentation,
         expectedChannel: channel.rawValue,
-        previouslyAccepted: nil,
-        isSealedCatalog: true,
-        currentInstallerVersion: nil,
-        installerVersionPolicy: .skipWhenUnknown
+        isSealedCatalog: true
       )
       return try resolveStore(
         directory: directory,
-        verifiedChannel: validated.channel,
+        verifiedChannel: declaredChannel,
         expectedChannel: channel,
         isSealedCatalog: true,
         expectedOwner: expectedOwner

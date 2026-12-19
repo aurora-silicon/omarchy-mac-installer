@@ -505,8 +505,11 @@ xcrun swift "\$CANDIDATE/catalog/catalog-signing.swift" sign \\
   "\$CANDIDATE/catalog/release/catalog.json" \\
   "\$CANDIDATE/catalog/release/catalog.json.sig"
 
-# 3d. Publish the public half into the candidate and write release.json.
+# 3d. Publish the public half into the candidate, sync the app checkout's
+#     Release trust root so app and helper compile the exact same key, and
+#     write release.json.
 cp "\$KEYDIR/trust-root.ed25519.pub" "\$CANDIDATE/catalog/release/trust-root.ed25519.pub"
+cp "\$KEYDIR/trust-root.ed25519.pub" "\$APP/Release/trust-root.ed25519.pub"
 FINGERPRINT="sha256:\$(shasum -a 256 "\$CANDIDATE/catalog/release/trust-root.ed25519.pub" | cut -d ' ' -f 1)"
 sed "s|\"trust_root_fingerprint\": \".*\"|\"trust_root_fingerprint\": \"\$FINGERPRINT\"|" \\
   "\$CANDIDATE/catalog/v7-reference/release.json" \\

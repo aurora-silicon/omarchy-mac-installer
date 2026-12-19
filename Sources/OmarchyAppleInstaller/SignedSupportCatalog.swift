@@ -162,6 +162,64 @@ struct SignedSupportCatalogVerifier: Sendable {
   /// verifier never learns which channels exist: it only refuses a catalog
   /// whose own declared channel contradicts the one asked for (and requires
   /// `channel` on non-sealed Schema-5+ fetched catalogs).
+  /// Authenticates a signed catalog's Ed25519 signature and frozen
+  /// `CompatibilityPreamble` channel binding WITHOUT decoding the full manifest
+  /// or rejecting future `schemaVersion`s — allowing callers to select the
+  /// right rollback store while letting full validation surface typed
+  /// `installerOutdated` errors for future schemas or breaking manifests.
+  func authenticatePreambleChannel(
+    payload: Data,
+    signature: Data,
+    publicKey: Data,
+    expectedChannel: String?,
+    isSealedCatalog: Bool = false
+  ) throws -> String? {
+    let trustRoot: Curve25519.Signing.PublicKey
+    do {
+      trustRoot = try Curve25519.Signing.PublicKey(rawRepresentation: publicKey)
+    } catch {
+      throw SupportCatalogError.invalidPublicKey
+    }
+    guard trustRoot.isValidSignature(signature, for: payload) else {
+      throw SupportCatalogError.invalidSignature
+    }
+    let preamble = try decodeAuthenticatedPreamble(
+      payload: payload,
+      expectedChannel: expectedChannel,
+      isSealedCatalog: isSealedCatalog
+    )
+    return preamble.channel
+  }
+
+  private func decodeAuthenticatedPreamble(
+    payload: Data,
+    expectedChannel: String?,
+    isSealedCatalog: Bool
+  ) throws -> CompatibilityPreamble {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let preamble: CompatibilityPreamble
+    do {
+      preamble = try decoder.decode(CompatibilityPreamble.self, from: payload)
+    } catch {
+      throw SupportCatalogError.invalidPayload
+    }
+    if let declared = preamble.channel {
+      guard isChannelName(declared) else {
+        throw SupportCatalogError.invalidField("channel")
+      }
+      if let expectedChannel, declared != expectedChannel {
+        throw SupportCatalogError.channelMismatch(
+          expected: expectedChannel,
+          found: declared
+        )
+      }
+    } else if preamble.schemaVersion >= 5, expectedChannel != nil, !isSealedCatalog {
+      throw SupportCatalogError.invalidField("channel")
+    }
+    return preamble
+  }
+
   func verify(
     payload: Data,
     signature: Data,
@@ -184,33 +242,11 @@ struct SignedSupportCatalogVerifier: Sendable {
       throw SupportCatalogError.invalidSignature
     }
 
-    let decoder = JSONDecoder()
-    decoder.dateDecodingStrategy = .iso8601
-
-    // Permanently frozen compatibility preamble decoded *before* the full
-    // manifest so a future schema (6+) or breaking manifest change can direct
-    // an older installer to download the current app — strictly after Ed25519
-    // verification and channel checking, and without advancing rollback state.
-    let preamble: CompatibilityPreamble
-    do {
-      preamble = try decoder.decode(CompatibilityPreamble.self, from: payload)
-    } catch {
-      throw SupportCatalogError.invalidPayload
-    }
-
-    if let declared = preamble.channel {
-      guard isChannelName(declared) else {
-        throw SupportCatalogError.invalidField("channel")
-      }
-      if let expectedChannel, declared != expectedChannel {
-        throw SupportCatalogError.channelMismatch(
-          expected: expectedChannel,
-          found: declared
-        )
-      }
-    } else if preamble.schemaVersion >= 5, expectedChannel != nil, !isSealedCatalog {
-      throw SupportCatalogError.invalidField("channel")
-    }
+    let preamble = try decodeAuthenticatedPreamble(
+      payload: payload,
+      expectedChannel: expectedChannel,
+      isSealedCatalog: isSealedCatalog
+    )
 
     guard preamble.schemaVersion >= Self.supportedSchemas.lowerBound else {
       throw SupportCatalogError.unsupportedSchema(preamble.schemaVersion)
@@ -226,6 +262,8 @@ struct SignedSupportCatalogVerifier: Sendable {
       throw SupportCatalogError.unsupportedSchema(preamble.schemaVersion)
     }
 
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
     let manifest: Manifest
     do {
       manifest = try decoder.decode(Manifest.self, from: payload)

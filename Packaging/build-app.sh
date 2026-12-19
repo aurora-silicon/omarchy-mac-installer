@@ -331,6 +331,10 @@ python3 "$package_directory/Engine/verify-restore-image.py" "$restore_image_path
 install -m 0444 "$package_directory/Engine/RestoreImage/LICENSE" "$resources/omarchy-restore-image.LICENSE"
 install -m 0444 "$release_descriptor" "$resources/Release/release.json"
 install -m 0444 "$trust_root" "$resources/Release/trust-root.ed25519.pub"
+bundled_trust_fingerprint="sha256:$(/usr/bin/shasum -a 256 "$resources/Release/trust-root.ed25519.pub" | awk '{print $1}')"
+if [[ $bundled_trust_fingerprint != "$actual_fingerprint" ]]; then
+  fail "bundled trust-root.ed25519.pub changed before signing"
+fi
 install -m 0444 "$package_directory/Design/Assets/MacBookPowerButton.png" "$resources/MacBookPowerButton.png"
 install -m 0444 "$package_directory/Design/Assets/MacDesktopPowerButton.png" "$resources/MacDesktopPowerButton.png"
 mkdir -p "$resources/RecoveryTemplate"

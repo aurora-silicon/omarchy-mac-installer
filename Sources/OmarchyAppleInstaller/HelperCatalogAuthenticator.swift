@@ -1222,73 +1222,44 @@
       envelope: HelperCatalogEnvelope
     ) throws -> (AcceptedCatalogIdentityStore, String) {
       let storeDirectory = try ensureRootStoreDirectory()
-      // 1. A cryptographically signed `channel` inside the verified catalog
-      //    always binds to that channel's rollback store — even when
-      //    `allowSealedCatalog == true` and an untrusted envelope sets
-      //    `isSealedCatalog == true` or omits `expectedChannel` — preventing
-      //    a compromised app from dodging a channel's rollback floor by
-      //    reclassifying an older signed channel catalog as sealed.
       if let declared = validatedCatalog.channel {
-        guard let channel = ReleaseChannel(rawValue: declared) else {
+        guard ReleaseChannel(rawValue: declared) != nil else {
           throw HelperCatalogAuthError.invalidChannel(declared)
         }
         if let expected = envelope.expectedChannel, expected != declared {
           throw HelperCatalogAuthError.channelMismatch(expected: expected, found: declared)
         }
-        return (
-          AcceptedCatalogIdentityStore(
-            directory: storeDirectory,
-            channel: channel,
-            expectedOwner: expectedOwner
-          ),
-          channel.rawValue
-        )
-      }
-
-      // 2. A verified channel-less sealed catalog (`validatedCatalog.channel == nil`,
-      //    e.g. private-Limine schema-4 or sealed developer/offline catalogs)
-      //    always routes to the dedicated isolated `"sealed"` rollback store —
-      //    even when live `InstallerExecutionCoordinator` also populates
-      //    `envelope.expectedChannel` from the UI channel preference — keeping
-      //    sealed dev/offline runs isolated from live channel rollback floors.
-      if envelope.isSealedCatalog {
+      } else if envelope.isSealedCatalog {
         guard allowSealedCatalog else {
           throw HelperCatalogAuthError.sealedCatalogNotAllowed
         }
-        if let expected = envelope.expectedChannel {
-          guard ReleaseChannel(rawValue: expected) != nil else {
-            throw HelperCatalogAuthError.invalidChannel(expected)
-          }
+        if let expected = envelope.expectedChannel, ReleaseChannel(rawValue: expected) == nil {
+          throw HelperCatalogAuthError.invalidChannel(expected)
         }
-        return (
-          AcceptedCatalogIdentityStore.sealed(
-            directory: storeDirectory,
-            expectedOwner: expectedOwner
-          ),
-          "sealed"
-        )
-      }
-
-      // 3. Legacy (schema <= 4) fetched catalogs without a signed `channel`
-      //    bind to the validated `expectedChannel`.
-      if let expected = envelope.expectedChannel {
-        guard let channel = ReleaseChannel(rawValue: expected) else {
+      } else if let expected = envelope.expectedChannel {
+        guard ReleaseChannel(rawValue: expected) != nil else {
           throw HelperCatalogAuthError.invalidChannel(expected)
         }
         if validatedCatalog.schemaVersion >= 5 && !allowSealedCatalog {
           throw HelperCatalogAuthError.sealedCatalogNotAllowed
         }
-        return (
-          AcceptedCatalogIdentityStore(
-            directory: storeDirectory,
-            channel: channel,
-            expectedOwner: expectedOwner
-          ),
-          channel.rawValue
-        )
+      } else {
+        throw HelperCatalogAuthError.missingExpectedChannel
       }
 
-      throw HelperCatalogAuthError.missingExpectedChannel
+      let expectedReleaseChannel = envelope.expectedChannel.flatMap(ReleaseChannel.init(rawValue:))
+      do {
+        let resolved = try AcceptedCatalogIdentityStore.resolveStore(
+          directory: storeDirectory,
+          verifiedChannel: validatedCatalog.channel,
+          expectedChannel: expectedReleaseChannel,
+          isSealedCatalog: envelope.isSealedCatalog,
+          expectedOwner: expectedOwner
+        )
+        return (resolved.store, resolved.namespace)
+      } catch {
+        throw HelperCatalogAuthError.unsafeRootAcceptanceStore
+      }
     }
 
     /// Ensures `<workingDirectory>/accepted-catalogs` exists as a private `0700`
