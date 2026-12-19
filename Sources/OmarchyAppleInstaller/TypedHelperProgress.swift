@@ -1001,6 +1001,7 @@
       let journalSink: (any EngineJournalProgressSink)?
       var isReplaying: Bool
       var runEnded: Bool
+      var lastHelperPhase: String?
       var deliveredJournalOffsetBytes: UInt64
       var lastEmittedSequence: UInt64
       var overflowed: Bool
@@ -1052,6 +1053,7 @@
             journalSink: submitterJournalSink,
             isReplaying: false,
             runEnded: false,
+            lastHelperPhase: nil,
             deliveredJournalOffsetBytes: 0,
             lastEmittedSequence: 0,
             overflowed: false,
@@ -1066,6 +1068,13 @@
     func setActiveBindingDigest(_ bindingDigest: String) {
       lock.withLock {
         activeBindingDigest = bindingDigest
+        if let phase = currentHelperPhase {
+          for (id, var sub) in subscribers
+          where !sub.runEnded && sub.bindingFilter == bindingDigest {
+            sub.lastHelperPhase = phase
+            subscribers[id] = sub
+          }
+        }
       }
     }
 
@@ -1080,8 +1089,11 @@
             for (id, var sub) in subscribers where sub.bindingFilter == endedBinding {
               if sub.isReplaying {
                 // Keep replaying subscriber alive until `attach` finishes
-                // draining buffered completion/error/resync notifications.
+                // draining buffered completion/error/resync notifications, and
+                // freeze its run-scoped helper phase snapshot so a subsequent
+                // run cannot leak its phase into a pending `.resyncRequired`.
                 sub.runEnded = true
+                sub.lastHelperPhase = currentHelperPhase ?? sub.lastHelperPhase
                 subscribers[id] = sub
               } else {
                 subscribers.removeValue(forKey: id)
@@ -1183,6 +1195,9 @@
               continue
             }
             if sub.isReplaying {
+              if let phase = event.helperPhase {
+                sub.lastHelperPhase = phase
+              }
               if sub.pendingDeliveries.count < maximumPendingDeliveries {
                 sub.pendingDeliveries.append(
                   .journalChunk(
@@ -1271,13 +1286,18 @@
         throw ClosedEngineHelperError.invalidOperation
       }
 
-      // Register under lock with `isReplaying = true` if this binding is active
-      // so any live events emitted while we read disk are buffered in order.
+      // Register under lock with `isReplaying = true` whenever any sink is
+      // supplied — even if the binding is currently inactive or pre-binding —
+      // so any `setActiveBindingDigest(bindingDigest)` or `beginRun` transition
+      // while reading disk buffers live events cleanly and `reply.isActive == true`
+      // always pairs with a registered live `subscriberID != nil`. Inactive
+      // attachments detach under lock before returning.
       let (isActive, phase, subscriberID) = lock.withLock {
         () -> (Bool, String?, UUID?) in
         let active = activeRunID != nil && activeBindingDigest == bindingDigest
-        guard active, typedSink != nil || journalSink != nil else {
-          return (active, active ? currentHelperPhase : nil, nil)
+        let initialPhase = active ? currentHelperPhase : nil
+        guard typedSink != nil || journalSink != nil else {
+          return (active, initialPhase, nil)
         }
         let id = UUID()
         subscribers[id] = Subscriber(
@@ -1287,12 +1307,13 @@
           journalSink: journalSink,
           isReplaying: true,
           runEnded: false,
+          lastHelperPhase: initialPhase,
           deliveredJournalOffsetBytes: 0,
           lastEmittedSequence: 0,
           overflowed: false,
           pendingDeliveries: []
         )
-        return (true, currentHelperPhase, id)
+        return (active, initialPhase, id)
       }
 
       beforeSnapshotReadHook?()
@@ -1377,7 +1398,7 @@
                 subscribers[subscriberID] = sub
                 finalIsActive = true
                 finalSubscriberID = subscriberID
-                finalPhase = currentHelperPhase ?? phase
+                finalPhase = currentHelperPhase ?? sub.lastHelperPhase ?? phase
               } else {
                 subscribers.removeValue(forKey: subscriberID)
                 finalIsActive = false
@@ -1494,11 +1515,15 @@
       if hadOverflow, let sink = sub.typedSink {
         let sequence = allocateSequenceLocked()
         sub.lastEmittedSequence = max(sub.lastEmittedSequence, sequence)
+        let resyncPhase =
+          sub.runEnded
+          ? (sub.lastHelperPhase ?? fallbackPhase)
+          : (sub.lastHelperPhase ?? currentHelperPhase ?? fallbackPhase)
         let resyncEvent = TypedHelperProgressEvent(
           eventSequence: sequence,
           bindingDigest: bindingDigest,
           kind: .resyncRequired,
-          helperPhase: currentHelperPhase ?? fallbackPhase,
+          helperPhase: resyncPhase,
           journalOffsetBytes: sub.deliveredJournalOffsetBytes,
           advisory: true
         )
@@ -1591,6 +1616,9 @@
           continue
         }
         if sub.isReplaying {
+          if let phase = event.helperPhase {
+            sub.lastHelperPhase = phase
+          }
           if sub.pendingDeliveries.count < maximumPendingDeliveries {
             sub.pendingDeliveries.append(.typedEvent(event))
           } else {

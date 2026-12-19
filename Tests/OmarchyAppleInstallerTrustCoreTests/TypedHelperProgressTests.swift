@@ -499,6 +499,84 @@
         XCTAssertEqual(hub.activeSubscriberCount, 0)
         XCTAssertEqual(sink.events.compactMap(\.helperPhase), ["executing_engine", "completed"])
       }
+
+      // Case 3 (B6.1): Run transitions from pre-binding (`activeBindingDigest == nil`)
+      // to active (`setActiveBindingDigest(bindingDigest)`) DURING snapshot read.
+      // `attach` must return `isActive == true` paired with a live `subscriberID != nil`,
+      // deliver both buffered and subsequent live events, and detach cleanly on `endRun`.
+      do {
+        let hub = TypedHelperProgressHub()
+        let (runID, submitterSubID) = hub.beginRun(
+          bindingDigest: nil,
+          submitterTypedSink: RecordingTypedSink(),
+          submitterJournalSink: nil
+        )
+        hub.emitHelperPhase("authenticating_catalog")
+        let sink = RecordingTypedSink()
+        let (reply, subID) = try hub.attach(
+          bindingDigest: bindingDigest,
+          workingDirectory: root,
+          expectedOwner: geteuid(),
+          typedSink: sink,
+          journalSink: nil,
+          embedReplayInReply: true,
+          beforeSnapshotReadHook: {
+            hub.setActiveBindingDigest(bindingDigest)
+            hub.emitHelperPhase("importing_artifacts")
+          }
+        )
+        XCTAssertTrue(reply.isActive)
+        XCTAssertNotNil(subID)
+        XCTAssertEqual(reply.currentHelperPhase, "importing_artifacts")
+        XCTAssertEqual(hub.activeSubscriberCount, 2)
+
+        hub.emitHelperPhase("executing_engine")
+        XCTAssertEqual(
+          sink.events.compactMap(\.helperPhase),
+          ["importing_artifacts", "executing_engine"]
+        )
+
+        hub.endRun(runID: runID, submitterSubscriberID: submitterSubID)
+        XCTAssertEqual(hub.activeSubscriberCount, 0)
+      }
+
+      // Case 4 (N7): Ended overflowed subscriber emits `.resyncRequired` using its
+      // own frozen run-scoped `lastHelperPhase`, never leaking a subsequent run's
+      // global `currentHelperPhase`.
+      do {
+        let hub = TypedHelperProgressHub(maximumPendingDeliveries: 1)
+        let (run1ID, submitter1ID) = hub.beginRun(
+          bindingDigest: bindingDigest,
+          submitterTypedSink: RecordingTypedSink(),
+          submitterJournalSink: nil
+        )
+        let otherBinding = SHA256Digest(hashing: Data("other-run".utf8)).rawValue
+        let sink = RecordingTypedSink()
+        let (reply, subID) = try hub.attach(
+          bindingDigest: bindingDigest,
+          workingDirectory: root,
+          expectedOwner: geteuid(),
+          typedSink: sink,
+          journalSink: nil,
+          embedReplayInReply: true,
+          beforeSnapshotReadHook: {
+            hub.emitHelperPhase("run1_phase_a")
+            hub.emitHelperPhase("run1_phase_b")
+            hub.endRun(runID: run1ID, submitterSubscriberID: submitter1ID)
+            let (run2ID, submitter2ID) = hub.beginRun(
+              bindingDigest: otherBinding,
+              submitterTypedSink: RecordingTypedSink(),
+              submitterJournalSink: nil
+            )
+            hub.emitHelperPhase("run2_unrelated_phase")
+            _ = (run2ID, submitter2ID)
+          }
+        )
+        XCTAssertFalse(reply.isActive)
+        XCTAssertNil(subID)
+        let resync = try XCTUnwrap(sink.events.first(where: { $0.kind == .resyncRequired }))
+        XCTAssertEqual(resync.helperPhase, "run1_phase_b")
+      }
     }
 
     func testClientRelayDoesNotSuppressShorterJournalAppendAfterBufferedRollback() throws {
