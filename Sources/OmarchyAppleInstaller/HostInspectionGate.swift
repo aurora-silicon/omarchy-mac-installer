@@ -410,10 +410,16 @@
     public struct EngineInspectionOutput: Sendable {
       public let validated: ValidatedEngineTranscript
       public let transcript: Data
+      public let recognition: StorageInstallRecognition?
 
-      public init(validated: ValidatedEngineTranscript, transcript: Data) {
+      public init(
+        validated: ValidatedEngineTranscript,
+        transcript: Data,
+        recognition: StorageInstallRecognition? = nil
+      ) {
         self.validated = validated
         self.transcript = transcript
+        self.recognition = recognition
       }
     }
 
@@ -439,6 +445,118 @@
       self.inspectHost = inspectHost
       self.inspectTrappedTopology = inspectTrappedTopology
       self.inspectEngine = inspectEngine
+    }
+
+    /// Constructs a `HostInspectionGate` backed by a single native
+    /// `StorageTopology` probe and `NativeInstallPlanner`, eliminating the
+    /// bundled-engine tarball unpack and duplicate `diskutil` probes on Welcome.
+    public static func native(
+      observeHelperWork: @escaping @Sendable () async -> InstallerHelperWorkObservation,
+      detectActiveResize: @escaping @Sendable () async -> ActiveAPFSResizeDetectionResult,
+      probeTopology: @escaping @Sendable () async throws -> StorageTopology = {
+        try await Task.detached(priority: .userInitiated) {
+          try StorageTopologyProbe().probe()
+        }.value
+      },
+      inspectHost:
+        @escaping @Sendable (StorageTopology) async throws -> AppleSiliconHostInspection =
+        { topology in
+          try await Task.detached(priority: .userInitiated) {
+            try AppleSiliconHostInspector().inspect(using: topology)
+          }.value
+        },
+      readFirmware: @escaping @Sendable () async throws -> HostFirmwareProfile = {
+        try await Task.detached(priority: .userInitiated) {
+          try IOKitHostFirmwareReader().read()
+        }.value
+      },
+      planner: NativeInstallPlanner = NativeInstallPlanner(),
+      metadata: InstallerPayloadMetadata = .bundledDefault,
+      onTopologyCaptured: (@Sendable (StorageTopology) -> Void)? = nil,
+      onRecognitionCaptured: (@Sendable (StorageInstallRecognition) -> Void)? = nil,
+      fallbackInspectEngine:
+        (@Sendable (AppleSiliconHostInspection) async throws -> EngineInspectionOutput)? = nil
+    ) -> HostInspectionGate {
+      final class CapturedTopologyBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var topology: StorageTopology?
+
+        func store(_ value: StorageTopology) {
+          lock.withLock { topology = value }
+        }
+
+        func load() -> StorageTopology? {
+          lock.withLock { topology }
+        }
+      }
+
+      let box = CapturedTopologyBox()
+      return HostInspectionGate(
+        observeHelperWork: observeHelperWork,
+        detectActiveResize: detectActiveResize,
+        inspectHost: {
+          let topology = try await probeTopology()
+          box.store(topology)
+          onTopologyCaptured?(topology)
+          return try await inspectHost(topology)
+        },
+        inspectTrappedTopology: { host in
+          if let topology = box.load() {
+            return topology.trappedTopology
+          }
+          return await Task.detached(priority: .userInitiated) {
+            AppleSiliconHostInspector().trappedTopology(
+              physicalStoreIdentifier: host.storage.physicalStoreIdentifier
+            )
+          }.value
+        },
+        inspectEngine: { host in
+          let firmware = try await readFirmware()
+          let topology = box.load()
+          do {
+            let result = try planner.inspect(
+              topology: topology,
+              firmware: firmware,
+              metadata: metadata
+            )
+            if let recognition = result.recognition {
+              onRecognitionCaptured?(recognition)
+            }
+            return EngineInspectionOutput(
+              validated: result.validated,
+              transcript: result.transcript,
+              recognition: result.recognition
+            )
+          } catch NativePlanningError.unverifiedUnmountedOSContainer(let partitionIdentifier) {
+            let recognition = topology?.recognizeForInstall(osLabel: metadata.defaultOSName)
+            if let recognition {
+              onRecognitionCaptured?(recognition)
+            }
+            if let fallbackInspectEngine {
+              let fallback = try await fallbackInspectEngine(host)
+              let postFallbackTopology = try await probeTopology()
+              try NativeInstallPlanner.validatePostFallbackTopology(
+                postFallbackTopology,
+                inventory: fallback.validated.inventory
+              )
+              box.store(postFallbackTopology)
+              onTopologyCaptured?(postFallbackTopology)
+              let postRecognition = postFallbackTopology.recognizeForInstall(
+                osLabel: metadata.defaultOSName
+              )
+              onRecognitionCaptured?(postRecognition)
+              return EngineInspectionOutput(
+                validated: fallback.validated,
+                transcript: fallback.transcript,
+                recognition: fallback.recognition ?? postRecognition
+              )
+            }
+            throw NativePlanningError.unverifiedUnmountedOSContainer(
+              partitionIdentifier: partitionIdentifier
+            )
+          }
+        }
+      )
     }
 
     public static func trappedNotchBlockedByLowFreeSpace(

@@ -27,6 +27,9 @@ as its own job, so the job that holds the catalog key does nothing but sign:
                   signing job runs it again)
   publish         publish a verified envelope to the catalog host, refusing a
                   sequence that does not move forward
+  tombstone       build a channel-bound Schema-4 stopgap upgrade tombstone from
+                  a verified signed catalog (preserving its last valid model
+                  list, never models: [])
   public-key      write the public key of a signing key (a setup check)
 
 Signing uses OpenSSL 3 (`pkeyutl -rawin`), so it runs on a Linux or macOS
@@ -76,6 +79,11 @@ SOURCE_LOCK = ROOT / "Engine" / "source-lock.json"
 PUBLISH_CHANNELS = ROOT / "scripts" / "publish-channels"
 
 SCHEMA_VERSION = 4
+SCHEMA_5 = 5
+SUPPORTED_SCHEMA_VERSIONS = (SCHEMA_VERSION, SCHEMA_5)
+# Minimum installer version a Schema-4 stopgap upgrade tombstone must enforce
+# so pre-cutover apps (<= v2.4.x) cannot install from a retired stopgap host.
+TOMBSTONE_MINIMUM_VERSION = "2.5.0"
 # Channels a catalog is built for from an image and its VM evidence: edge from
 # an edge image, rc and stable from an image of that lane (built from the
 # channel for a release tag, image-builder/bin/mac-image-check name). Promotion
@@ -101,30 +109,47 @@ SCENARIO_RESULTS = ("pass", "fail", "skip")
 MAXIMUM_PART_COUNT = 16
 MAXIMUM_CATALOG_BYTES = 1_048_576
 
-SHA256 = re.compile(r"^[0-9a-f]{64}$")
-ENGINE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-REVISION = re.compile(r"^[0-9a-f]{40}$")
-ASAHI_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-ENGINE_VERSION = re.compile(r"^v[0-9A-Za-z+._-]{1,127}$")
-INSTALLER_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+SHA256 = re.compile(r"^[0-9a-f]{64}\Z")
+ENGINE_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+REVISION = re.compile(r"^[0-9a-f]{40}\Z")
+ASAHI_TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\Z")
+ENGINE_VERSION = re.compile(r"^v[0-9A-Za-z+._-]{1,127}\Z")
+EVIDENCE_REVISION = re.compile(r"^[0-9a-z.-]{1,128}\Z")
+INSTALLER_VERSION = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
+ISO_UTC_TIMESTAMP = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+URL_EMBEDDED_VERSION = re.compile(
+    r"(?:^|[^0-9])v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?![0-9])"
+)
+
+SWIFT_UINT64_MAX = supported_models.SWIFT_UINT64_MAX
+
+
+def _is_uint64_positive(value: object) -> bool:
+    return supported_models.is_valid_uint64_positive(value)
+
+
+def _is_supported_schema(value: object) -> bool:
+    return type(value) is int and value in SUPPORTED_SCHEMA_VERSIONS
+
+
 # An image name (image-builder/bin/mac-image-check name):
 # omarchy-mac-<channel>-<YYYY.MM.DD>-<package set id>-<image id>, the image id
 # being the first 12 hex digits of the payload's sha256. Images built before
 # the image id was added (their releases, and the catalogs that pin them, are
 # live) are named without it, and a catalog may still be prepared for one.
-IMAGE_NAME = re.compile(r"^omarchy-mac-([a-z]+)-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}(?:-([0-9a-f]{12}))?$")
+IMAGE_NAME = re.compile(r"^omarchy-mac-([a-z]+)-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}(?:-([0-9a-f]{12}))?\Z")
 # An rc or stable image is named from its release tag (without the v) and Mac
 # revision; its payload's sha256 stays its identity, and a respin takes the
 # next revision rather than replacing a published release.
 _RELEASE_VERSION = r"^omarchy-mac-(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-_RELEASE_SUFFIX = r"-r[1-9][0-9]{0,2}-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}$"
+_RELEASE_SUFFIX = r"-r[1-9][0-9]{0,2}-[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]{12}\Z"
 RELEASE_IMAGE_NAMES = {
     # A bare -rc is a final tag built on the rc lane (channel_set.release_image_label).
     "rc": re.compile(_RELEASE_VERSION + r"-rc(?:[1-9][0-9]*)?" + _RELEASE_SUFFIX),
     "stable": re.compile(_RELEASE_VERSION + _RELEASE_SUFFIX),
 }
 FINAL_TAG_ON_RC = re.compile(_RELEASE_VERSION + r"-rc" + _RELEASE_SUFFIX)
-FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}$")
+FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z")
 
 # PKCS#8 and SubjectPublicKeyInfo prefixes of an Ed25519 key (RFC 8410).
 PRIVATE_KEY_DER_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
@@ -173,12 +198,28 @@ def installer_bases() -> list[str]:
 
 
 def check_url(url: object, field: str, bases: list[str], file_name: str | None = None) -> str:
-    if not isinstance(url, str) or len(url) > 2048:
+    if (
+        not isinstance(url, str)
+        or len(url) > 2048
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url)
+    ):
         raise Refusal(f"{field} must be a URL string")
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        raise Refusal(f"{field} is not a valid https URL: {url}") from None
     if parsed.scheme != "https" or not parsed.hostname:
         raise Refusal(f"{field} must be https: {url}")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment or "%" in url:
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or "?" in url
+        or "#" in url
+        or "%" in url
+    ):
         raise Refusal(f"{field} must be a plain https URL without credentials, query or escapes: {url}")
     segments = parsed.path.split("/")
     if any(segment in ("", ".", "..") for segment in segments[1:]):
@@ -214,12 +255,12 @@ def check_artifact(document: object, field: str, allow_parts: bool = False) -> d
     optional = {"parts"} if allow_parts else set()
     document = check_keys(document, field, {"url", "fileName", "sizeBytes", "sha256"}, optional)
     name = document["fileName"]
-    if not isinstance(name, str) or not FILE_NAME.match(name):
+    if not isinstance(name, str) or not FILE_NAME.fullmatch(name):
         raise Refusal(f"{field}.fileName must be a plain file name: {name}")
     size = document["sizeBytes"]
-    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
-        raise Refusal(f"{field}.sizeBytes must be a positive integer")
-    if not isinstance(document["sha256"], str) or not SHA256.match(document["sha256"]):
+    if not _is_uint64_positive(size):
+        raise Refusal(f"{field}.sizeBytes must be a positive integer within uint64 range")
+    if not isinstance(document["sha256"], str) or not SHA256.fullmatch(document["sha256"]):
         raise Refusal(f"{field}.sha256 must be 64 lowercase hex digits")
     check_url(document["url"], f"{field}.url", artifact_bases(), name)
     if "parts" in document:
@@ -244,7 +285,7 @@ def check_engine(document: object) -> dict:
     asahi = {"asahiInstallerTag", "asahiInstallerRevision", "asahiInstallerDataRevision"}
     document = check_keys(document, "engine", {"url", "fileName", "sizeBytes", "sha256"} | fields, asahi)
     artifact = check_artifact({key: document[key] for key in ("url", "fileName", "sizeBytes", "sha256")}, "engine")
-    if not isinstance(document["version"], str) or not ENGINE_VERSION.match(document["version"]):
+    if not isinstance(document["version"], str) or not ENGINE_VERSION.fullmatch(document["version"]):
         raise Refusal(f"engine.version is not an engine version: {document['version']}")
     lock = json.loads(SOURCE_LOCK.read_text())
     resolved = {
@@ -257,10 +298,10 @@ def check_engine(document: object) -> dict:
         ),
         "artifact": artifact,
     }
-    if not isinstance(resolved["asahiInstallerTag"], str) or not ASAHI_TAG.match(resolved["asahiInstallerTag"]):
+    if not isinstance(resolved["asahiInstallerTag"], str) or not ASAHI_TAG.fullmatch(resolved["asahiInstallerTag"]):
         raise Refusal("engine.asahiInstallerTag must look like vX.Y.Z")
     for key in ("downstreamRevision", "asahiInstallerRevision", "asahiInstallerDataRevision"):
-        if not isinstance(resolved[key], str) or not REVISION.match(resolved[key]):
+        if not isinstance(resolved[key], str) or not REVISION.fullmatch(resolved[key]):
             raise Refusal(f"engine.{key} must be a 40-character lowercase hex revision")
     return resolved
 
@@ -309,7 +350,7 @@ def engine_app_floor(engine: dict | None) -> tuple[int, ...]:
 def check_installer(document: object, engine: dict | None = None) -> dict:
     document = check_keys(document, "installer", {"minimumVersion", "latestVersion", "downloadURL"})
     for key in ("minimumVersion", "latestVersion"):
-        if not isinstance(document[key], str) or not INSTALLER_VERSION.match(document[key]):
+        if not supported_models.is_valid_installer_version(document[key]):
             raise Refusal(f"installer.{key} must look like X.Y.Z")
     if version_tuple(document["minimumVersion"]) > version_tuple(document["latestVersion"]):
         raise Refusal("installer.minimumVersion is newer than installer.latestVersion")
@@ -325,12 +366,28 @@ def check_installer(document: object, engine: dict | None = None) -> dict:
     return document
 
 
-def check_app_floor(installer: dict, channel: str) -> None:
+def check_app_floor(installer: dict, channel: str, schema_version: int = SCHEMA_VERSION) -> None:
     """Refuse, before anything is uploaded, an app floor below what a Mac
     CHANNEL offers needs (supported_models.catalog_errors refuses the catalog
     itself later)."""
-    errors = supported_models.app_minimum_errors(
-        installer["minimumVersion"], supported_models.boards_for(channel))
+    offered = supported_models.boards_for(channel)
+    if schema_version >= SCHEMA_5:
+        minimums = supported_models.app_minimums()
+        model_minimums = {
+            identifier: minimums[identifier]
+            for identifier in offered
+            if identifier in minimums
+        }
+        errors = supported_models.app_minimum_errors(
+            installer["minimumVersion"],
+            offered,
+            model_minimums=model_minimums,
+            schema_version=schema_version,
+            latest_version=installer.get("latestVersion"),
+        )
+    else:
+        errors = supported_models.app_minimum_errors(
+            installer["minimumVersion"], offered)
     if errors:
         raise Refusal("; ".join(errors))
 
@@ -369,14 +426,18 @@ def check_release_image(image: str, channel: str, payload: dict, metadata: dict,
         raise Refusal(f"the VM evidence names no image: catalog-{channel} takes only the {channel} image {image} that passed acceptance")
     if recorded != image:
         raise Refusal(f"the VM evidence is for {recorded}, not {image}")
-    date = re.search(r"-r[1-9][0-9]{0,2}-([0-9]{4}\.[0-9]{2}\.[0-9]{2})-[0-9a-f]{12}$", image).group(1)
+    date = re.search(r"-r[1-9][0-9]{0,2}-([0-9]{4}\.[0-9]{2}\.[0-9]{2})-[0-9a-f]{12}\Z", image).group(1)
     expected = f"omarchy-{date}-aarch64-apple-silicon-mac-{channel}-os-package.zip"
     if payload["fileName"] != expected:
         raise Refusal(f"the payload {payload['fileName']} is not {image}'s {channel} zip ({expected})")
     urls = [("payload", payload["url"]), *(("payload part", part["url"]) for part in payload.get("parts", [])),
             ("installer_data", metadata["url"])]
     for field, url in urls:
-        if urllib.parse.urlsplit(url).path.split("/")[-2] != image:
+        try:
+            segments = urllib.parse.urlsplit(url).path.split("/")
+        except ValueError:
+            raise Refusal(f"{field} has an invalid URL: {url}") from None
+        if len(segments) < 2 or segments[-2] != image:
             raise Refusal(f"{field} {url} is not in {image}'s release")
 
 
@@ -412,7 +473,7 @@ def check_evidence(document: object, image_sha256: str) -> dict:
         if key not in document:
             raise Refusal(f"the VM evidence record has no {key}")
     recorded = document["image_sha256"]
-    if not isinstance(recorded, str) or not SHA256.match(recorded):
+    if not isinstance(recorded, str) or not SHA256.fullmatch(recorded):
         raise Refusal("the VM evidence record's image_sha256 must be 64 lowercase hex digits")
     if recorded != image_sha256:
         raise Refusal(f"the VM evidence is for image sha256 {recorded}, not {image_sha256}")
@@ -436,12 +497,18 @@ def check_evidence(document: object, image_sha256: str) -> dict:
     for name in REQUIRED_SCENARIOS:
         if results.get(name) != "pass":
             raise Refusal(f"the VM evidence has no passing {name} scenario")
-    if not isinstance(document["harness_commit"], str) or not REVISION.match(document["harness_commit"]):
+    if not isinstance(document["harness_commit"], str) or not REVISION.fullmatch(document["harness_commit"]):
         raise Refusal("the VM evidence record's harness_commit must be a 40-character hex revision")
     if not isinstance(document["runner"], str) or not 0 < len(document["runner"]) <= 200:
         raise Refusal("the VM evidence record must name its runner")
     run_url = document["run_url"]
-    if not isinstance(run_url, str) or urllib.parse.urlsplit(run_url).scheme != "https":
+    try:
+        parsed_run_url = urllib.parse.urlsplit(run_url) if isinstance(run_url, str) else None
+        if parsed_run_url is not None:
+            _ = parsed_run_url.port
+    except ValueError:
+        parsed_run_url = None
+    if parsed_run_url is None or parsed_run_url.scheme != "https":
         raise Refusal("the VM evidence record's run_url must be https")
     return document
 
@@ -470,7 +537,13 @@ def build_catalog(
     installer: dict,
     now: datetime.datetime,
     sequence: int | None = None,
+    schema_version: int = SCHEMA_VERSION,
 ) -> dict:
+    if not _is_supported_schema(schema_version):
+        raise Refusal(
+            f"unsupported schema version: {schema_version!r} "
+            f"(expected {', '.join(str(v) for v in SUPPORTED_SCHEMA_VERSIONS)})"
+        )
     check_channel(channel)
     check_image_name(image, channel)
     payload = check_artifact(payload, "payload", allow_parts=True)
@@ -492,6 +565,7 @@ def build_catalog(
         ]
     offered = supported_models.boards_for(channel)
     notes = supported_models.notes()
+    minimums = supported_models.app_minimums()
     models = []
     for identifier in offered:
         model = {
@@ -510,21 +584,25 @@ def build_catalog(
             "metadataArtifact": plain(metadata),
             "payloadArtifact": payload_artifact,
         }
+        if schema_version >= SCHEMA_5 and identifier in minimums:
+            model["minimumInstallerVersion"] = minimums[identifier]
         if identifier in notes:
             # An app that does not show notes ignores the key.
             model["previewNote"] = notes[identifier]
         models.append(model)
     now_sequence = int(now.timestamp())
+    if not _is_uint64_positive(now_sequence):
+        raise Refusal(f"sequence {now_sequence} is not a positive integer within uint64 range")
     if sequence is not None:
-        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
-            raise Refusal(f"sequence must be a positive integer, not {sequence!r}")
+        if not _is_uint64_positive(sequence):
+            raise Refusal(f"sequence must be a positive integer within uint64 range, not {sequence!r}")
         if sequence > now_sequence + 60:
             raise Refusal(f"sequence {sequence} is ahead of current UTC time {now_sequence}")
         catalog_sequence = sequence
     else:
         catalog_sequence = now_sequence
     catalog = {
-        "schemaVersion": SCHEMA_VERSION,
+        "schemaVersion": schema_version,
         # The channel this catalog is signed for. The app checks it against the
         # channel URL it fetched from, so an envelope published to the wrong
         # channel is refused rather than installed.
@@ -538,6 +616,259 @@ def build_catalog(
     if errors:
         raise Refusal("; ".join(errors))
     return catalog
+
+
+def _check_source_channel(source: dict, source_channel: str | None) -> None:
+    """Enforce source channel isolation. Schema-5+ sources must always declare a
+    non-None channel; Schema-4 sources keep pre-fcd92f0 compatibility."""
+    declared = source.get("channel")
+    schema = source.get("schemaVersion")
+    if not _is_supported_schema(schema):
+        raise Refusal("the source catalog is not a schema 4 or 5 catalog")
+    if schema >= SCHEMA_5:
+        if declared is None:
+            raise Refusal(f"a schema {schema} source catalog must declare its channel")
+        if source_channel is not None and declared != source_channel:
+            raise Refusal(f"the {source_channel} catalog is signed for {declared!r}")
+    elif source_channel is not None and declared not in (None, source_channel):
+        raise Refusal(f"the {source_channel} catalog is signed for {declared!r}")
+
+
+def _check_tombstone_installer(installer: object, source: dict | None = None) -> dict:
+    """Validate a Schema-4 stopgap tombstone's installer block: must enforce at
+    least TOMBSTONE_MINIMUM_VERSION, never downgrade any global or per-board
+    floor from SOURCE, strictly exceed a Schema-4 SOURCE floor, and keep any
+    version embedded in downloadURL consistent with latestVersion."""
+    installer = check_installer(installer)
+    minimum = installer["minimumVersion"]
+    latest = installer["latestVersion"]
+    if version_tuple(minimum) < version_tuple(TOMBSTONE_MINIMUM_VERSION):
+        raise Refusal(
+            f"a stopgap tombstone must require at least installer {TOMBSTONE_MINIMUM_VERSION} "
+            f"(got {minimum})"
+        )
+    try:
+        url_path = urllib.parse.urlsplit(installer["downloadURL"]).path
+    except ValueError:
+        raise Refusal(f"installer.downloadURL is not a valid https URL: {installer['downloadURL']}") from None
+    embedded_versions = URL_EMBEDDED_VERSION.findall(url_path)
+    mismatched = [version for version in embedded_versions if version != latest]
+    if mismatched:
+        raise Refusal(
+            f"tombstone installer.downloadURL embeds version {', '.join(mismatched)}, "
+            f"which does not match installer.latestVersion {latest}"
+        )
+    if source is not None:
+        source_floors: list[str] = []
+        source_installer = source.get("installer")
+        if isinstance(source_installer, dict):
+            previous_minimum = source_installer.get("minimumVersion")
+            if supported_models.is_valid_installer_version(previous_minimum):
+                source_floors.append(previous_minimum)
+        for model in source.get("models", []):
+            if not isinstance(model, dict) or "minimumInstallerVersion" not in model:
+                continue
+            model_min = model["minimumInstallerVersion"]
+            if not supported_models.is_valid_installer_version(model_min):
+                raise Refusal(
+                    f"source model {model.get('deviceIdentifier')} has malformed "
+                    f"minimumInstallerVersion {model_min!r}"
+                )
+            source_floors.append(model_min)
+        if source_floors:
+            highest_source = max(source_floors, key=version_tuple)
+            if version_tuple(minimum) < version_tuple(highest_source):
+                raise Refusal(
+                    f"tombstone installer.minimumVersion {minimum} is older than the source "
+                    f"catalog's highest floor {highest_source}"
+                )
+            if (
+                type(source.get("schemaVersion")) is int
+                and source.get("schemaVersion") == SCHEMA_VERSION
+                and version_tuple(minimum) <= version_tuple(highest_source)
+            ):
+                raise Refusal(
+                    f"tombstone installer.minimumVersion {minimum} must strictly exceed the "
+                    f"source schema-4 catalog's floor {highest_source}"
+                )
+    return installer
+
+
+def _check_optional_repair_manifest(model: dict, identifier: str, context: str) -> None:
+    has_digest = "repairManifestDigest" in model and model["repairManifestDigest"] is not None
+    has_artifact = "repairManifestArtifact" in model and model["repairManifestArtifact"] is not None
+    if has_digest != has_artifact:
+        present = "repairManifestArtifact" if has_artifact else "repairManifestDigest"
+        missing = "repairManifestDigest" if has_artifact else "repairManifestArtifact"
+        raise Refusal(f"{context} model {identifier} carries {present} without {missing}")
+    if has_digest:
+        digest = model["repairManifestDigest"]
+        if not isinstance(digest, str) or not ENGINE_DIGEST.fullmatch(digest):
+            raise Refusal(f"{context} model {identifier} has invalid repairManifestDigest")
+        check_artifact(
+            from_catalog(
+                f"{context} model {identifier} repairManifestArtifact",
+                model["repairManifestArtifact"],
+                digest,
+            ),
+            f"{context} model {identifier} repairManifestArtifact",
+        )
+
+
+def check_catalog_models(
+    models: list[dict],
+    *,
+    context: str,
+    allow_minimum_installer_version: bool,
+) -> None:
+    """Validate every required Schema 4/5 model field (operation, tags,
+    revisions, engineVersion, evidenceRevision) plus optional
+    repairManifestDigest/repairManifestArtifact."""
+    for model in models:
+        identifier = model["deviceIdentifier"]
+        operation = model.get("operation")
+        if operation is not None and (not isinstance(operation, str) or operation != "install"):
+            raise Refusal(f"{context} model {identifier} has unsupported operation {operation!r}")
+        if not isinstance(model.get("asahiInstallerTag"), str) or not ASAHI_TAG.fullmatch(model["asahiInstallerTag"]):
+            raise Refusal(f"{context} model {identifier} has missing or invalid asahiInstallerTag")
+        for revision_field in ("asahiInstallerRevision", "asahiInstallerDataRevision", "downstreamRevision"):
+            value = model.get(revision_field)
+            if not isinstance(value, str) or not REVISION.fullmatch(value):
+                raise Refusal(f"{context} model {identifier} has missing or invalid {revision_field}")
+        engine_version = model.get("engineVersion")
+        if not isinstance(engine_version, str) or not ENGINE_VERSION.fullmatch(engine_version):
+            raise Refusal(f"{context} model {identifier} has missing or invalid engineVersion")
+        evidence_revision = model.get("evidenceRevision")
+        if not isinstance(evidence_revision, str) or not EVIDENCE_REVISION.fullmatch(evidence_revision):
+            raise Refusal(f"{context} model {identifier} has missing or invalid evidenceRevision")
+        if not allow_minimum_installer_version and "minimumInstallerVersion" in model:
+            raise Refusal(f"{context} model {identifier} must not carry Schema-5 minimumInstallerVersion")
+        _check_optional_repair_manifest(model, identifier, context)
+
+
+def check_tombstone_models(catalog: dict) -> None:
+    """Validate that a Schema-4 tombstone carries every required model field
+    that Swift `SignedSupportCatalogVerifier.verify` requires on Schema 4, so
+    older apps decode the tombstone cleanly and reach the upgrade prompt rather
+    than failing with `.invalidField` or `.invalidPayload`."""
+    if not isinstance(catalog, dict):
+        raise Refusal("the tombstone catalog is not a JSON object")
+    if type(catalog.get("schemaVersion")) is not int or catalog["schemaVersion"] != SCHEMA_VERSION:
+        raise Refusal(f"a tombstone must be a schema {SCHEMA_VERSION} catalog")
+    if not _is_uint64_positive(catalog.get("sequence")):
+        raise Refusal("the tombstone catalog has no positive integer sequence within uint64 range")
+    issued_at = catalog.get("issuedAt")
+    if not isinstance(issued_at, str) or not ISO_UTC_TIMESTAMP.fullmatch(issued_at):
+        raise Refusal(f"the tombstone catalog has invalid issuedAt: {issued_at!r}")
+    try:
+        datetime.datetime.strptime(issued_at, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise Refusal(f"the tombstone catalog has invalid issuedAt: {issued_at!r}") from None
+    malformed = supported_models.model_errors(catalog.get("models"))
+    if malformed:
+        raise Refusal("the tombstone catalog: " + "; ".join(malformed))
+    models = catalog.get("models")
+    if not models:
+        raise Refusal("a tombstone must preserve the last valid model list, never models: []")
+    promotion_artifacts(catalog)
+    check_catalog_models(models, context="tombstone", allow_minimum_installer_version=False)
+
+
+def validate_tombstone_catalog(catalog: object, channel: str) -> None:
+    """Complete fail-closed validation of a Schema-4 stopgap tombstone for
+    CHANNEL, shared by `build_tombstone_catalog`, `sign --tombstone`,
+    `publish --tombstone`, and `publish-channels envelope --tombstone`."""
+    channel = check_signed_channel(channel)
+    if not isinstance(catalog, dict) or catalog.get("channel") != channel:
+        declared = catalog.get("channel") if isinstance(catalog, dict) else None
+        raise Refusal(f"tombstone catalog says it is for {declared!r}, not {channel}")
+    check_tombstone_models(catalog)
+    _check_tombstone_installer(catalog.get("installer"))
+    errors = supported_models.destination_errors(catalog, channel)
+    if errors:
+        raise Refusal(f"the {channel} tombstone catalog is invalid: " + "; ".join(errors))
+
+
+def build_tombstone_catalog(
+    source: dict,
+    channel: str,
+    installer: dict,
+    now: datetime.datetime,
+    source_channel: str | None = None,
+    sequence: int | None = None,
+) -> dict:
+    """Build a channel-bound Schema-4 stopgap upgrade tombstone from a verified
+    signed catalog.
+
+    Preserves the last valid model list (never `models: []`) — including using
+    the last valid `stable` model list across `edge`, `rc`, and `stable` or
+    preserving stopgap models after `supported-models.json` moves forward for
+    `/v1` — so pre-Ticket-13 apps show "This installer is out of date" with the
+    download button rather than "No Mac release yet" or `channelMismatch`.
+    """
+    channel = check_signed_channel(channel)
+    if not isinstance(source, dict) or not _is_supported_schema(source.get("schemaVersion")):
+        raise Refusal("the source catalog is not a schema 4 or 5 catalog")
+    _check_source_channel(source, source_channel)
+    declared_source = source.get("channel") or source_channel
+    if declared_source is not None and declared_source not in CHANNEL_ORDER:
+        raise Refusal(f"the source catalog names an unknown channel {declared_source!r}")
+    malformed = supported_models.model_errors(source.get("models"))
+    if malformed:
+        raise Refusal("the source catalog: " + "; ".join(malformed))
+    source_models = source.get("models")
+    if not source_models:
+        raise Refusal("a tombstone must preserve the last valid model list, never models: []")
+    promotion_artifacts(source)
+    check_catalog_models(
+        source_models,
+        context="source",
+        allow_minimum_installer_version=(source["schemaVersion"] >= SCHEMA_5),
+    )
+    installer = _check_tombstone_installer(installer, source=source)
+    source_sequence = source.get("sequence")
+    if not _is_uint64_positive(source_sequence):
+        raise Refusal("the source catalog has no positive sequence within uint64 range")
+    now_sequence = int(now.timestamp())
+    if not _is_uint64_positive(now_sequence):
+        raise Refusal(f"sequence {now_sequence} is not a positive integer within uint64 range")
+    if sequence is not None:
+        if not _is_uint64_positive(sequence):
+            raise Refusal(f"sequence must be a positive integer within uint64 range, not {sequence!r}")
+        if sequence > now_sequence + 60:
+            raise Refusal(f"sequence {sequence} is ahead of current UTC time {now_sequence}")
+        if sequence <= source_sequence:
+            raise Refusal(f"sequence {sequence} does not follow the source catalog's {source_sequence}")
+        catalog_sequence = sequence
+    else:
+        if now_sequence <= source_sequence:
+            raise Refusal(f"sequence {now_sequence} does not follow the source catalog's {source_sequence}")
+        catalog_sequence = now_sequence
+    offered = set(supported_models.boards_for(channel))
+    edge_notes = supported_models.notes() if channel == "edge" else {}
+    models = []
+    for model in json.loads(json.dumps(source_models)):
+        identifier = model.get("deviceIdentifier")
+        if identifier not in offered:
+            continue
+        cleaned = {key: value for key, value in model.items() if key != "minimumInstallerVersion"}
+        if channel != "edge":
+            cleaned = without_note(cleaned)
+        elif identifier in edge_notes and "previewNote" not in cleaned:
+            cleaned["previewNote"] = edge_notes[identifier]
+        models.append(cleaned)
+    if not models:
+        raise Refusal("a tombstone must preserve the last valid model list, never models: []")
+    tombstone = {
+        "schemaVersion": SCHEMA_VERSION,
+        "channel": channel,
+        "sequence": catalog_sequence,
+        "issuedAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "installer": installer,
+        "models": models,
+    }
+    validate_tombstone_catalog(tombstone, channel)
+    return tombstone
 
 
 def catalog_engine_digest(catalog: dict) -> str:
@@ -601,7 +932,7 @@ def catalog_payload_digest(catalog: dict) -> str:
     if len(digests) != 1:
         raise Refusal("the catalog must pin exactly one payload digest")
     digest = digests.pop()
-    if not isinstance(digest, str) or not digest.startswith("sha256:") or not SHA256.match(digest[7:]):
+    if not isinstance(digest, str) or not digest.startswith("sha256:") or not SHA256.fullmatch(digest[7:]):
         raise Refusal(f"the catalog's payload digest is malformed: {digest}")
     return digest[7:]
 
@@ -683,15 +1014,24 @@ def promote_catalog(source: dict, now: datetime.datetime, channel: str,
     since it was signed does not stop it being promoted; the result is held to
     exactly CHANNEL's."""
     check_channel(channel)
-    if source.get("schemaVersion") != SCHEMA_VERSION:
-        raise Refusal("the source catalog is not a schema 4 catalog")
+    if not _is_supported_schema(source.get("schemaVersion")):
+        raise Refusal("the source catalog is not a schema 4 or 5 catalog")
     check_promotion_source(source)
     promotion_artifacts(source)
-    if source_channel is not None and source.get("channel") not in (None, source_channel):
-        raise Refusal(f"the {source_channel} catalog is signed for {source['channel']!r}")
+    check_catalog_models(
+        source["models"],
+        context="source",
+        allow_minimum_installer_version=(source["schemaVersion"] >= SCHEMA_5),
+    )
+    _check_source_channel(source, source_channel)
+    source_sequence = source.get("sequence")
+    if not _is_uint64_positive(source_sequence):
+        raise Refusal("the source catalog has no positive sequence within uint64 range")
     sequence = int(now.timestamp())
-    if sequence <= source["sequence"]:
-        raise Refusal(f"sequence {sequence} does not follow the source catalog's {source['sequence']}")
+    if not _is_uint64_positive(sequence):
+        raise Refusal(f"sequence {sequence} is not a positive integer within uint64 range")
+    if sequence <= source_sequence:
+        raise Refusal(f"sequence {sequence} does not follow the source catalog's {source_sequence}")
     promoted = json.loads(json.dumps(source))
     promoted["sequence"] = sequence
     promoted["issuedAt"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -718,6 +1058,8 @@ def check_same_pins(source: dict, promoted: dict, channel: str) -> None:
     def rest(document: dict) -> dict:
         return {key: value for key, value in document.items() if key not in skipped}
 
+    if not isinstance(source, dict) or not _is_supported_schema(source.get("schemaVersion")):
+        raise Refusal("the source catalog is not a schema 4 or 5 catalog")
     if not isinstance(promoted, dict):
         raise Refusal("the promoted catalog is not a JSON object")
     before, after = rest(source), rest(promoted)
@@ -725,13 +1067,34 @@ def check_same_pins(source: dict, promoted: dict, channel: str) -> None:
         changed = sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
         allowed = f"{', '.join(PROMOTION_FIELDS[:-1])} and {PROMOTION_FIELDS[-1]}"
         raise Refusal(f"the promoted catalog changes more than {allowed}: {', '.join(changed)}")
-    if not isinstance(promoted.get("sequence"), int) or promoted["sequence"] <= source["sequence"]:
+    source_sequence = source.get("sequence")
+    if not _is_uint64_positive(source_sequence):
+        raise Refusal("the source catalog has no positive sequence within uint64 range")
+    promoted_sequence = promoted.get("sequence")
+    if not _is_uint64_positive(promoted_sequence) or promoted_sequence <= source_sequence:
         raise Refusal("the promoted catalog's sequence does not follow its source's")
+    source_malformed = supported_models.model_errors(source.get("models"))
+    if source_malformed:
+        raise Refusal("the source catalog: " + "; ".join(source_malformed))
+    check_catalog_models(
+        source["models"],
+        context="source",
+        allow_minimum_installer_version=(source["schemaVersion"] >= SCHEMA_5),
+    )
     check_promoted_models(source, promoted, channel)
+    check_catalog_models(
+        promoted["models"],
+        context="promoted",
+        allow_minimum_installer_version=(
+            type(promoted.get("schemaVersion")) is int and promoted["schemaVersion"] >= SCHEMA_5
+        ),
+    )
     if promoted.get("channel") != channel:
         raise Refusal(f"the promoted catalog is for {promoted.get('channel')!r}, not the {channel} it is published to")
 
     declared = source.get("channel")
+    if type(source.get("schemaVersion")) is int and source["schemaVersion"] >= SCHEMA_5 and declared is None:
+        raise Refusal(f"a schema {source['schemaVersion']} source catalog must declare its channel")
     if declared is not None:
         if declared not in CHANNEL_ORDER:
             raise Refusal(f"the source catalog names an unknown channel {declared!r}")
@@ -799,7 +1162,12 @@ def check_promotion_mode(channel: str, real: bool, confirm: str | None, source_s
 
 class HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, new_url):
-        if urllib.parse.urlsplit(new_url).scheme != "https":
+        try:
+            parsed = urllib.parse.urlsplit(new_url)
+            _ = parsed.port
+        except ValueError:
+            raise Refusal(f"refusing a redirect to a malformed URL: {new_url}") from None
+        if parsed.scheme != "https":
             raise Refusal(f"refusing a redirect to a non-https URL: {new_url}")
         return super().redirect_request(request, fp, code, message, headers, new_url)
 
@@ -978,7 +1346,13 @@ def fingerprint(public_key: bytes) -> str:
     return "sha256:" + hashlib.sha256(public_key).hexdigest()
 
 
-def make_envelope(catalog: Path, signature: Path, output: Path, trust_root: Path) -> None:
+def make_envelope(
+    catalog: Path,
+    signature: Path,
+    output: Path,
+    trust_root: Path,
+    tombstone: bool = False,
+) -> None:
     """The channel envelope, through the one tool that defines it. Its own
     signature check runs this script's `verify`, the portable equivalent of
     `catalog-signing.swift verify`."""
@@ -988,11 +1362,13 @@ def make_envelope(catalog: Path, signature: Path, output: Path, trust_root: Path
     environment = {key: value for key, value in os.environ.items() if not key.startswith("CATALOG_SIGNING")}
     environment["OMARCHY_TRUST_ROOT"] = str(trust_root)
     environment["OMARCHY_CATALOG_SIGNING_TOOL"] = " ".join(tool)
-    result = subprocess.run(
-        ["bash", str(PUBLISH_CHANNELS), "envelope", "--catalog", str(catalog),
-         "--signature", str(signature), "--output", str(output)],
-        capture_output=True, text=True, env=environment,
-    )
+    command = [
+        "bash", str(PUBLISH_CHANNELS), "envelope", "--catalog", str(catalog),
+        "--signature", str(signature), "--output", str(output),
+    ]
+    if tombstone:
+        command.append("--tombstone")
+    result = subprocess.run(command, capture_output=True, text=True, env=environment)
     if result.returncode != 0:
         raise Refusal(f"publish-channels envelope failed: {result.stderr.strip()}")
 
@@ -1024,10 +1400,10 @@ def verify_envelope(data: bytes, trust_root: bytes, openssl: str | None = None) 
         document = supported_models.read_json(catalog)
     except ValueError as error:
         raise Refusal(f"the signed catalog is not JSON: {error}") from None
-    if not isinstance(document, dict) or document.get("schemaVersion") != SCHEMA_VERSION:
-        raise Refusal("the signed catalog is not a schema 4 catalog")
-    if not isinstance(document.get("sequence"), int) or document["sequence"] <= 0:
-        raise Refusal("the signed catalog has no positive sequence")
+    if not isinstance(document, dict) or not _is_supported_schema(document.get("schemaVersion")):
+        raise Refusal("the signed catalog is not a schema 4 or 5 catalog")
+    if not _is_uint64_positive(document.get("sequence")):
+        raise Refusal("the signed catalog has no positive sequence within uint64 range")
     return document
 
 
@@ -1159,7 +1535,11 @@ class R2CatalogHost:
     these keys (only images, engines and apps are immutable)."""
 
     def __init__(self, endpoint: r2_s3.Endpoint, base: str):
-        parsed = urllib.parse.urlsplit(base)
+        try:
+            parsed = urllib.parse.urlsplit(base)
+            _ = parsed.port
+        except ValueError:
+            raise Refusal(f"invalid catalog base: {base}") from None
         if parsed.scheme != "https" or not parsed.hostname or parsed.query or not parsed.path.strip("/"):
             raise Refusal(f"invalid catalog base: {base}")
         self.endpoint = endpoint
@@ -1271,11 +1651,22 @@ def command_prepare(arguments) -> None:
     installer = load_json(arguments.installer, "installer")
     sequence = None
     if arguments.sequence:
-        if not re.fullmatch(r"[1-9][0-9]*", arguments.sequence):
-            raise Refusal(f"--sequence must be a positive integer, not {arguments.sequence!r}")
+        if len(arguments.sequence) > 20 or not re.fullmatch(r"[1-9][0-9]*\Z", arguments.sequence):
+            raise Refusal(f"--sequence must be a positive integer within uint64 range, not {arguments.sequence!r}")
         sequence = int(arguments.sequence)
+        if not _is_uint64_positive(sequence):
+            raise Refusal(f"--sequence must be a positive integer within uint64 range, not {arguments.sequence!r}")
     catalog = build_catalog(
-        channel, arguments.image, payload, engine, metadata, evidence, installer, now, sequence=sequence
+        channel,
+        arguments.image,
+        payload,
+        engine,
+        metadata,
+        evidence,
+        installer,
+        now,
+        sequence=sequence,
+        schema_version=arguments.schema,
     )
     if arguments.verify_remote:
         verify_remote_artifact(check_artifact(payload, "payload", True), "payload")
@@ -1339,9 +1730,12 @@ def command_sign(arguments) -> None:
     if not isinstance(document, dict) or document.get("channel") != channel:
         declared = document.get("channel") if isinstance(document, dict) else None
         raise Refusal(f"{catalog_path.name} says it is for {declared!r}")
-    errors = supported_models.catalog_errors(document, channel)
-    if errors:
-        raise Refusal(f"{catalog_path.name} is not what {channel} offers: " + "; ".join(errors))
+    if getattr(arguments, "tombstone", False):
+        validate_tombstone_catalog(document, channel)
+    else:
+        errors = supported_models.catalog_errors(document, channel)
+        if errors:
+            raise Refusal(f"{catalog_path.name} is not what {channel} offers: " + "; ".join(errors))
     signature = openssl_sign(openssl, seed, catalog_path)
     del seed
     if not openssl_verify(openssl, trust_root, catalog, signature):
@@ -1350,7 +1744,13 @@ def command_sign(arguments) -> None:
     signature_path = arguments.out / f"catalog-{channel}.json.sig"
     signature_path.write_bytes(signature)
     envelope = arguments.out / f"catalog-{channel}.signed.json"
-    make_envelope(catalog_path, signature_path, envelope, arguments.trust_root)
+    make_envelope(
+        catalog_path,
+        signature_path,
+        envelope,
+        arguments.trust_root,
+        tombstone=getattr(arguments, "tombstone", False),
+    )
     signed, _ = decode_envelope(envelope.read_bytes())
     if signed != catalog:
         raise Refusal("the envelope does not carry the catalog that was signed")
@@ -1400,7 +1800,7 @@ def command_promote(arguments) -> None:
     check_repository()
     source_channel, channel = check_promotion_channels(arguments.source, arguments.channel)
     expected = arguments.source_sha256 or None
-    if expected is not None and not SHA256.match(expected):
+    if expected is not None and not SHA256.fullmatch(expected):
         raise Refusal("--source-sha256 must be 64 lowercase hex digits")
     check_promotion_mode(channel, arguments.real, arguments.confirm, expected)
     now = (
@@ -1459,8 +1859,7 @@ def command_check_promotion(arguments) -> None:
         if source_sha256 != arguments.source_sha256:
             raise Refusal(f"the source catalog is sha256 {source_sha256}, not the pinned {arguments.source_sha256}")
     check_promotion_source(source)
-    if source.get("channel") not in (None, source_channel):
-        raise Refusal(f"the {source_channel} catalog is signed for {source['channel']!r}")
+    _check_source_channel(source, source_channel)
     promoted = load_json(arguments.catalog, "catalog")
     check_same_pins(source, promoted, channel)
     promotion_artifacts(promoted)
@@ -1503,9 +1902,12 @@ def command_publish(arguments) -> None:
     document = verify_envelope(data, trust_root, openssl)
     if document.get("channel") != channel:
         raise Refusal(f"the catalog is signed for {document.get('channel')!r}, not the {channel} it would be published to")
-    errors = supported_models.catalog_errors(document, channel)
-    if errors:
-        raise Refusal(f"{channel} may not serve this catalog: " + "; ".join(errors))
+    if getattr(arguments, "tombstone", False):
+        validate_tombstone_catalog(document, channel)
+    else:
+        errors = supported_models.catalog_errors(document, channel)
+        if errors:
+            raise Refusal(f"{channel} may not serve this catalog: " + "; ".join(errors))
     # Every host is checked before any is written, so a refusal on the
     # second never leaves the first ahead.
     pending = []
@@ -1524,6 +1926,76 @@ def command_publish(arguments) -> None:
         read_back(host, channel, data)
         print(f"published={host.describe(channel)}")
         print(f"sequence={document['sequence']} (was {live})")
+
+
+def command_tombstone(arguments) -> None:
+    check_repository()
+    channel = check_signed_channel(arguments.channel)
+    source_channel = (
+        check_signed_channel(arguments.source_channel)
+        if arguments.source_channel
+        else channel
+    )
+    expected = arguments.source_sha256 or None
+    if expected is not None and not SHA256.fullmatch(expected):
+        raise Refusal("--source-sha256 must be 64 lowercase hex digits")
+    now = (
+        datetime.datetime.strptime(arguments.now, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        if arguments.now
+        else datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    )
+    installer = load_json(arguments.installer, "installer")
+    openssl = find_openssl()
+    trust_root = read_trust_root(arguments.trust_root)
+    if arguments.source_envelope is not None:
+        source_path = arguments.source_envelope
+        if not source_path.is_file() or source_path.is_symlink():
+            raise Refusal(f"missing or unsafe source envelope: {source_path}")
+        envelope_bytes = source_path.read_bytes()
+        source = verify_envelope(envelope_bytes, trust_root, openssl)
+        source_bytes, _ = decode_envelope(envelope_bytes)
+        source_description = str(source_path)
+    else:
+        host = catalog_host(arguments.host)
+        _, source_bytes, source = read_source(host, source_channel, trust_root, openssl)
+        source_description = host.describe(source_channel)
+    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+    if expected is not None and source_sha256 != expected:
+        raise Refusal(f"the source {source_channel} catalog is sha256 {source_sha256}, not the pinned {expected}")
+    sequence = None
+    if arguments.sequence:
+        if len(arguments.sequence) > 20 or not re.fullmatch(r"[1-9][0-9]*\Z", arguments.sequence):
+            raise Refusal(f"--sequence must be a positive integer within uint64 range, not {arguments.sequence!r}")
+        sequence = int(arguments.sequence)
+        if not _is_uint64_positive(sequence):
+            raise Refusal(f"--sequence must be a positive integer within uint64 range, not {arguments.sequence!r}")
+    tombstone = build_tombstone_catalog(
+        source,
+        channel,
+        installer,
+        now,
+        source_channel=source_channel,
+        sequence=sequence,
+    )
+    if arguments.verify_remote:
+        verify_remote_installer(tombstone["installer"])
+    if arguments.check_live:
+        live = live_sequence(catalog_host(arguments.host), channel, trust_root, openssl)
+        if tombstone["sequence"] <= live:
+            raise Refusal(f"sequence {tombstone['sequence']} does not follow the published {channel} {live}")
+    data = catalog_bytes(tombstone)
+    arguments.out.mkdir(parents=True, exist_ok=True)
+    output = arguments.out / f"catalog-{channel}.json"
+    output.write_bytes(data)
+    print(f"source={source_description}")
+    print(f"source_catalog_sha256={source_sha256}")
+    print(f"catalog={output}")
+    print(f"catalog_sha256={hashlib.sha256(data).hexdigest()}")
+    print(f"schema_version={tombstone['schemaVersion']}")
+    print(f"channel={tombstone['channel']}")
+    print(f"sequence={tombstone['sequence']}")
+    print(f"minimum_version={tombstone['installer']['minimumVersion']}")
+    print(f"models={len(tombstone['models'])}")
 
 
 def command_public_key(arguments) -> None:
@@ -1551,7 +2023,28 @@ def parse_arguments(argv: list[str]):
     prepare.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
     prepare.add_argument("--now", help="YYYY-MM-DDTHH:MM:SSZ (tests only)")
     prepare.add_argument("--sequence", default="", help="Optional UTC unix timestamp sequence bound to build order")
+    prepare.add_argument(
+        "--schema",
+        type=int,
+        default=SCHEMA_VERSION,
+        choices=SUPPORTED_SCHEMA_VERSIONS,
+        help="Catalog schema version to emit (default: 4)",
+    )
     prepare.add_argument("--out", type=Path, required=True)
+
+    tombstone = commands.add_parser("tombstone")
+    tombstone.add_argument("--channel", required=True)
+    tombstone.add_argument("--installer", type=Path, required=True)
+    tombstone.add_argument("--source-envelope", type=Path)
+    tombstone.add_argument("--source-channel", default="")
+    tombstone.add_argument("--source-sha256", default="")
+    tombstone.add_argument("--verify-remote", action="store_true")
+    tombstone.add_argument("--check-live", action="store_true")
+    tombstone.add_argument("--host", default="github-release")
+    tombstone.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
+    tombstone.add_argument("--now", help="YYYY-MM-DDTHH:MM:SSZ (tests only)")
+    tombstone.add_argument("--sequence", default="", help="Optional UTC unix timestamp sequence")
+    tombstone.add_argument("--out", type=Path, required=True)
 
     promote = commands.add_parser("promote")
     promote.add_argument("--channel", required=True)
@@ -1590,6 +2083,8 @@ def parse_arguments(argv: list[str]):
         if name == "sign":
             command.add_argument("--catalog", type=Path, required=True)
             command.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
+            command.add_argument("--tombstone", action="store_true",
+                                 help="Sign a Schema-4 stopgap tombstone preserving a subset of valid models")
             command.add_argument("--out", type=Path, required=True)
         else:
             command.add_argument("--output", type=Path, required=True)
@@ -1609,6 +2104,8 @@ def parse_arguments(argv: list[str]):
     publish.add_argument("--envelope", type=Path, required=True)
     publish.add_argument("--host", required=True)
     publish.add_argument("--trust-root", type=Path, default=DEFAULT_TRUST_ROOT)
+    publish.add_argument("--tombstone", action="store_true",
+                         help="Publish a Schema-4 stopgap tombstone preserving a subset of valid models")
     return parser.parse_args(argv)
 
 
@@ -1624,6 +2121,7 @@ def main(argv: list[str]) -> int:
         "verify": command_verify,
         "verify-envelope": command_verify_envelope,
         "publish": command_publish,
+        "tombstone": command_tombstone,
         "public-key": command_public_key,
     }[arguments.command]
     try:

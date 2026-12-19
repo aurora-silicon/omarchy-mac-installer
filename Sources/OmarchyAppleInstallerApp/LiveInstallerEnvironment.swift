@@ -13,6 +13,8 @@ import OmarchyInstallerUXCore
 final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable {
   private let lock = NSLock()
   private var hostInspection: AppleSiliconHostInspection?
+  private var storageTopology: StorageTopology?
+  private var storageInstallRecognition: StorageInstallRecognition?
   private var engineInspection: ValidatedEngineTranscript?
   private var engineInspectionTranscript: Data?
   private var engineInspectionFailure: String?
@@ -96,7 +98,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   // MARK: Inspection
 
   func inspect() async throws -> HostDisplay {
-    let gate = HostInspectionGate(
+    final class CapturedInspectionState: @unchecked Sendable {
+      private let lock = NSLock()
+      private var topology: StorageTopology?
+      private var recognition: StorageInstallRecognition?
+      func store(topology: StorageTopology) { lock.withLock { self.topology = topology } }
+      func store(recognition: StorageInstallRecognition) {
+        lock.withLock { self.recognition = recognition }
+      }
+      func load() -> (StorageTopology?, StorageInstallRecognition?) {
+        lock.withLock { (topology, recognition) }
+      }
+    }
+    let capturedState = CapturedInspectionState()
+    let gate = HostInspectionGate.native(
       observeHelperWork: {
         await StartupHelperWorkProbe(submitter: InstallerHelperSetup.submitter).observeWork()
       },
@@ -105,31 +120,33 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           ActiveAPFSResizeDetector().detect()
         }.value
       },
-      inspectHost: {
-        try await Task.detached(priority: .userInitiated) {
-          try AppleSiliconHostInspector().inspect()
-        }.value
+      onTopologyCaptured: { topology in
+        capturedState.store(topology: topology)
       },
-      inspectTrappedTopology: { host in
-        await Task.detached(priority: .userInitiated) {
-          AppleSiliconHostInspector().trappedTopology(
-            physicalStoreIdentifier: host.storage.physicalStoreIdentifier
-          )
-        }.value
+      onRecognitionCaptured: { recognition in
+        capturedState.store(recognition: recognition)
       },
-      inspectEngine: { _ in
-        let inspection = try await EngineInspectionRunner().inspect()
+      fallbackInspectEngine: { _ in
+        let result = try await EngineInspectionRunner().inspect()
         return HostInspectionGate.EngineInspectionOutput(
-          validated: inspection.validated,
-          transcript: inspection.transcript
+          validated: result.validated,
+          transcript: result.transcript
         )
       }
     )
 
-    let outcome = try await gate.run(
-      engineUnavailableMessage: PlainLanguage.engineUnavailable,
-      engineIdentityMismatchMessage: PlainLanguage.engineIdentityMismatch
-    )
+    let outcome: HostInspectionGateOutcome
+    do {
+      outcome = try await gate.run(
+        engineUnavailableMessage: PlainLanguage.engineUnavailable,
+        engineIdentityMismatchMessage: PlainLanguage.engineIdentityMismatch
+      )
+    } catch {
+      if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
+        throw EngineXPCSubmissionError.engineFailed(notice)
+      }
+      throw error
+    }
 
     switch outcome {
     case .activeWork(let helperWorking, let activeResize):
@@ -164,7 +181,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     case .trappedContainer(let host, let topology, _, let canRecoverViaRemoval):
-      resetInspectionState(host: host)
+      let (probedTopology, capturedRecognition) = capturedState.load()
+      resetInspectionState(
+        host: host,
+        topology: probedTopology,
+        recognition: capturedRecognition
+      )
       let chipAndFreeSpace =
         "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
       let displayTopology: TrappedContainerTopology
@@ -204,8 +226,12 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     case .inspected(let host, let engine, let transcript, let engineFailure):
+      let (probedTopology, capturedRecognition) = capturedState.load()
+      let effectiveRecognition = capturedRecognition ?? probedTopology?.recognizeForInstall()
       resetInspectionState(
         host: host,
+        topology: probedTopology,
+        recognition: effectiveRecognition,
         engine: engine,
         transcript: transcript,
         engineFailure: engineFailure
@@ -222,19 +248,24 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       }
 
       return display(
-        host: host, engine: engine, engineFailure: engineFailure,
+        host: host, topology: probedTopology, recognition: effectiveRecognition,
+        engine: engine, engineFailure: engineFailure,
         unsupportedModel: unsupportedModel)
     }
   }
 
   private func resetInspectionState(
     host: AppleSiliconHostInspection? = nil,
+    topology: StorageTopology? = nil,
+    recognition: StorageInstallRecognition? = nil,
     engine: ValidatedEngineTranscript? = nil,
     transcript: Data? = nil,
     engineFailure: String? = nil
   ) {
     lock.withLock {
       hostInspection = host
+      storageTopology = topology
+      storageInstallRecognition = recognition
       engineInspection = engine
       engineInspectionTranscript = transcript
       engineInspectionFailure = engineFailure
@@ -302,6 +333,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     } catch {
       return everyChannelFailed(error)
     }
+    let installerVersion = InstallerVersion.current()
+    let installerVersionPolicy = buildProfile.installerVersionPolicy()
     return await withTaskGroup(
       of: (ReleaseChannel, ReleaseChannelAvailability).self
     ) { group in
@@ -323,7 +356,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               channel: channel,
               deviceIdentifier: deviceIdentifier,
               validationTime: Date(),
-              previouslyAcceptedCatalog: previouslyAccepted
+              previouslyAcceptedCatalog: previouslyAccepted,
+              installerVersion: installerVersion,
+              installerVersionPolicy: installerVersionPolicy
             )
           )
         }
@@ -378,6 +413,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           validationTime: validationTime,
           previouslyAcceptedCatalog: previouslyAcceptedCatalog,
           installerVersion: InstallerVersion.current(),
+          installerVersionPolicy: buildProfile.installerVersionPolicy(),
           stagingDirectory: workspace.staging
         ),
         progress: { event in
@@ -400,13 +436,24 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       AssetProgressUpdate(stage: .inspectingEngine, rows: collector.rows())
     )
 
-    // Sampled before the engine reads free space, so a download that moves on
-    // during inspection only makes the reserve more cautious.
+    // Sampled before native storage inspection reads free space, so a download
+    // that moves on during inspection only makes the reserve more cautious.
     let payloadBytesOnDisk = prefetch.bytesOnDisk(for: release.assets.payload)
     let planningReserve = release.assets.planningReserveBytes(
       payloadBytesOnDisk: payloadBytesOnDisk)
+    let freshTopology: StorageTopology
+    do {
+      freshTopology = try await Task.detached(priority: .userInitiated) {
+        try StorageTopologyProbe().probe()
+      }.value
+    } catch {
+      if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
+        throw EngineXPCSubmissionError.engineFailed(notice)
+      }
+      throw error
+    }
     let freshHost = try await Task.detached(priority: .userInitiated) {
-      try AppleSiliconHostInspector().inspect()
+      try AppleSiliconHostInspector().inspect(using: freshTopology)
     }.value
     guard freshHost.identity == host.identity else { throw InstallerAppError.hostChanged }
     if freshHost.storage.trappedContainerBytes > 0 {
@@ -415,13 +462,108 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         containerCeilingBytes: freshHost.storage.containerCeilingBytes
       )
     }
-    let stagedEngine = release.assets.engine
-    let archive = try PinnedAsahiEngineArchive(
-      fileURL: stagedEngine.fileURL,
-      expectedDigest: stagedEngine.artifact.expectedDigest,
-      expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
-    )
-    let signedInspection = try await EngineInspectionRunner().inspect(archive)
+    let signedInspection: EngineInspectionResult
+    let planCoordinator: InstallerPlanPreparationCoordinator
+    let effectiveRecognition: StorageInstallRecognition
+    let activeTopology: StorageTopology
+    if release.assets.repairManifest != nil {
+      let stagedEngine = release.assets.engine
+      let archive = try PinnedAsahiEngineArchive(
+        fileURL: stagedEngine.fileURL,
+        expectedDigest: stagedEngine.artifact.expectedDigest,
+        expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
+      )
+      signedInspection = try await EngineInspectionRunner().inspect(archive)
+      planCoordinator = InstallerPlanPreparationCoordinator(
+        planner: PinnedAsahiEngineExecutor()
+      )
+      effectiveRecognition = freshTopology.recognizeForInstall()
+      activeTopology = freshTopology
+    } else {
+      let firmware = try await Task.detached(priority: .userInitiated) {
+        try IOKitHostFirmwareReader().read()
+      }.value
+      let metadata = try InstallerPayloadMetadata.load(from: release.assets.metadata.fileURL)
+      let signedHardwareProfile = release.assets.resolvedHardwareProfile
+      let topologyRecognition = freshTopology.recognizeForInstall(osLabel: metadata.defaultOSName)
+      let refusalTargets = Self.existingInstalls(
+        in: nil,
+        recognition: topologyRecognition,
+        includeIncompleteRemnants: true
+      )
+      if !refusalTargets.isEmpty {
+        return .existingInstallChoice(refusalTargets)
+      }
+      do {
+        signedInspection = try EngineInspectionRunner().inspectNative(
+          topology: freshTopology,
+          firmware: firmware,
+          metadata: metadata,
+          signedHardwareProfile: signedHardwareProfile,
+          requireFirmwareEligibility: true
+        )
+        planCoordinator = InstallerPlanPreparationCoordinator(
+          nativePlanner: NativeInstallPlanner(signedHardwareProfile: signedHardwareProfile)
+        )
+        effectiveRecognition = signedInspection.recognition ?? topologyRecognition
+        activeTopology = freshTopology
+      } catch NativePlanningError.unverifiedUnmountedOSContainer {
+        // Explicit fallback to the staged catalog Python engine ONLY when an
+        // unmounted non-booted APFS OS container requires root/mount inspection
+        // in `osenum.py`, and ONLY when all inventory-affecting metadata fields
+        // match bundled `installer_data.json` so Python `inspect` cannot drift
+        // from execution's `layout_digest`.
+        do {
+          try Self.validatePythonFallbackMetadataParity(
+            firmware: firmware,
+            stagedMetadata: metadata,
+            signedHardwareProfile: signedHardwareProfile
+          )
+          let stagedEngine = release.assets.engine
+          let archive = try PinnedAsahiEngineArchive(
+            fileURL: stagedEngine.fileURL,
+            expectedDigest: stagedEngine.artifact.expectedDigest,
+            expectedSizeBytes: stagedEngine.artifact.expectedSizeBytes
+          )
+          signedInspection = try await EngineInspectionRunner().inspect(archive)
+          // Re-probe immediately after Python fallback mounted secondary OS
+          // volumes: if any volume is now root-only (`EACCES`/`EPERM`) or still
+          // unverified, fail closed so unprivileged `PermissionError` inside
+          // Python cannot produce a drifting `layout_digest`.
+          let postFallbackTopology = try await Task.detached(priority: .userInitiated) {
+            try StorageTopologyProbe().probe()
+          }.value
+          try NativeInstallPlanner.validatePostFallbackTopology(
+            postFallbackTopology,
+            inventory: signedInspection.validated.inventory
+          )
+          activeTopology = postFallbackTopology
+          planCoordinator = InstallerPlanPreparationCoordinator(
+            planner: PinnedAsahiEngineExecutor()
+          )
+          effectiveRecognition = postFallbackTopology.recognizeForInstall(
+            osLabel: metadata.defaultOSName
+          )
+        } catch {
+          if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
+            throw EngineXPCSubmissionError.engineFailed(notice)
+          }
+          throw error
+        }
+      } catch NativePlanningError.trappedMacOSContainer(let partition, let ceiling) {
+        throw InstallerPlanPreparationError.trappedMacOSContainer(
+          partitionSizeBytes: partition,
+          containerCeilingBytes: ceiling
+        )
+      } catch NativePlanningError.unsupportedDevice(let identifier) {
+        throw InstallerPlanPreparationError.unsupportedDevice(identifier)
+      } catch {
+        if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
+          throw EngineXPCSubmissionError.engineFailed(notice)
+        }
+        throw error
+      }
+    }
     guard
       signedInspection.validated.deviceIdentifier
         == host.identity.deviceIdentifier,
@@ -435,27 +577,45 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
     progress(AssetProgressUpdate(stage: .planning, rows: collector.rows()))
 
-    // Existing installs are never replaced or joined: report them and let
-    // the session refuse.
-    let existing = Self.existingInstalls(in: signedInspection.validated)
+    // Existing installs and incomplete Omarchy remnants are never replaced or
+    // joined: report them and let the session refuse with Remove Omarchy guidance.
+    let existing = Self.existingInstalls(
+      in: signedInspection.validated,
+      recognition: effectiveRecognition,
+      includeIncompleteRemnants: true
+    )
     if !existing.isEmpty {
       return .existingInstallChoice(existing)
+    }
+    let noGuardFloors: [String: UInt64]
+    do {
+      noGuardFloors = try NativeInstallPlanner().perContainerNoGuardAdditionalFloors(
+        for: activeTopology,
+        inventory: inventory
+      )
+    } catch {
+      if let notice = NativeInstallPlanner.engineFailureNotice(for: error) {
+        throw EngineXPCSubmissionError.engineFailed(notice)
+      }
+      throw error
     }
     let recommendation = try InstallerAllocationRecommendation(
       inventory: inventory,
       targetBytes: omarchyBytes ?? InstallerAllocationRecommendation.balancedTargetBytes,
       reservedBytes: planningReserve,
+      additionalMinimumContainerBytesBySource: noGuardFloors,
       snapshotConstraint: {
-        APFSSnapshotInspector().constraint(in: host.storage)
+        APFSSnapshotInspector().constraint(in: activeTopology)
       }
     )
     let candidate = recommendation.candidate
     let requestedLengthBytes = recommendation.requestedLengthBytes
 
-    let prepared = try await InstallerPlanPreparationCoordinator()
+    let prepared =
+      try await planCoordinator
       .prepareExecution(
         InstallerPlanPreparationRequest(
-          host: host,
+          host: freshHost,
           release: release,
           configuration: configuration,
           inspectionTranscript: signedInspection.transcript,
@@ -468,6 +628,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
 
     lock.withLock {
+      storageTopology = activeTopology
+      storageInstallRecognition = effectiveRecognition
       preparedPlan = prepared
       planReview = prepared.review
       releaseConfiguration = configuration
@@ -629,6 +791,34 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     encryptLinuxDisk: Bool,
     journal: @escaping @Sendable (Data) -> Void
   ) async throws -> CompletionDisplay {
+    try await runExecution(
+      operation: operation,
+      authorization: authorization,
+      encryptLinuxDisk: encryptLinuxDisk,
+      onChunk: { chunk, _ in journal(chunk) }
+    )
+  }
+
+  func execute(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    journalUpdate: @escaping @Sendable (LiveInstallJournalUpdate) -> Void
+  ) async throws -> CompletionDisplay {
+    try await runExecution(
+      operation: operation,
+      authorization: authorization,
+      encryptLinuxDisk: encryptLinuxDisk,
+      onChunk: { _, update in journalUpdate(update) }
+    )
+  }
+
+  private func runExecution(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    onChunk: @escaping @Sendable (Data, LiveInstallJournalUpdate) -> Void
+  ) async throws -> CompletionDisplay {
     guard buildProfile.allowsEncryption || !encryptLinuxDisk else {
       throw InstallerPreSubmissionFailure(
         NSError(
@@ -660,11 +850,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       throw InstallerPreSubmissionFailure(error)
     }
 
+    // Verify OpenDirectory credentials AND live APFS VolumeOwner + Preboot
+    // `AdminUserRecoveryInfo.plist` authorization before sending the handoff
+    // to the privileged helper, preserving Apple's distinction between local
+    // `admin` membership and APFS volume ownership.
+    try await Task.detached(priority: .userInitiated) {
+      try Self.authorizeMachineOwner(authorization, operation: operation)
+    }.value
+
     let coordinator = InstallerExecutionCoordinator()
-    let shrinkTracker = LiveInstallShrinkTracker()
+    let journalStream = LiveInstallJournalStream()
     let trackedJournal: @Sendable (Data) -> Void = { chunk in
-      shrinkTracker.consume(chunk)
-      journal(chunk)
+      let update = journalStream.consume(chunk)
+      onChunk(chunk, update)
     }
     let progress: InstallerExecutionProgress
     do {
@@ -706,17 +904,43 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       )
       if operation == .install {
         let elapsed = ProcessInfo.processInfo.systemUptime - executionStarted
-        let nonShrinkSeconds = max(0, elapsed - shrinkTracker.totalShrinkSeconds)
+        let nonShrinkSeconds = max(0, elapsed - journalStream.totalShrinkSeconds)
         InstallationTimingHistory.recordCompleted(seconds: nonShrinkSeconds)
       }
     }
     return Self.completionDisplay(progress, installConf: installConf)
   }
 
+  static func authorizeMachineOwner(
+    _ authorization: MachineOwnerAuthorization,
+    operation: InstallOperationKind,
+    authorizer: OwnerIdentityAuthorizer = OwnerIdentityAuthorizer()
+  ) throws {
+    let identityOperation: OwnerIdentityOperation =
+      operation == .retryRecoveryAuthorization
+      ? .liveRecoveryBootstrap()
+      : .liveInstallExecution()
+    do {
+      _ = try authorizer.authorize(authorization, for: identityOperation)
+    } catch let error as OwnerIdentityError {
+      switch error {
+      case .credentialsRejected, .invalidUsername, .absentFromPrebootAdminMetadata,
+        .notAPFSVolumeOwner:
+        throw EngineXPCSubmissionError.machineOwnerCredentialsRejected
+      default:
+        throw InstallerPreSubmissionFailure(error)
+      }
+    } catch {
+      throw InstallerPreSubmissionFailure(error)
+    }
+  }
+
   // MARK: Display mapping
 
   private func display(
     host: AppleSiliconHostInspection,
+    topology: StorageTopology?,
+    recognition: StorageInstallRecognition?,
     engine: ValidatedEngineTranscript?,
     engineFailure: String?,
     unsupportedModel: UnsupportedModelDisplay?
@@ -728,20 +952,35 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       blocked = false
     }
 
-    let existing = Self.existingInstalls(in: engine)
-    let space = existing.isEmpty ? Self.spaceCheck(engine: engine, host: host) : nil
+    let effectiveRecognition = recognition ?? topology?.recognizeForInstall()
+    let existing = Self.existingInstalls(in: engine, recognition: effectiveRecognition)
+    let incompleteReason =
+      existing.isEmpty ? Self.incompleteInstallBlockingReason(for: effectiveRecognition) : nil
+    let space =
+      existing.isEmpty && incompleteReason == nil
+      ? Self.spaceCheck(engine: engine, host: host, topology: topology) : nil
     let chipAndFreeSpace =
       "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
     var chipAndSpace = chipAndFreeSpace
     if case .fits(let maximumBytes) = space {
       chipAndSpace += " · up to \(PlainLanguage.bytes(maximumBytes)) for Omarchy"
     }
+    let metricsBlockingReason: String?
+    if case .metricsInvalid(let detail) = space {
+      metricsBlockingReason = detail
+    } else {
+      metricsBlockingReason = nil
+    }
 
     return HostDisplay(
       chipAndSpace: chipAndSpace,
       chipAndFreeSpace: chipAndFreeSpace,
-      supported: !blocked && engine?.support == .supported,
-      blockingReason: blockingReason(host: host, engineFailure: engineFailure),
+      supported: !blocked && incompleteReason == nil && metricsBlockingReason == nil
+        && engine?.support == .supported,
+      blockingReason: blockingReason(
+        host: host,
+        engineFailure: engineFailure ?? incompleteReason ?? metricsBlockingReason
+      ),
       existingInstalls: existing,
       spaceShortfall: space?.shortfall,
       unsupportedModel: unsupportedModel,
@@ -750,9 +989,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     )
   }
 
-  private enum SpaceCheck {
+  enum SpaceCheck: Equatable {
     case fits(maximumBytes: UInt64)
     case shortfall(InstallerAllocationRecommendationError)
+    case metricsInvalid(String)
 
     var shortfall: InstallerAllocationRecommendationError? {
       if case .shortfall(let error) = self { error } else { nil }
@@ -761,45 +1001,214 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
 
   /// Runs the allocation recommendation on the bundled engine's inventory, so
   /// a disk that cannot hold Omarchy is reported before the catalog is fetched
-  /// or the release downloaded. The handoff reserve is not known yet, so this
-  /// can only be more generous than the check after the download.
-  private static func spaceCheck(
+  /// or the release downloaded. Applies per-container `MinimumSizeNoGuard`
+  /// floors when `topology` is available. The handoff reserve is not known yet,
+  /// so this can only be more generous than the check after the download.
+  static func spaceCheck(
     engine: ValidatedEngineTranscript?,
-    host: AppleSiliconHostInspection
+    host: AppleSiliconHostInspection,
+    topology: StorageTopology?
   ) -> SpaceCheck? {
     guard engine?.support == .supported, let inventory = engine?.inventory else {
       return nil
     }
     do {
+      let noGuardFloors =
+        try topology.map {
+          try NativeInstallPlanner().perContainerNoGuardAdditionalFloors(
+            for: $0,
+            inventory: inventory
+          )
+        } ?? [:]
       let recommendation = try InstallerAllocationRecommendation(
         inventory: inventory,
-        snapshotConstraint: { APFSSnapshotInspector().constraint(in: host.storage) }
+        additionalMinimumContainerBytesBySource: noGuardFloors,
+        snapshotConstraint: {
+          if let topology {
+            return APFSSnapshotInspector().constraint(in: topology)
+          }
+          return APFSSnapshotInspector().constraint(in: host.storage)
+        }
       )
       return .fits(maximumBytes: recommendation.maximumBytes)
     } catch let error as InstallerAllocationRecommendationError {
       return .shortfall(error)
+    } catch let error as NativePlanningError {
+      if case .inconsistentResizeMetrics(let detail) = error {
+        return .metricsInvalid("macOS storage resize metrics couldn’t be verified (\(detail)).")
+      }
+      return nil
     } catch {
       return nil
     }
   }
 
-  /// Existing Omarchy installs the bundled engine's inventory reports as
-  /// replace candidates. Read at the welcome stage, so the installer can
-  /// refuse before it fetches the catalog or downloads anything.
-  static func existingInstalls(
-    in engine: ValidatedEngineTranscript?
-  ) -> [ExistingInstallDisplay] {
-    guard let inventory = engine?.inventory else {
-      return []
+  /// Refuses the bundled-metadata Python fallback when ANY inventory-affecting
+  /// staged metadata field (`stubSize` across compiled-staged, enriched-staged,
+  /// and compiled-bundled, `minimumOSBytes`, `recommendedOSBytes`,
+  /// `isExpandable`, `defaultOSName`) or firmware eligibility differs,
+  /// preventing `layout_digest` or candidate-eligibility drift between
+  /// unprivileged Python `inspect` and root `install`.
+  static func validatePythonFallbackMetadataParity(
+    firmware: HostFirmwareProfile,
+    stagedMetadata: InstallerPayloadMetadata,
+    firmwareCatalog: FirmwareCatalog = .current,
+    signedHardwareProfile: ResolvedBoardHardwareProfile? = nil
+  ) throws {
+    try stagedMetadata.validateDeviceQualification(deviceClass: firmware.deviceClass)
+    guard FirmwareCatalog.current.isSupported(host: firmware) else {
+      throw NativePlanningError.metadataDriftOnFallback(
+        detail: "deviceClass \(firmware.deviceClass) is not in compiled engine firmware catalog"
+      )
     }
-    return inventory.candidates
-      .filter { $0.kind == "replace" }
-      .map { existing in
-        ExistingInstallDisplay(
-          sourceIdentifier: existing.sourceIdentifier,
-          sizeDescription: PlainLanguage.bytes(existing.lengthBytes)
+    let (compiledMinver, compiledAvailable) = try FirmwareCatalog.current.availableIPSWs(
+      host: firmware,
+      supportedFirmware: stagedMetadata.supportedFirmware,
+      expert: false
+    )
+    try FirmwareCatalog.current.requireAvailable(
+      minver: compiledMinver,
+      available: compiledAvailable
+    )
+    try firmwareCatalog.validateSignedHardwareProfileCompatibility(
+      host: firmware,
+      supportedFirmware: stagedMetadata.supportedFirmware,
+      signedHardwareProfile: signedHardwareProfile,
+      compiledAvailable: compiledAvailable
+    )
+
+    let tightenedCatalog = firmwareCatalog.applying(signedHardwareProfile)
+    let bundled = InstallerPayloadMetadata.bundledDefault
+    let compiledStagedStubSize = FirmwareCatalog.current.stubSizeBytes(
+      host: firmware,
+      supportedFirmware: stagedMetadata.supportedFirmware
+    )
+    let enrichedStagedStubSize = tightenedCatalog.stubSizeBytes(
+      host: firmware,
+      supportedFirmware: stagedMetadata.supportedFirmware
+    )
+    let compiledBundledStubSize = FirmwareCatalog.current.stubSizeBytes(
+      host: firmware,
+      supportedFirmware: bundled.supportedFirmware
+    )
+    if compiledStagedStubSize != enrichedStagedStubSize {
+      throw NativePlanningError.signedProfileStubSizeDivergence(
+        compiledBytes: compiledStagedStubSize,
+        profileBytes: enrichedStagedStubSize
+      )
+    }
+    var drifts = [String]()
+    if compiledStagedStubSize != compiledBundledStubSize {
+      drifts.append("stubSize \(compiledStagedStubSize)B != \(compiledBundledStubSize)B")
+    }
+    if stagedMetadata.minimumOSBytes != bundled.minimumOSBytes {
+      drifts.append(
+        "minimumOSBytes \(stagedMetadata.minimumOSBytes)B != \(bundled.minimumOSBytes)B")
+    }
+    if stagedMetadata.recommendedOSBytes != bundled.recommendedOSBytes {
+      drifts.append(
+        "recommendedOSBytes \(stagedMetadata.recommendedOSBytes)B != \(bundled.recommendedOSBytes)B"
+      )
+    }
+    if stagedMetadata.isExpandable != bundled.isExpandable {
+      drifts.append("isExpandable \(stagedMetadata.isExpandable) != \(bundled.isExpandable)")
+    }
+    if stagedMetadata.defaultOSName != bundled.defaultOSName {
+      drifts.append("defaultOSName differs")
+    }
+    guard drifts.isEmpty else {
+      throw NativePlanningError.metadataDriftOnFallback(detail: drifts.joined(separator: ", "))
+    }
+  }
+
+  /// Existing complete Omarchy installs reported either as engine `replace`
+  /// candidates or via `StorageInstallRecognition.completeInstalls` (which also
+  /// catches complete 4-partition installs smaller than the macOS 26 6 GB stub
+  /// replacement floor). When `includeIncompleteRemnants` is true (used in
+  /// `preparePlan`), bare stubs and partial remnants also map into actionable
+  /// existing-install refusal so Screen A2 directs the owner to Remove Omarchy.
+  static func existingInstalls(
+    in engine: ValidatedEngineTranscript?,
+    recognition: StorageInstallRecognition? = nil,
+    includeIncompleteRemnants: Bool = false
+  ) -> [ExistingInstallDisplay] {
+    var result = [ExistingInstallDisplay]()
+    var seenSources = Set<String>()
+    if let inventory = engine?.inventory {
+      for existing in inventory.candidates where existing.kind == "replace" {
+        if seenSources.insert(existing.sourceIdentifier).inserted {
+          result.append(
+            ExistingInstallDisplay(
+              sourceIdentifier: existing.sourceIdentifier,
+              sizeDescription: PlainLanguage.bytes(existing.lengthBytes)
+            )
+          )
+        }
+      }
+    }
+    switch recognition {
+    case .completeInstalls(let installs):
+      for install in installs {
+        let source = install.stubPartition.identifier
+        guard seenSources.insert(source).inserted else { continue }
+        let span =
+          install.absorbedEndOffsetBytes >= install.absorbedStartOffsetBytes
+          ? install.absorbedEndOffsetBytes - install.absorbedStartOffsetBytes
+          : install.stubPartition.sizeBytes
+        result.append(
+          ExistingInstallDisplay(
+            sourceIdentifier: source,
+            sizeDescription: PlainLanguage.bytes(span)
+          )
         )
       }
+    case .bareStub(let partition, _) where includeIncompleteRemnants:
+      if seenSources.insert(partition.identifier).inserted {
+        result.append(
+          ExistingInstallDisplay(
+            sourceIdentifier: partition.identifier,
+            sizeDescription: PlainLanguage.bytes(partition.sizeBytes)
+          )
+        )
+      }
+    case .partialInstall(let partitions) where includeIncompleteRemnants:
+      let identifiers = partitions.map(\.identifier).joined(separator: ", ")
+      if !identifiers.isEmpty, seenSources.insert(identifiers).inserted {
+        let total = partitions.reduce(UInt64(0)) { sum, part in
+          let (next, overflow) = sum.addingReportingOverflow(part.sizeBytes)
+          return overflow ? UInt64.max : next
+        }
+        result.append(
+          ExistingInstallDisplay(
+            sourceIdentifier: identifiers,
+            sizeDescription: PlainLanguage.bytes(total)
+          )
+        )
+      }
+    default:
+      break
+    }
+    return result
+  }
+
+  /// Distinct Welcome-screen blocking copy for bare stubs and partial Omarchy
+  /// remnants recognized by `StorageInstallRecognition`, directing the owner to
+  /// `Installation → Remove Omarchy…` without conflating them with a complete
+  /// installed system.
+  static func incompleteInstallBlockingReason(
+    for recognition: StorageInstallRecognition?
+  ) -> String? {
+    switch recognition {
+    case .bareStub(let partition, let volumeName):
+      return
+        "An unfinished “\(volumeName)” startup container (\(partition.identifier), \(PlainLanguage.bytes(partition.sizeBytes))) was found on this Mac. Choose Installation → Remove Omarchy… from the menu bar to clean it up before starting a new installation."
+    case .partialInstall(let partitions):
+      let identifiers = partitions.map(\.identifier).joined(separator: ", ")
+      return
+        "An incomplete Omarchy installation (\(identifiers)) was found on this Mac. Choose Installation → Remove Omarchy… from the menu bar to inspect and clean it up before starting a new installation."
+    case .clean, .trappedContainer, .completeInstalls, nil:
+      return nil
+    }
   }
 
   private func blockingReason(
@@ -937,23 +1346,5 @@ private final class StagingProgressCollector: @unchecked Sendable {
 
   func rows() -> [AssetProgressRow] {
     lock.withLock { AssetProgressRow.rows(from: latest) }
-  }
-}
-
-/// Measures monotonic APFS shrink duration from the live execution journal so
-/// `InstallationTimingHistory` records only non-shrink install seconds.
-private final class LiveInstallShrinkTracker: @unchecked Sendable {
-  private let lock = NSLock()
-  private var model = LiveInstallJournalModel()
-
-  func consume(_ chunk: Data) {
-    let monotonicNow = Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime)
-    lock.withLock {
-      model.consume(chunk, at: monotonicNow)
-    }
-  }
-
-  var totalShrinkSeconds: TimeInterval {
-    lock.withLock { model.totalShrinkSeconds }
   }
 }

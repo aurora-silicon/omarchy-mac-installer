@@ -197,6 +197,7 @@
           configuration: fixture.releaseConfiguration,
           channel: .stable,
           validationTime: now,
+          installerVersion: InstallerVersion("2.5.0"),
           stagingDirectory: directory
         )
       )
@@ -271,6 +272,7 @@
           validationTime: now,
           expectedChannel: "rc",
           previouslyAcceptedCatalog: try store.load(),
+          installerVersion: InstallerVersion("2.5.0"),
           stagingDirectory: staging
         ),
         includePayload: false,
@@ -289,6 +291,7 @@
             validationTime: now,
             expectedChannel: "rc",
             previouslyAcceptedCatalog: try store.load(),
+            installerVersion: InstallerVersion("2.5.0"),
             stagingDirectory: staging
           ),
           includePayload: false,
@@ -316,6 +319,7 @@
             validationTime: now,
             expectedChannel: "rc",
             previouslyAcceptedCatalog: try store.load(),
+            installerVersion: InstallerVersion("2.5.0"),
             stagingDirectory: staging
           ),
           includePayload: false,
@@ -405,11 +409,9 @@
       )
     }
 
-    func testAnUnknownInstallerVersionSkipsTheCompatibilityCheck()
+    func testAnUnknownInstallerVersionFailsClosedOnStandardBuildsAndSkipsOnlyWhenOptedIn()
       async throws
     {
-      // A bare SwiftPM build has no bundle version. That must never be
-      // mistaken for an out-of-date installer.
       let fixture = try makeFixture(
         schemaVersion: 2,
         installerMinimumVersion: "9.0.0"
@@ -423,6 +425,36 @@
         assetPreparer: fixture.preparer
       )
 
+      // Default policy is .failClosed (standard production build): a nil
+      // version (e.g. a suffixed dry-run like "2.4.0-rc.1") must never bypass
+      // installer.minimumVersion.
+      await assertAssetPreparationThrows(
+        try await coordinator.prepare(
+          InstallerReleasePreparationRequest(
+            host: fixture.host,
+            configuration: fixture.releaseConfiguration,
+            channel: .stable,
+            validationTime: now,
+            installerVersion: nil,
+            stagingDirectory: directory
+          )
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? InstallerAssetPreparationError,
+          .installerVersionUnavailable(
+            minimum: InstallerVersion("9.0.0")!,
+            downloadURL: URL(
+              string: "https://downloads.example.com/installer/stable/Installer.pkg"
+            )!
+          )
+        )
+      }
+      let failedDownloads = await fixture.downloader.downloadCount
+      XCTAssertEqual(failedDownloads, 0)
+
+      // Non-standard (developer / private / unbundled SwiftPM) explicitly opts
+      // into .skipWhenUnknown.
       let result = try await coordinator.prepare(
         InstallerReleasePreparationRequest(
           host: fixture.host,
@@ -430,11 +462,236 @@
           channel: .stable,
           validationTime: now,
           installerVersion: nil,
+          installerVersionPolicy: .skipWhenUnknown,
           stagingDirectory: directory
         )
       )
 
       XCTAssertEqual(result.catalogIdentity.sequence, 30)
+    }
+
+    func testUnknownInstallerVersionFailsClosedEvenWhenCatalogOmitsInstallerBlock()
+      async throws
+    {
+      let fixture = try makeFixture(schemaVersion: 2)
+      let directory = temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let coordinator = InstallerReleaseAssetCoordinator(
+        catalogFetcher: InstallerReleaseCatalogFetcher(
+          downloader: fixture.releaseDownloader
+        ),
+        assetPreparer: fixture.preparer
+      )
+
+      await assertAssetPreparationThrows(
+        try await coordinator.prepare(
+          InstallerReleasePreparationRequest(
+            host: fixture.host,
+            configuration: fixture.releaseConfiguration,
+            channel: .stable,
+            validationTime: now,
+            installerVersion: nil,
+            installerVersionPolicy: .failClosed,
+            stagingDirectory: directory
+          )
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? InstallerAssetPreparationError,
+          .installerVersionUnavailable(minimum: nil, downloadURL: nil)
+        )
+      }
+      let downloads = await fixture.downloader.downloadCount
+      XCTAssertEqual(downloads, 0)
+    }
+
+    func testPerBoardMinimumInstallerVersionAndPreviewNoteAreEnforcedDuringPrepare()
+      async throws
+    {
+      let privateKey = Curve25519.Signing.PrivateKey()
+      let publicKey = privateKey.publicKey.rawRepresentation
+      let trustRoot = try AppOwnedTrustRoot(
+        rawRepresentation: publicKey,
+        expectedFingerprint: digest(publicKey)
+      )
+      let engine = Data("engine".utf8)
+      let metadata = Data("metadata".utf8)
+      let payload = Data("payload".utf8)
+      let issued = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3_600))
+      let delivery = """
+        "asahiInstallerTag":"v0.9.2","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.2-omarchy.28","engineDigest":"\(digest(engine))","metadataDigest":"\(digest(metadata))","payloadDigest":"\(digest(payload))","evidenceRevision":"evidence-s5","engineArtifact":{"sourceURL":"https://downloads.example.com/engine.tar.gz","fileName":"engine.tar.gz","sizeBytes":\(engine.count)},"metadataArtifact":{"sourceURL":"https://downloads.example.com/installer-data.json","fileName":"installer-data.json","sizeBytes":\(metadata.count)},"payloadArtifact":{"sourceURL":"https://downloads.example.com/omarchy.img.zst","fileName":"omarchy.img.zst","sizeBytes":\(payload.count)}
+        """
+      let downloadURL = "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg"
+      let catalogPayload = Data(
+        """
+        {"schemaVersion":5,"channel":"edge","sequence":100,"issuedAt":"\(issued)","installer":{"minimumVersion":"2.5.0","latestVersion":"2.6.0","downloadURL":"\(downloadURL)"},"models":[{"deviceIdentifier":"apple,j314s","status":"enabled",\(delivery)},{"deviceIdentifier":"apple,j715","status":"enabled","minimumInstallerVersion":"2.6.0","previewNote":"Edge preview for M4 Air.",\(delivery)}]}
+        """.utf8
+      )
+      let signature = try privateKey.signature(for: catalogPayload)
+      let downloader = CatalogFixtureDownloader(artifacts: [
+        URL(string: "https://downloads.example.com/engine.tar.gz")!: engine,
+        URL(string: "https://downloads.example.com/installer-data.json")!: metadata,
+        URL(string: "https://downloads.example.com/omarchy.img.zst")!: payload,
+      ])
+      let preparer = InstallerAssetPreparer(
+        stager: VerifiedArtifactStager(downloader: downloader)
+      )
+      let directory = temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+
+      // On apple,j715, 2.5.0 meets top-level minimumVersion but fails the
+      // per-board minimumInstallerVersion (2.6.0) with zero artifact downloads.
+      await assertAssetPreparationThrows(
+        try await preparer.prepare(
+          InstallerAssetPreparationRequest(
+            host: host(deviceIdentifier: "apple,j715", eligibility: .requiresSignedCatalog),
+            catalogPayload: catalogPayload,
+            catalogSignature: signature,
+            trustRoot: trustRoot,
+            validationTime: now,
+            expectedChannel: "edge",
+            installerVersion: InstallerVersion("2.5.0"),
+            stagingDirectory: directory
+          )
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? InstallerAssetPreparationError,
+          .installerOutdated(
+            current: InstallerVersion("2.5.0")!,
+            minimum: InstallerVersion("2.6.0")!,
+            downloadURL: URL(string: downloadURL)!
+          )
+        )
+      }
+      let downloadsAfterJ715Refusal = await downloader.downloadCount
+      XCTAssertEqual(downloadsAfterJ715Refusal, 0)
+
+      // On apple,j715 running 2.4.2 (below top-level too), reports the exact
+      // per-board effective floor 2.6.0 rather than 2.5.0.
+      await assertAssetPreparationThrows(
+        try await preparer.prepare(
+          InstallerAssetPreparationRequest(
+            host: host(deviceIdentifier: "apple,j715", eligibility: .requiresSignedCatalog),
+            catalogPayload: catalogPayload,
+            catalogSignature: signature,
+            trustRoot: trustRoot,
+            validationTime: now,
+            expectedChannel: "edge",
+            installerVersion: InstallerVersion("2.4.2"),
+            stagingDirectory: directory
+          )
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? InstallerAssetPreparationError,
+          .installerOutdated(
+            current: InstallerVersion("2.4.2")!,
+            minimum: InstallerVersion("2.6.0")!,
+            downloadURL: URL(string: downloadURL)!
+          )
+        )
+      }
+
+      // On apple,j314s, 2.5.0 succeeds cleanly without forcing an upgrade.
+      let m1Result = try await preparer.prepare(
+        InstallerAssetPreparationRequest(
+          host: host(deviceIdentifier: "apple,j314s", eligibility: .requiresSignedCatalog),
+          catalogPayload: catalogPayload,
+          catalogSignature: signature,
+          trustRoot: trustRoot,
+          validationTime: now,
+          expectedChannel: "edge",
+          installerVersion: InstallerVersion("2.5.0"),
+          stagingDirectory: directory
+        ),
+        includePayload: false
+      )
+      XCTAssertEqual(m1Result.installer.deviceIdentifier, "apple,j314s")
+      XCTAssertNil(m1Result.installer.previewNote)
+
+      // On apple,j715 running 2.6.0, succeeds and carries previewNote.
+      let j715Result = try await preparer.prepare(
+        InstallerAssetPreparationRequest(
+          host: host(deviceIdentifier: "apple,j715", eligibility: .requiresSignedCatalog),
+          catalogPayload: catalogPayload,
+          catalogSignature: signature,
+          trustRoot: trustRoot,
+          validationTime: now,
+          expectedChannel: "edge",
+          installerVersion: InstallerVersion("2.6.0"),
+          stagingDirectory: directory
+        ),
+        includePayload: false
+      )
+      XCTAssertEqual(j715Result.installer.minimumInstallerVersion, InstallerVersion("2.6.0"))
+      XCTAssertEqual(j715Result.installer.previewNote, "Edge preview for M4 Air.")
+    }
+
+    func testFrozenPreambleSchemaMismatchNeverAdvancesAcceptedCatalogIdentityStore()
+      async throws
+    {
+      let privateKey = Curve25519.Signing.PrivateKey()
+      let publicKey = privateKey.publicKey.rawRepresentation
+      let trustRoot = try AppOwnedTrustRoot(
+        rawRepresentation: publicKey,
+        expectedFingerprint: digest(publicKey)
+      )
+      let downloadURL = "https://downloads.example.invalid/v1/installer/Omarchy-3.0.0.dmg"
+      let schemaSixPayload = Data(
+        """
+        {"schemaVersion":6,"channel":"stable","sequence":999,"installer":{"minimumVersion":"3.0.0","latestVersion":"3.0.0","downloadURL":"\(downloadURL)"},"future":true}
+        """.utf8
+      )
+      let signature = try privateKey.signature(for: schemaSixPayload)
+      let directory = temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let state = directory.appendingPathComponent("state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: state,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let store = AcceptedCatalogIdentityStore(directory: state, channel: .stable)
+      let prior = try AcceptedCatalogIdentity(
+        sequence: 10,
+        payloadDigest: "sha256:" + String(repeating: "a", count: 64)
+      )
+      try store.store(prior)
+
+      let callbackLock = NSLock()
+      nonisolated(unsafe) var onValidatedCalls = 0
+      await assertAssetPreparationThrows(
+        try await InstallerAssetPreparer().prepare(
+          InstallerAssetPreparationRequest(
+            host: host(deviceIdentifier: "apple,j314s", eligibility: .requiresSignedCatalog),
+            catalogPayload: schemaSixPayload,
+            catalogSignature: signature,
+            trustRoot: trustRoot,
+            validationTime: now,
+            expectedChannel: "stable",
+            previouslyAcceptedCatalog: try store.load(),
+            installerVersion: InstallerVersion("2.5.0"),
+            stagingDirectory: directory
+          ),
+          onCatalogValidated: { identity in
+            callbackLock.withLock { onValidatedCalls += 1 }
+            try store.store(identity)
+          }
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? InstallerAssetPreparationError,
+          .installerOutdated(
+            current: InstallerVersion("2.5.0")!,
+            minimum: InstallerVersion("3.0.0")!,
+            downloadURL: URL(string: downloadURL)!
+          )
+        )
+      }
+
+      XCTAssertEqual(callbackLock.withLock { onValidatedCalls }, 0)
+      XCTAssertEqual(try store.load(), prior)
     }
 
     func testReleaseCoordinatorBlocksM4BeforeCatalogNetwork() async throws {
@@ -866,6 +1123,7 @@
         trustRoot: trustRoot,
         validationTime: validationTime,
         expectedChannel: nil,
+        installerVersion: InstallerVersion("2.5.0"),
         stagingDirectory: stagingDirectory
       )
     }

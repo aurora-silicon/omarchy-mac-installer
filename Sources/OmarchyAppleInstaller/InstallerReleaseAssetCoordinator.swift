@@ -8,6 +8,7 @@
     public let validationTime: Date
     public let previouslyAcceptedCatalog: AcceptedCatalogIdentity?
     public let installerVersion: InstallerVersion?
+    public let installerVersionPolicy: InstallerVersionPolicy
     public let stagingDirectory: URL
 
     public init(
@@ -17,6 +18,7 @@
       validationTime: Date,
       previouslyAcceptedCatalog: AcceptedCatalogIdentity? = nil,
       installerVersion: InstallerVersion? = nil,
+      installerVersionPolicy: InstallerVersionPolicy = .failClosed,
       stagingDirectory: URL
     ) {
       self.host = host
@@ -25,6 +27,7 @@
       self.validationTime = validationTime
       self.previouslyAcceptedCatalog = previouslyAcceptedCatalog
       self.installerVersion = installerVersion
+      self.installerVersionPolicy = installerVersionPolicy
       self.stagingDirectory = stagingDirectory
     }
   }
@@ -75,6 +78,22 @@
       validationTime: Date,
       previouslyAcceptedCatalog: AcceptedCatalogIdentity?
     ) async throws -> [String] {
+      try await validatedCatalog(
+        configuration: configuration,
+        channel: channel,
+        validationTime: validationTime,
+        previouslyAcceptedCatalog: previouslyAcceptedCatalog
+      ).deviceIdentifiers
+    }
+
+    func validatedCatalog(
+      configuration: InstallerReleaseConfiguration,
+      channel: ReleaseChannel,
+      validationTime: Date,
+      previouslyAcceptedCatalog: AcceptedCatalogIdentity?,
+      installerVersion: InstallerVersion? = nil,
+      installerVersionPolicy: InstallerVersionPolicy = .skipWhenUnknown
+    ) async throws -> ValidatedSupportCatalog {
       let documents = try await catalogFetcher.fetch(
         configuration: configuration,
         channel: channel
@@ -85,8 +104,11 @@
         trustRoot: configuration.trustRoot,
         now: validationTime,
         expectedChannel: channel.rawValue,
-        previouslyAccepted: previouslyAcceptedCatalog
-      ).deviceIdentifiers
+        previouslyAccepted: previouslyAcceptedCatalog,
+        isSealedCatalog: configuration.sealedCatalogDocuments != nil,
+        currentInstallerVersion: installerVersion,
+        installerVersionPolicy: installerVersionPolicy
+      )
     }
 
     public func prepareRelease(
@@ -111,6 +133,8 @@
           expectedChannel: request.channel.rawValue,
           previouslyAcceptedCatalog: request.previouslyAcceptedCatalog,
           installerVersion: request.installerVersion,
+          installerVersionPolicy: request.installerVersionPolicy,
+          isSealedCatalog: request.configuration.sealedCatalogDocuments != nil,
           stagingDirectory: request.stagingDirectory
         ),
         progress: progress,

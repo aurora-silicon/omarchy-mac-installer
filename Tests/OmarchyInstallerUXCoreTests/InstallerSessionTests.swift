@@ -2054,6 +2054,31 @@
         XCTAssertEqual(environment.lastEncryptLinuxDisk, allowsEncryption)
       }
     }
+
+    func testSessionConsumesSharedIncrementalJournalUpdatesWithoutDuplicateParsing() async throws {
+      let lines = try JournalFixture.lines()
+      let environment = MockInstallerEnvironment()
+      environment.journalChunks = lines
+      environment.executeResults = [.success(MockInstallerEnvironment.recoveryCompletion)]
+
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+      await session.submit(try authorization())
+
+      XCTAssertFalse(session.journal.degraded)
+      XCTAssertEqual(session.journal.completion, .awaitingRecovery)
+      XCTAssertEqual(session.journal.checkpoints.count, 3)
+      XCTAssertEqual(
+        session.journal.decodedLineCount,
+        lines.count,
+        "Session must apply shared incremental updates without re-parsing prior lines"
+      )
+    }
   }
 
   actor OperationGate {

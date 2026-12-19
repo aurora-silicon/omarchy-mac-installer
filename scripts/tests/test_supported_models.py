@@ -458,5 +458,362 @@ class ManifestValidationTests(unittest.TestCase):
         self.assertRefused({}, "macs maps each Mac to a record")
 
 
+class SchemaFiveCatalogValidationTests(unittest.TestCase):
+    MACS = {
+        "apple,j274": {"qualified": "stable"},
+        "apple,j700": {"qualified": "stable", "app_minimum": "2.3.17"},
+        "apple,j616s": {"qualified": "edge", "note": "edge only", "app_minimum": "2.6.0"},
+    }
+
+    def setUp(self) -> None:
+        self.path = write(self.MACS)
+
+    def _edge_models(self, board_minimums: dict[str, str] | None = None) -> list[dict]:
+        notes = supported_models.notes(self.path)
+        minimums = board_minimums if board_minimums is not None else supported_models.app_minimums(self.path)
+        models = []
+        for identifier in supported_models.boards_for("edge", self.path):
+            model = {"deviceIdentifier": identifier, "status": "enabled"}
+            if identifier in notes:
+                model["previewNote"] = notes[identifier]
+            if identifier in minimums:
+                model["minimumInstallerVersion"] = minimums[identifier]
+            models.append(model)
+        return models
+
+    def _installer(
+        self,
+        minimum: str = "2.5.0",
+        latest: str = "2.6.0",
+        download_url: str = "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg",
+    ) -> dict:
+        return {"minimumVersion": minimum, "latestVersion": latest, "downloadURL": download_url}
+
+    def test_schema_5_allows_lower_top_level_minimum_when_per_board_floor_covers_board(self) -> None:
+        # Top-level minimum is 2.5.0 while j616s carries per-board 2.6.0 (and latestVersion is 2.6.0).
+        catalog = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "installer": self._installer(),
+            "models": self._edge_models(),
+        }
+        self.assertEqual(supported_models.catalog_errors(catalog, path=self.path), [])
+        self.assertEqual(supported_models.destination_errors(catalog, "edge", path=self.path), [])
+
+    def test_schema_5_refuses_per_board_minimum_below_app_minimum(self) -> None:
+        catalog = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "installer": self._installer(),
+            "models": self._edge_models({"apple,j700": "2.3.17", "apple,j616s": "2.5.9"}),
+        }
+        errors = supported_models.catalog_errors(catalog, path=self.path)
+        self.assertIn("apple,j616s needs app 2.6.0 or newer, but the catalog admits 2.5.9", errors)
+
+    def test_schema_5_refuses_per_board_minimum_newer_than_latest_version(self) -> None:
+        catalog = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "installer": self._installer(latest="2.5.5"),
+            "models": self._edge_models(),
+        }
+        errors = supported_models.catalog_errors(catalog, path=self.path)
+        self.assertTrue(
+            any("newer than installer.latestVersion 2.5.5" in error for error in errors), errors
+        )
+
+    def test_schema_5_refuses_malformed_minimum_installer_version_and_missing_installer(self) -> None:
+        malformed = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "installer": self._installer(),
+            "models": self._edge_models({"apple,j616s": "v2.6.0"}),
+        }
+        self.assertTrue(
+            any("is not an X.Y.Z version" in e for e in supported_models.catalog_errors(malformed, path=self.path))
+        )
+        no_installer = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "models": self._edge_models(),
+        }
+        self.assertTrue(
+            any("must name an installer block" in e for e in supported_models.catalog_errors(no_installer, path=self.path))
+        )
+
+    def test_schema_5_requires_channel_on_destination_and_explicit_channel_checks(self) -> None:
+        unnamed = {
+            "schemaVersion": 5,
+            "installer": self._installer(),
+            "models": self._edge_models(),
+        }
+        self.assertIn(
+            "a schema 5 catalog must declare channel edge",
+            supported_models.destination_errors(unnamed, "edge", path=self.path),
+        )
+        self.assertIn(
+            "a schema 5 catalog must declare channel edge",
+            supported_models.catalog_errors(unnamed, channel="edge", path=self.path),
+        )
+
+    def test_installer_block_validates_latest_version_and_download_url_with_swift_parity(self) -> None:
+        base = {"schemaVersion": 5, "channel": "edge", "models": self._edge_models()}
+
+        missing_latest = dict(
+            base,
+            installer={"minimumVersion": "2.5.0", "downloadURL": "https://downloads.example.invalid/v1/installer/app.dmg"},
+        )
+        self.assertTrue(
+            any("latest version" in e or "latestVersion" in e for e in supported_models.catalog_errors(missing_latest, path=self.path))
+        )
+
+        inverted = dict(base, installer=self._installer(minimum="2.7.0", latest="2.6.0"))
+        self.assertTrue(
+            any("newer than installer.latestVersion" in e for e in supported_models.catalog_errors(inverted, path=self.path))
+        )
+
+        for bad_url in (
+            "http://downloads.example.invalid/v1/installer/app.dmg",
+            "https://user:pass@downloads.example.invalid/v1/installer/app.dmg",
+            "https://downloads.example.invalid/v1/installer/app.dmg#frag",
+            "https://downloads.example.invalid/v1/installer/app.dmg#",
+            "https://[::1/app.dmg",
+            "https://downloads.example.invalid:abc/app.dmg",
+            "https://downloads.example.invalid:99999/app.dmg",
+            "https://downloads.example.invalid/v1/installer/app name.dmg",
+            "not-a-url",
+            "",
+        ):
+            bad = dict(base, installer=self._installer(download_url=bad_url))
+            errors = supported_models.catalog_errors(bad, path=self.path)
+            self.assertTrue(any("downloadURL" in e for e in errors), (bad_url, errors))
+            dest_errors = supported_models.destination_errors(bad, "edge", path=self.path)
+            self.assertTrue(any("downloadURL" in e for e in dest_errors), (bad_url, dest_errors))
+
+        # Overflowing Swift Int64 max (9223372036854775808) is rejected cleanly.
+        overflow = "9223372036854775808.0.0"
+        self.assertFalse(supported_models.is_valid_installer_version(overflow))
+        self.assertTrue(supported_models.is_valid_installer_version("9223372036854775807.0.0"))
+        for field in ("minimumVersion", "latestVersion"):
+            bad = dict(base, installer=dict(self._installer(), **{field: overflow}))
+            self.assertTrue(supported_models.catalog_errors(bad, path=self.path), field)
+        overflow_board = dict(
+            base,
+            installer=self._installer(),
+            models=self._edge_models({"apple,j616s": overflow}),
+        )
+        self.assertTrue(supported_models.catalog_errors(overflow_board, path=self.path))
+
+        # Non-int schemaVersion (e.g. JSON float 5.0 or bool True) is rejected rather than bypassing Schema 5.
+        for bad_schema in (5.0, 4.0, True, "5"):
+            float_catalog = dict(base, schemaVersion=bad_schema, installer=self._installer())
+            cat_errors = supported_models.catalog_errors(float_catalog, path=self.path)
+            dest_errors = supported_models.destination_errors(float_catalog, "edge", path=self.path)
+            self.assertTrue(any("schemaVersion must be an integer" in e for e in cat_errors), (bad_schema, cat_errors))
+            self.assertTrue(any("schemaVersion must be an integer" in e for e in dest_errors), (bad_schema, dest_errors))
+
+        # Missing downloadURL on explicit schema 4/5 catalog is rejected too, even on empty models.
+        empty_bad = {
+            "schemaVersion": 4,
+            "channel": "stable",
+            "installer": {"minimumVersion": "2.5.0", "latestVersion": "2.5.0"},
+            "models": [],
+        }
+        self.assertTrue(any("downloadURL" in e for e in supported_models.catalog_errors(empty_bad, path=self.path)))
+
+        # Trailing newline in deviceIdentifier or version strings is rejected (\Z, not $).
+        self.assertFalse(supported_models.is_valid_installer_version("2.5.0\n"))
+        newline_model_catalog = dict(
+            base,
+            installer=self._installer(),
+            models=[{"deviceIdentifier": "apple,j274\n", "status": "enabled"}],
+        )
+        self.assertTrue(supported_models.catalog_errors(newline_model_catalog, path=self.path))
+        self.assertTrue(supported_models.destination_errors(newline_model_catalog, "edge", path=self.path))
+
+        # 5000-digit version string returns False cleanly without raising Python int_max_str_digits ValueError.
+        huge_version = "9" * 5000 + ".0.0"
+        self.assertFalse(supported_models.is_valid_installer_version(huge_version))
+        huge_catalog = dict(base, installer=self._installer(minimum="2.5.0", latest=huge_version))
+        self.assertTrue(any("latest version" in e for e in supported_models.catalog_errors(huge_catalog, path=self.path)))
+
+        # B3.2: sequence must be an exact positive int fitting in Swift UInt64 across both validators.
+        valid_max_seq = dict(base, sequence=(1 << 64) - 1, installer=self._installer())
+        self.assertEqual(supported_models.catalog_errors(valid_max_seq, path=self.path), [])
+        self.assertEqual(supported_models.destination_errors(valid_max_seq, "edge", path=self.path), [])
+        for bad_seq in (True, False, 4.0, 5.0, 0, -1, "1", 1 << 64):
+            bad_seq_catalog = dict(base, sequence=bad_seq, installer=self._installer())
+            cat_errors = supported_models.catalog_errors(bad_seq_catalog, path=self.path)
+            dest_errors = supported_models.destination_errors(bad_seq_catalog, "edge", path=self.path)
+            self.assertTrue(any("sequence must be a positive integer" in e for e in cat_errors), (bad_seq, cat_errors))
+            self.assertTrue(any("sequence must be a positive integer" in e for e in dest_errors), (bad_seq, dest_errors))
+            empty_bad_seq = {"schemaVersion": 4, "channel": "stable", "sequence": bad_seq, "models": []}
+            self.assertTrue(
+                any("sequence must be a positive integer" in e for e in supported_models.catalog_errors(empty_bad_seq, path=self.path)),
+                bad_seq,
+            )
+
+        # Out-of-range integer schemaVersion (0, -1, 2**63) is rejected cleanly.
+        for bad_schema_int in (0, -1, 1 << 63):
+            bad_schema_catalog = dict(base, schemaVersion=bad_schema_int, installer=self._installer())
+            self.assertTrue(any("schemaVersion" in e for e in supported_models.catalog_errors(bad_schema_catalog, path=self.path)))
+            self.assertTrue(any("schemaVersion" in e for e in supported_models.destination_errors(bad_schema_catalog, "edge", path=self.path)))
+
+        # Present model digests, artifact sizeBytes (incl. parts), and revision/version fields reject \n and uint64 overflow.
+        valid_hex64 = "a" * 64
+        valid_hex40 = "b" * 40
+        rich_models = self._edge_models()
+        rich_models[0].update({
+            "engineDigest": f"sha256:{valid_hex64}",
+            "metadataDigest": f"sha256:{valid_hex64}",
+            "payloadDigest": f"sha256:{valid_hex64}",
+            "repairManifestDigest": f"sha256:{valid_hex64}",
+            "engineArtifact": {"sourceURL": "https://downloads.example.invalid/v1/engine/e.tar.gz", "fileName": "e.tar.gz", "sizeBytes": 100},
+            "metadataArtifact": {"sourceURL": "https://downloads.example.invalid/v1/releases/m.json", "fileName": "m.json", "sizeBytes": 100},
+            "payloadArtifact": {
+                "sourceURL": "https://downloads.example.invalid/v1/releases/p.zip",
+                "fileName": "p.zip",
+                "sizeBytes": 200,
+                "parts": [
+                    {"sourceURL": "https://downloads.example.invalid/v1/releases/p.part0", "fileName": "p.part0", "sizeBytes": 100, "sha256": f"sha256:{valid_hex64}"},
+                    {"sourceURL": "https://downloads.example.invalid/v1/releases/p.part1", "fileName": "p.part1", "sizeBytes": 100, "sha256": f"sha256:{valid_hex64}"},
+                ],
+            },
+            "repairManifestArtifact": {"sourceURL": "https://downloads.example.invalid/v1/releases/r.json", "fileName": "r.json", "sizeBytes": 50},
+            "asahiInstallerTag": "v0.7.8",
+            "asahiInstallerRevision": valid_hex40,
+            "asahiInstallerDataRevision": valid_hex40,
+            "downstreamRevision": valid_hex40,
+            "engineVersion": "v0.9.2-omarchy.28",
+            "evidenceRevision": "omarchy-mac-edge-2026.10.14-0123456789ab",
+        })
+        self.assertEqual(supported_models.catalog_errors(dict(base, installer=self._installer(), models=rich_models), path=self.path), [])
+        self.assertEqual(supported_models.destination_errors(dict(base, installer=self._installer(), models=rich_models), "edge", path=self.path), [])
+
+        for digest_key in ("engineDigest", "metadataDigest", "payloadDigest", "repairManifestDigest"):
+            mutated = json.loads(json.dumps(rich_models))
+            mutated[0][digest_key] = f"sha256:{valid_hex64}\n"
+            self.assertTrue(supported_models.catalog_errors(dict(base, installer=self._installer(), models=mutated), path=self.path), digest_key)
+            self.assertTrue(supported_models.destination_errors(dict(base, installer=self._installer(), models=mutated), "edge", path=self.path), digest_key)
+
+        for artifact_key in ("engineArtifact", "metadataArtifact", "payloadArtifact", "repairManifestArtifact"):
+            for bad_size in (1 << 64, True, 5.0, 0):
+                mutated = json.loads(json.dumps(rich_models))
+                mutated[0][artifact_key]["sizeBytes"] = bad_size
+                self.assertTrue(supported_models.catalog_errors(dict(base, installer=self._installer(), models=mutated), path=self.path), (artifact_key, bad_size))
+        bad_part_size = json.loads(json.dumps(rich_models))
+        bad_part_size[0]["payloadArtifact"]["parts"][0]["sizeBytes"] = 1 << 64
+        self.assertTrue(supported_models.catalog_errors(dict(base, installer=self._installer(), models=bad_part_size), path=self.path))
+
+        for str_key in (
+            "asahiInstallerTag",
+            "asahiInstallerRevision",
+            "asahiInstallerDataRevision",
+            "downstreamRevision",
+            "engineVersion",
+            "evidenceRevision",
+        ):
+            mutated = json.loads(json.dumps(rich_models))
+            mutated[0][str_key] = mutated[0][str_key] + "\n"
+            self.assertTrue(supported_models.catalog_errors(dict(base, installer=self._installer(), models=mutated), path=self.path), str_key)
+            self.assertTrue(supported_models.destination_errors(dict(base, installer=self._installer(), models=mutated), "edge", path=self.path), str_key)
+
+        # repairManifestArtifact and repairManifestDigest must be paired when present.
+        orphan_artifact = json.loads(json.dumps(rich_models))
+        del orphan_artifact[0]["repairManifestDigest"]
+        self.assertTrue(
+            any("repairManifestArtifact without repairManifestDigest" in e for e in supported_models.catalog_errors(dict(base, installer=self._installer(), models=orphan_artifact), path=self.path))
+        )
+        self.assertTrue(
+            any("repairManifestArtifact without repairManifestDigest" in e for e in supported_models.destination_errors(dict(base, installer=self._installer(), models=orphan_artifact), "edge", path=self.path))
+        )
+        orphan_digest = json.loads(json.dumps(rich_models))
+        del orphan_digest[0]["repairManifestArtifact"]
+        self.assertTrue(
+            any("repairManifestDigest without repairManifestArtifact" in e for e in supported_models.catalog_errors(dict(base, installer=self._installer(), models=orphan_digest), path=self.path))
+        )
+        self.assertTrue(
+            any("repairManifestDigest without repairManifestArtifact" in e for e in supported_models.destination_errors(dict(base, installer=self._installer(), models=orphan_digest), "edge", path=self.path))
+        )
+
+    def test_schema_5_hardware_profiles_validation_matches_swift(self) -> None:
+        valid_profiles = {
+            "chips": {"0x8132": {"minMacOSVersion": "15.1"}},
+            "boards": {
+                "apple,j715": {
+                    "displayName": "MacBook Air (15-inch, M4)",
+                    "chipIdentifier": "0x8132",
+                    "minMacOSVersion": "15.3",
+                    "cameraDaemons": ["appleh13camerad", "appleh16camerad"],
+                    "ispSetfiles": [
+                        {
+                            "sensorID": 1,
+                            "configVersion": 0,
+                            "fileNameTag": "imx958_j715",
+                            "sizeBytes": 4096,
+                        }
+                    ],
+                }
+            },
+            "ipsws": [
+                {
+                    "version": "15.3.1",
+                    "minMacOSVersion": "15.3",
+                    "minIBootVersion": "iBoot-11881.81.4",
+                    "minSFRVersion": "24.4.120,2",
+                    "expertOnly": False,
+                    "deviceIdentifiers": ["apple,j715"],
+                    "url": "https://updates.cdn-apple.com/2025/UniversalMac_15.3.1_Restore.ipsw",
+                }
+            ],
+        }
+        base = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "sequence": 10,
+            "installer": self._installer(),
+            "models": self._edge_models(),
+            "hardwareProfiles": valid_profiles,
+        }
+        self.assertEqual(supported_models.catalog_errors(base, path=self.path), [])
+        self.assertEqual(supported_models.destination_errors(base, "edge", path=self.path), [])
+
+        # Every invalid mutation must be rejected by BOTH catalog_errors and destination_errors.
+        bad_cases: list[tuple[str, dict]] = []
+
+        def mutate(name: str, fn) -> None:
+            doc = json.loads(json.dumps(base))
+            fn(doc)
+            bad_cases.append((name, doc))
+
+        mutate("unknown_camera_daemon", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["cameraDaemons"].append("appleh99camerad"))
+        mutate("duplicate_camera_daemon", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["cameraDaemons"].append("appleh13camerad"))
+        mutate("non_apple_ipsw_host", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("url", "https://downloads.example.invalid/Restore.ipsw"))
+        mutate("ipsw_query_string", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("url", "https://updates.cdn-apple.com/Restore.ipsw?sig=1"))
+        mutate("ipsw_path_traversal", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("url", "https://updates.cdn-apple.com/../Restore.ipsw"))
+        mutate("ipsw_non_ipsw_suffix", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("url", "https://updates.cdn-apple.com/Restore.zip"))
+        mutate("bad_chip_id", lambda d: d["hardwareProfiles"]["chips"].__setitem__("0xZZZZ", {"minMacOSVersion": "15.1"}))
+        mutate("bad_board_key", lambda d: d["hardwareProfiles"]["boards"].__setitem__("invalid_board", d["hardwareProfiles"]["boards"]["apple,j715"]))
+        mutate("oversized_isp_setfile", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["ispSetfiles"][0].__setitem__("sizeBytes", 16 * 1024 * 1024 + 1))
+        mutate("zero_sensor_id", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["ispSetfiles"][0].__setitem__("sensorID", 0))
+        mutate("bad_filename_tag", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["ispSetfiles"][0].__setitem__("fileNameTag", "bad-tag!"))
+        mutate("bad_iboot_version", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("minIBootVersion", "uBoot-1.2"))
+        mutate("bad_sfr_version", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("minSFRVersion", "24"))
+        mutate("bool_expert_only", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("expertOnly", "false"))
+        mutate("duplicate_ipsw_device", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("deviceIdentifiers", ["apple,j715", "apple,j715"]))
+        mutate("forbidden_manifest_key", lambda d: d.__setitem__("allowCustomBootArguments", True))
+        mutate("forbidden_model_key", lambda d: d["models"][0].__setitem__("bputilFlags", "-a"))
+        mutate("forbidden_profiles_key", lambda d: d["hardwareProfiles"].__setitem__("bypassQualification", True))
+        mutate("forbidden_board_key", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"].__setitem__("customBootArguments", "x"))
+        mutate("forbidden_setfile_key", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["ispSetfiles"][0].__setitem__("bootPolicyOverride", True))
+        mutate("forbidden_ipsw_key", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("securityPolicyOverride", True))
+        mutate("non_object_profiles", lambda d: d.__setitem__("hardwareProfiles", []))
+
+        for name, doc in bad_cases:
+            with self.subTest(name):
+                self.assertTrue(supported_models.catalog_errors(doc, path=self.path), name)
+                self.assertTrue(supported_models.destination_errors(doc, "edge", path=self.path), name)
+
+
 if __name__ == "__main__":
     unittest.main()
