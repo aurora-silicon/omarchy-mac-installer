@@ -497,6 +497,59 @@
       XCTAssertEqual(concatReceipt.uncompressedSize, UInt64(fullConcat.count))
       XCTAssertEqual(try Data(contentsOf: concatOut), fullConcat)
 
+      // 1b. Concatenated XZ whose 6-byte XZ magic (FD 37 7A | 58 5A 00) is split
+      // 3+3 bytes right across the 64 KiB compressed input slice boundary!
+      var incompressibleHead = Data(count: 64_000)
+      var splitRng: UInt64 = 0xCAFE_BABE_1234_5678
+      incompressibleHead.withUnsafeMutableBytes { raw in
+        let bytes = raw.bindMemory(to: UInt8.self)
+        for idx in 0..<bytes.count {
+          splitRng = splitRng &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+          bytes[idx] = UInt8(truncatingIfNeeded: splitRng >> 56)
+        }
+      }
+      // Trim incompressibleHead so its XZ stream ends <= 65_532 bytes, then pad
+      // with valid 4-byte zero stream padding until the exact offset 65_533 (mod 4
+      // requires XZ stream length mod 4 == 1? XZ streams are always 4-byte aligned!).
+      // Instead, force a 2-byte/4-byte split across the 64 KiB slice boundary by
+      // placing stream 2's 6-byte magic starting at offset 65_532 (4 bytes in slice 1,
+      // 2 bytes in slice 2 — exact 4-byte alignment per XZ spec!).
+      let headPlain = incompressibleHead.prefix(65_000)
+      var xzHead = try Self.encodeXZ(Data(headPlain))
+      XCTAssertLessThanOrEqual(xzHead.count, AppleDecmpfsWriter.chunkSize - 4)
+      XCTAssertEqual(xzHead.count % 4, 0)
+      let zeroPadNeeded = (AppleDecmpfsWriter.chunkSize - 4) - xzHead.count
+      xzHead.append(Data(repeating: 0, count: zeroPadNeeded))
+      XCTAssertEqual(xzHead.count, AppleDecmpfsWriter.chunkSize - 4)
+      let tailPlain = Data("split-6-byte-xz-magic-across-64KiB-boundary!".utf8)
+      let splitCombinedXZ = xzHead + (try Self.encodeXZ(tailPlain))
+      let splitFullPlain = Data(headPlain) + tailPlain
+
+      var splitStream = Data("BXDIFF50".utf8)
+      splitStream.append(Data(repeating: 0, count: 8))
+      Self.appendLE64(UInt64(splitFullPlain.count), to: &splitStream)
+      Self.appendLE64(0, to: &splitStream)
+      Self.appendLE64(UInt64(splitCombinedXZ.count), to: &splitStream)
+      splitStream.append(Data(Insecure.SHA1.hash(data: splitFullPlain)))
+      splitStream.append(Data("pbzx".utf8))
+      Self.appendBE64(0x0100_0000, to: &splitStream)
+      Self.appendBE64(16 * 1_024 * 1_024, to: &splitStream)
+      Self.appendBE64(UInt64(splitCombinedXZ.count), to: &splitStream)
+      splitStream.append(splitCombinedXZ)
+
+      let splitOut = tempRoot.appendingPathComponent("ota-split-magic-xz.dmg", isDirectory: false)
+      var splitCursor = 0
+      let splitReceipt = try AppleDecmpfsWriter.writeRecompressedBXDIFF50Stream(to: splitOut) {
+        maxBytes in
+        guard splitCursor < splitStream.count else { return Data() }
+        let take = min(maxBytes, splitStream.count - splitCursor)
+        let slice = splitStream.subdata(in: splitCursor..<(splitCursor + take))
+        splitCursor += take
+        return slice
+      }
+      XCTAssertEqual(splitReceipt.uncompressedSize, UInt64(splitFullPlain.count))
+      XCTAssertEqual(try Data(contentsOf: splitOut), splitFullPlain)
+
       // 2. Unaligned trailing zero bytes (2 bytes, not 4-byte aligned) must fail closed.
       let badPadXZ = try Self.encodeXZ(partA) + Data([0x00, 0x00])
       var badPadStream = Data("BXDIFF50".utf8)
@@ -864,12 +917,24 @@
 
     func testBuildStubVerifiesUnmountedTargetVolumeReadOnlyBeforeAnyMutation() async throws {
       // Case 1: Both `apfs list -plist` and `diskutil info -plist` omit `MountPoint`
-      // on a volume holding unexpected files. Must mount read-only, catch the file,
-      // unmount, and NEVER run changeVolumeRole/rename/addVolume.
+      // on a volume holding unexpected files. Must mount read-only, verify mount
+      // identity, close mpFD BEFORE calling unmount, catch the file, and NEVER
+      // run changeVolumeRole/rename/addVolume.
       let dirtyUnmounted = try makeStubTestFixture(host: m1ProHost, targetInitiallyMounted: false)
       try Data("secret".utf8).write(
         to: dirtyUnmounted.targetInitialMount.appendingPathComponent("Private.txt")
       )
+      var dirtyObservedFD: Int32?
+      var dirtyFDClosedAtUnmount = false
+      dirtyUnmounted.mountController.onStatMountedVolumeFD = { fd in
+        dirtyObservedFD = fd
+      }
+      dirtyUnmounted.diskRunner.onTargetUnmount = {
+        if let fd = dirtyObservedFD {
+          errno = 0
+          dirtyFDClosedAtUnmount = (fcntl(fd, F_GETFD) == -1 && errno == EBADF)
+        }
+      }
       do {
         _ = try await dirtyUnmounted.builder.buildStub(dirtyUnmounted.request)
         XCTFail("Expected targetPartitionNotEmpty for dirty unmounted target")
@@ -880,6 +945,8 @@
         }
         XCTAssertTrue(detail.contains("Private.txt"), "Unexpected detail: \(detail)")
       }
+      XCTAssertNotNil(dirtyObservedFD)
+      XCTAssertTrue(dirtyFDClosedAtUnmount, "mpFD MUST be closed before diskutil unmount runs")
       XCTAssertEqual(
         dirtyUnmounted.diskRunner.recordedActions,
         [
@@ -909,12 +976,23 @@
         [["mount", "readOnly", "nobrowse", "disk4s1"]]
       )
 
-      // Case 3: Clean unmounted target -> mounts read-only, inspects, unmounts, then succeeds.
+      // Case 3: Clean unmounted target -> mounts read-only, inspects, closes mpFD
+      // BEFORE unmounting on both initial & pre-mutation admission, then succeeds.
       let cleanUnmounted = try makeStubTestFixture(host: m1ProHost, targetInitiallyMounted: false)
+      var cleanObservedFD: Int32?
+      var cleanUnmountClosedChecks = [Bool]()
+      cleanUnmounted.mountController.onStatMountedVolumeFD = { fd in
+        cleanObservedFD = fd
+      }
+      cleanUnmounted.diskRunner.onTargetUnmount = {
+        if let fd = cleanObservedFD {
+          errno = 0
+          cleanUnmountClosedChecks.append(fcntl(fd, F_GETFD) == -1 && errno == EBADF)
+        }
+      }
       let result = try await cleanUnmounted.builder.buildStub(cleanUnmounted.request)
       XCTAssertEqual(result.volumeGroupUUID, stubVGID)
-      // Clean unmounted target -> mounts read-only, inspects, unmounts on both
-      // initial admission and pre-mutation re-admission, then changes role.
+      XCTAssertEqual(cleanUnmountClosedChecks, [true, true])
       XCTAssertEqual(
         Array(cleanUnmounted.diskRunner.recordedActions.prefix(5)),
         [
@@ -925,6 +1003,108 @@
           ["apfs", "changeVolumeRole", "disk4s1", "D"],
         ]
       )
+
+      // Case 4: Unmount failure after clean inspection fails closed before role mutation.
+      let cleanUnmountFail = try makeStubTestFixture(
+        host: m1ProHost,
+        targetInitiallyMounted: false,
+        failTargetUnmount: true
+      )
+      do {
+        _ = try await cleanUnmountFail.builder.buildStub(cleanUnmountFail.request)
+        XCTFail("Expected targetPartitionNotEmpty when unmount fails after clean inspection")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("failed to unmount"), "Unexpected detail: \(detail)")
+        XCTAssertTrue(detail.contains("unmount EBUSY"), "Unexpected detail: \(detail)")
+      }
+      XCTAssertEqual(
+        cleanUnmountFail.diskRunner.recordedActions,
+        [
+          ["mount", "readOnly", "nobrowse", "disk4s1"],
+          ["unmount", "disk4s1"],
+        ]
+      )
+
+      // Case 5: Combined dirty inspection + unmount failure preserves BOTH errors.
+      let combinedFail = try makeStubTestFixture(
+        host: m1ProHost,
+        targetInitiallyMounted: false,
+        failTargetUnmount: true
+      )
+      try Data("secret".utf8).write(
+        to: combinedFail.targetInitialMount.appendingPathComponent("Private.txt")
+      )
+      do {
+        _ = try await combinedFail.builder.buildStub(combinedFail.request)
+        XCTFail("Expected targetPartitionNotEmpty preserving both inspection and unmount errors")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("Private.txt"), "Missing inspection error in: \(detail)")
+        XCTAssertTrue(detail.contains("unmount EBUSY"), "Missing unmount error in: \(detail)")
+      }
+      XCTAssertEqual(
+        combinedFail.diskRunner.recordedActions,
+        [
+          ["mount", "readOnly", "nobrowse", "disk4s1"],
+          ["unmount", "disk4s1"],
+        ]
+      )
+
+      // Case 6: Temporary mount identity mismatch (wrong device or not MNT_RDONLY) fails closed.
+      let badMountID = try makeStubTestFixture(host: m1ProHost, targetInitiallyMounted: false)
+      badMountID.mountController.mountedVolumeIdentityOverride = StubMountedVolumeIdentity(
+        mountedFromDevice: "/dev/disk9s9",
+        mountPoint: badMountID.targetInitialMount.path,
+        isReadOnly: false
+      )
+      do {
+        _ = try await badMountID.builder.buildStub(badMountID.request)
+        XCTFail("Expected targetPartitionNotEmpty when temporary mount identity mismatches")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("did not verify as read-only"), "Unexpected: \(detail)")
+      }
+      XCTAssertEqual(
+        badMountID.diskRunner.recordedActions,
+        [
+          ["mount", "readOnly", "nobrowse", "disk4s1"],
+          ["unmount", "disk4s1"],
+        ]
+      )
+
+      // Case 7: readdir error (errno != 0) throws .ioFailed instead of treating as empty dir,
+      // and live fstatfs on a real APFS temp dir returns valid mount identity.
+      var steps: [StubFilesystemGuard.DirectoryReadStep] = [
+        .entry("."), .entry(".."), .entry("a.txt"), .error(EIO),
+      ]
+      XCTAssertThrowsError(
+        try StubFilesystemGuard.listDirectoryNames {
+          steps.removeFirst()
+        }
+      ) { error in
+        XCTAssertEqual(
+          error as? AppleStubBuilderError,
+          .ioFailed(operation: "readdir", detail: "errno \(EIO)")
+        )
+      }
+
+      let realFD = Darwin.open(tempRoot.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(realFD, 0)
+      defer { while Darwin.close(realFD) < 0 && errno == EINTR {} }
+      let liveFS = try LiveStubMountController().statMountedVolumeIdentity(atFD: realFD)
+      XCTAssertFalse(liveFS.mountedFromDevice.isEmpty)
+      XCTAssertTrue(liveFS.mountPoint.hasPrefix("/"))
+      XCTAssertFalse(liveFS.isReadOnly)
     }
 
     func testBuildStubRejectsSourceVGMemberWithMismatchedRole() async throws {
@@ -1604,13 +1784,19 @@
       try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
       let resolvedPath = mountDir.resolvingSymlinksInPath().standardizedFileURL.path
 
-      // 1. Real multi-entity `hdiutil attach -plist` output picks the exact mounted dev-entry.
+      // 1. Real multi-entity `hdiutil attach -plist` output picks the exact mounted
+      // dev-entry matching expectedMountPoint even when another mounted volume precedes it.
       let plistData = try PropertyListSerialization.data(
         fromPropertyList: [
           "system-entities": [
             [
               "content-hint": "GUID_partition_scheme",
               "dev-entry": "/dev/disk9",
+            ],
+            [
+              "content-hint": "Apple_APFS_Volume",
+              "dev-entry": "/dev/disk8s1",
+              "mount-point": "/Volumes/Unrelated",
             ],
             [
               "content-hint": "Apple_APFS",
@@ -1634,14 +1820,14 @@
         "/dev/disk10s1"
       )
 
-      // 2. Fallback preserves attached device identity even when mountpoint differs.
+      // 2. Fallback preserves first mounted attached device identity when mountpoint differs.
       let otherMount = tempRoot.appendingPathComponent("other-mp", isDirectory: true)
       XCTAssertEqual(
         LiveStubMountController.parseAttachedDeviceNode(
           fromPlistData: plistData,
           expectedMountPoint: otherMount
         ),
-        "/dev/disk10s1"
+        "/dev/disk8s1"
       )
 
       // 3. Invalid plist returns nil cleanly.
@@ -2043,7 +2229,7 @@
       XCTAssertEqual(capped.combinedOutput.utf8.count, 4096)
 
       // 2. Hanging process is terminated at deadline and throws .diskutilFailed("timed out").
-      let timeoutStart = Date()
+      let timeoutStartNs = DispatchTime.now().uptimeNanoseconds
       XCTAssertThrowsError(
         try LiveStubDiskCommandRunner.runMergedOutput(
           executable: "/bin/sh",
@@ -2058,11 +2244,13 @@
         }
         XCTAssertTrue(detail.contains("timed out"), "Unexpected detail: \(detail)")
       }
-      XCTAssertLessThan(Date().timeIntervalSince(timeoutStart), 4.0)
+      let timeoutElapsedSec =
+        Double(DispatchTime.now().uptimeNanoseconds - timeoutStartNs) / 1_000_000_000
+      XCTAssertLessThan(timeoutElapsedSec, 2.5)
 
       // 3. Descendant retaining the pipe write end after child exits MUST NOT hang
-      // past the shared deadline.
-      let retainedStart = Date()
+      // past the shared deadline (verified with monotonic clock).
+      let retainedStartNs = DispatchTime.now().uptimeNanoseconds
       let retained = try LiveStubDiskCommandRunner.runMergedOutput(
         executable: "/bin/sh",
         arguments: [
@@ -2072,10 +2260,11 @@
         timeout: 0.4,
         outputLimit: 4096
       )
-      let retainedElapsed = Date().timeIntervalSince(retainedStart)
+      let retainedElapsedSec =
+        Double(DispatchTime.now().uptimeNanoseconds - retainedStartNs) / 1_000_000_000
       XCTAssertEqual(retained.exitStatus, 0)
       XCTAssertTrue(retained.combinedOutput.contains("Mounting APFS Volume"))
-      XCTAssertLessThan(retainedElapsed, 3.0)
+      XCTAssertLessThan(retainedElapsedSec, 2.0)
     }
 
     func testBuildStubSkipsFinderCustomIconWhenNoLogoProvided() async throws {
@@ -2399,6 +2588,7 @@
       targetInfoLocked: Bool = false,
       targetInitiallyMounted: Bool = true,
       failTargetReadOnlyMount: Bool = false,
+      failTargetUnmount: Bool = false,
       corruptSourceDataRole: Bool = false,
       observedTargetUUID: String? = nil,
       overrideSourceAdminPlist: Data? = nil,
@@ -2476,6 +2666,7 @@
         targetInfoLocked: targetInfoLocked,
         targetInitiallyMounted: targetInitiallyMounted,
         failTargetReadOnlyMount: failTargetReadOnlyMount,
+        failTargetUnmount: failTargetUnmount,
         corruptSourceDataRole: corruptSourceDataRole,
         includeSecondSourceMacOSGroup: includeSecondSourceMacOSGroup,
         corruptTargetVGMemberDevice: corruptTargetVGMemberDevice,
@@ -2492,6 +2683,11 @@
       )
 
       let mountController = MockStubMountController()
+      mountController.mountedVolumeIdentityOverride = StubMountedVolumeIdentity(
+        mountedFromDevice: "/dev/disk4s1",
+        mountPoint: targetInitial.path,
+        isReadOnly: true
+      )
       let plainDMG = Self.makeFakeUDIFDMG(size: 140_000)
       let archive = try makeMockIPSWArchive(
         includeRestoreBundlePathInBootcaches: true,
@@ -3094,6 +3290,8 @@
     var failNonForceDetach = false
     var failForceDetach = false
     var throwOnStatPath: String?
+    var mountedVolumeIdentityOverride: StubMountedVolumeIdentity?
+    var onStatMountedVolumeFD: ((Int32) -> Void)?
 
     func setAPFSVolumeBootable(mountPath: URL, bootable: Bool) throws {
       bootableCalls.append((mountPath.path, bootable))
@@ -3138,6 +3336,18 @@
       }
       return deviceIdentities[key]
     }
+
+    func statMountedVolumeIdentity(atFD fd: Int32) throws -> StubMountedVolumeIdentity {
+      onStatMountedVolumeFD?(fd)
+      if let override = mountedVolumeIdentityOverride {
+        return override
+      }
+      return StubMountedVolumeIdentity(
+        mountedFromDevice: "/dev/disk4s1",
+        mountPoint: "/Volumes/Omarchy",
+        isReadOnly: true
+      )
+    }
   }
 
   private final class MockStubDiskCommandRunner: StubDiskCommandRunning, @unchecked Sendable {
@@ -3152,7 +3362,9 @@
     let targetInfoLocked: Bool
     let targetInitiallyMounted: Bool
     let failTargetReadOnlyMount: Bool
+    let failTargetUnmount: Bool
     let corruptSourceDataRole: Bool
+    var onTargetUnmount: (() -> Void)?
     let includeSecondSourceMacOSGroup: Bool
     let corruptTargetVGMemberDevice: Bool
     let simulateSpuriousAddVolumeMountErrorForRole:
@@ -3185,6 +3397,7 @@
       targetInfoLocked: Bool = false,
       targetInitiallyMounted: Bool = true,
       failTargetReadOnlyMount: Bool = false,
+      failTargetUnmount: Bool = false,
       corruptSourceDataRole: Bool = false,
       includeSecondSourceMacOSGroup: Bool = false,
       corruptTargetVGMemberDevice: Bool = false,
@@ -3213,6 +3426,7 @@
       self.targetInitiallyMounted = targetInitiallyMounted
       self.targetInitialCurrentlyMounted = targetInitiallyMounted
       self.failTargetReadOnlyMount = failTargetReadOnlyMount
+      self.failTargetUnmount = failTargetUnmount
       self.corruptSourceDataRole = corruptSourceDataRole
       self.includeSecondSourceMacOSGroup = includeSecondSourceMacOSGroup
       self.corruptTargetVGMemberDevice = corruptTargetVGMemberDevice
@@ -3427,6 +3641,13 @@
         }
         targetInitialCurrentlyMounted = true
       } else if arguments == ["unmount", "disk4s1"] {
+        onTargetUnmount?()
+        if failTargetUnmount {
+          throw AppleStubBuilderError.diskutilFailed(
+            command: "diskutil unmount disk4s1",
+            detail: "status 1: unmount EBUSY"
+          )
+        }
         targetInitialCurrentlyMounted = false
       } else if arguments == ["mount", "disk4s1"] {
         mountedStubData = true

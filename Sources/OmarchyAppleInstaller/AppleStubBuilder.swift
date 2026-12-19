@@ -476,6 +476,21 @@
     }
   }
 
+  /// Mount identity queried via `fstatfs` on an already-opened directory
+  /// descriptor so temporary read-only empty-volume checks verify both
+  /// `MNT_RDONLY` and the backing device node without a pathname TOCTOU window.
+  public struct StubMountedVolumeIdentity: Equatable, Sendable {
+    public let mountedFromDevice: String
+    public let mountPoint: String
+    public let isReadOnly: Bool
+
+    public init(mountedFromDevice: String, mountPoint: String, isReadOnly: Bool) {
+      self.mountedFromDevice = mountedFromDevice
+      self.mountPoint = mountPoint
+      self.isReadOnly = isReadOnly
+    }
+  }
+
   /// Metadata for a single member inside an IPSW or OTA ZIP archive.
   public struct StubIPSWEntryInfo: Equatable, Sendable {
     public let path: String
@@ -522,6 +537,7 @@
     ) throws -> StubAttachedDiskImage
     func detachDiskImage(mountPoint: URL, force: Bool) throws
     func statDeviceIdentity(at url: URL) throws -> StubPathDeviceIdentity?
+    func statMountedVolumeIdentity(atFD fd: Int32) throws -> StubMountedVolumeIdentity
   }
 
   /// Decrypts Apple AEA restore images and verifies Stage 1 / firmware ranges.
@@ -689,7 +705,7 @@
   }
 
   /// Non-blocking `DispatchSource` pipe reader modeled on
-  /// `BoundedProcessTailCollector`: retains at most `limit` bytes while
+  /// `BoundedStandardErrorCollector`: retains at most `limit` bytes while
   /// continuing to drain excess output so chatty children never deadlock,
   /// and cancels cleanly at a caller-supplied deadline if a descendant holds
   /// the write end open.
@@ -931,6 +947,28 @@
         deviceID: UInt64(bitPattern: Int64(info.st_dev)),
         isDirectory: mode == S_IFDIR,
         isSymbolicLink: mode == S_IFLNK
+      )
+    }
+
+    public func statMountedVolumeIdentity(atFD fd: Int32) throws -> StubMountedVolumeIdentity {
+      var fs = statfs()
+      guard fstatfs(fd, &fs) == 0 else {
+        throw AppleStubBuilderError.mountControlFailed(
+          operation: "fstatfs",
+          detail: "errno \(errno)"
+        )
+      }
+      let mountedFrom = withUnsafePointer(to: &fs.f_mntfromname) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+      }
+      let mountedOn = withUnsafePointer(to: &fs.f_mntonname) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+      }
+      let isReadOnly = (UInt32(fs.f_flags) & UInt32(MNT_RDONLY)) != 0
+      return StubMountedVolumeIdentity(
+        mountedFromDevice: mountedFrom,
+        mountPoint: mountedOn,
+        isReadOnly: isReadOnly
       )
     }
 
@@ -4264,15 +4302,12 @@
           )
         }
         let observedMountPoint = (volInfo["MountPoint"] as? String) ?? vol.mountPoint
-        let inspectionMountPoint: String
-        var temporarilyMountedReadOnly = false
-        defer {
-          if temporarilyMountedReadOnly {
-            _ = try? diskRunner.runDiskutilAction(["unmount", vol.deviceIdentifier])
-          }
-        }
         if let mountPoint = observedMountPoint, !mountPoint.isEmpty {
-          inspectionMountPoint = mountPoint
+          try inspectMountedTargetVolumeEmpty(
+            mountPoint: mountPoint,
+            deviceIdentifier: vol.deviceIdentifier,
+            requireReadOnlyMountIdentity: false
+          )
         } else {
           // Capacity <= 16 MiB alone cannot prove an unmounted volume has no
           // user files. Mount read-only to verify empty contents before any
@@ -4286,31 +4321,44 @@
               "target APFS volume \(vol.deviceIdentifier) is unmounted and could not be mounted read-only to verify empty contents"
             )
           }
-          temporarilyMountedReadOnly = true
-          let mountedInfo = try? fetchVolumeInfoPlist(vol.deviceIdentifier)
-          guard let mountedPath = mountedInfo?["MountPoint"] as? String,
-            !mountedPath.isEmpty,
-            mountedPath.hasPrefix("/")
-          else {
+          var inspectionError: (any Error)?
+          do {
+            let mountedInfo = try fetchVolumeInfoPlist(vol.deviceIdentifier)
+            guard let mountedPath = mountedInfo["MountPoint"] as? String,
+              !mountedPath.isEmpty,
+              mountedPath.hasPrefix("/")
+            else {
+              throw AppleStubBuilderError.targetPartitionNotEmpty(
+                "target APFS volume \(vol.deviceIdentifier) has no verifiable MountPoint after read-only mount"
+              )
+            }
+            try inspectMountedTargetVolumeEmpty(
+              mountPoint: mountedPath,
+              deviceIdentifier: vol.deviceIdentifier,
+              requireReadOnlyMountIdentity: true
+            )
+          } catch {
+            inspectionError = error
+          }
+
+          // `mpFD` is opened and closed strictly inside
+          // `inspectMountedTargetVolumeEmpty` before `diskutil unmount` runs,
+          // preventing open-vnode EBUSY failures and preserving unmount errors.
+          do {
+            try diskRunner.runDiskutilAction(["unmount", vol.deviceIdentifier])
+          } catch let unmountError {
+            if let inspectionError {
+              throw AppleStubBuilderError.targetPartitionNotEmpty(
+                "\(inspectionError); additionally failed to unmount temporary read-only mount for \(vol.deviceIdentifier): \(unmountError)"
+              )
+            }
             throw AppleStubBuilderError.targetPartitionNotEmpty(
-              "target APFS volume \(vol.deviceIdentifier) has no verifiable MountPoint after read-only mount"
+              "failed to unmount temporary read-only inspection mount for \(vol.deviceIdentifier): \(unmountError)"
             )
           }
-          inspectionMountPoint = mountedPath
-        }
-        let mpURL = URL(fileURLWithPath: inspectionMountPoint, isDirectory: true)
-        let mpFD = try StubFilesystemGuard.openDirectoryFD(at: mpURL, requirePrivate0700: false)
-        defer { StubFilesystemGuard.closeFD(mpFD) }
-        let entries = Set(try StubFilesystemGuard.listDirectoryNames(atFD: mpFD))
-        let unexpected = entries.subtracting(Self.ignoredEmptyVolumeEntries)
-        if !unexpected.isEmpty {
-          throw AppleStubBuilderError.targetPartitionNotEmpty(
-            "target APFS volume mount contains unexpected files: \(unexpected.sorted().joined(separator: ", "))"
-          )
-        }
-        if temporarilyMountedReadOnly {
-          try diskRunner.runDiskutilAction(["unmount", vol.deviceIdentifier])
-          temporarilyMountedReadOnly = false
+          if let inspectionError {
+            throw inspectionError
+          }
         }
       }
 
@@ -4499,6 +4547,46 @@
               "addVolume reported Mounting APFS Volume and \(expectedRoleName) volume was not created"
           )
         }
+      }
+    }
+
+    private func inspectMountedTargetVolumeEmpty(
+      mountPoint: String,
+      deviceIdentifier: String,
+      requireReadOnlyMountIdentity: Bool
+    ) throws {
+      let mpURL = URL(fileURLWithPath: mountPoint, isDirectory: true)
+      let mpFD = try StubFilesystemGuard.openDirectoryFD(at: mpURL, requirePrivate0700: false)
+      defer { StubFilesystemGuard.closeFD(mpFD) }
+
+      if requireReadOnlyMountIdentity {
+        let identity = try mountController.statMountedVolumeIdentity(atFD: mpFD)
+        let expectedDevice = "/dev/\(deviceIdentifier)"
+        let expectedPaths: Set<String> = [
+          mpURL.standardizedFileURL.path,
+          mpURL.resolvingSymlinksInPath().standardizedFileURL.path,
+        ]
+        let observedURL = URL(fileURLWithPath: identity.mountPoint, isDirectory: true)
+        let observedPaths: Set<String> = [
+          observedURL.standardizedFileURL.path,
+          observedURL.resolvingSymlinksInPath().standardizedFileURL.path,
+        ]
+        guard identity.isReadOnly,
+          identity.mountedFromDevice == expectedDevice,
+          !expectedPaths.isDisjoint(with: observedPaths)
+        else {
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "temporary read-only mount at \(mountPoint) did not verify as read-only \(expectedDevice) (observed device=\(identity.mountedFromDevice), mount=\(identity.mountPoint), readOnly=\(identity.isReadOnly))"
+          )
+        }
+      }
+
+      let entries = Set(try StubFilesystemGuard.listDirectoryNames(atFD: mpFD))
+      let unexpected = entries.subtracting(Self.ignoredEmptyVolumeEntries)
+      if !unexpected.isEmpty {
+        throw AppleStubBuilderError.targetPartitionNotEmpty(
+          "target APFS volume mount contains unexpected files: \(unexpected.sorted().joined(separator: ", "))"
+        )
       }
     }
 
@@ -5085,7 +5173,7 @@
 
   // MARK: - Symlink-Safe Descriptor Filesystem Guard
 
-  private enum StubFilesystemGuard {
+  internal enum StubFilesystemGuard {
     private static let allowedSystemSymlinks: [String: String] = [
       "/var": "private/var",
       "/tmp": "private/tmp",
@@ -5582,6 +5670,12 @@
       }
     }
 
+    enum DirectoryReadStep {
+      case entry(String)
+      case eof
+      case error(Int32)
+    }
+
     static func listDirectoryNames(atFD fd: Int32) throws -> [String] {
       let dupFD = dup(fd)
       guard dupFD >= 0 else {
@@ -5594,18 +5688,35 @@
       defer { closedir(dir) }
       rewinddir(dir)
 
-      var names = [String]()
-      while let entry = readdir(dir) {
+      return try listDirectoryNames {
+        errno = 0
+        guard let entry = readdir(dir) else {
+          let err = errno
+          return err == 0 ? .eof : .error(err)
+        }
         let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
           ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cstr in
             String(cString: cstr)
           }
         }
-        if name != "." && name != ".." {
-          names.append(name)
+        return .entry(name)
+      }
+    }
+
+    static func listDirectoryNames(using next: () -> DirectoryReadStep) throws -> [String] {
+      var names = [String]()
+      while true {
+        switch next() {
+        case .entry(let name):
+          if name != "." && name != ".." {
+            names.append(name)
+          }
+        case .eof:
+          return names
+        case .error(let err):
+          throw AppleStubBuilderError.ioFailed(operation: "readdir", detail: "errno \(err)")
         }
       }
-      return names
     }
 
     private static func readBoundedFD(_ fd: Int32, maximumBytes: Int) throws -> Data {
