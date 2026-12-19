@@ -985,6 +985,7 @@
 
     private enum PendingDelivery {
       case typedEvent(TypedHelperProgressEvent)
+      case journalRetired(TypedHelperProgressEvent)
       case journalChunk(
         chunk: Data,
         startOffset: UInt64,
@@ -1005,6 +1006,7 @@
       var deliveredJournalOffsetBytes: UInt64
       var lastEmittedSequence: UInt64
       var overflowed: Bool
+      var pendingJournalReset: Bool
       var pendingDeliveries: [PendingDelivery]
     }
 
@@ -1057,6 +1059,7 @@
             deliveredJournalOffsetBytes: 0,
             lastEmittedSequence: 0,
             overflowed: false,
+            pendingJournalReset: false,
             pendingDeliveries: []
           )
           subscriberID = id
@@ -1090,11 +1093,13 @@
               if sub.isReplaying {
                 // Keep replaying subscriber alive until `attach` finishes
                 // draining buffered completion/error/resync notifications, and
-                // freeze its run-scoped helper phase snapshot so a subsequent
-                // run cannot leak its phase into a pending `.resyncRequired`.
-                sub.runEnded = true
-                sub.lastHelperPhase = currentHelperPhase ?? sub.lastHelperPhase
-                subscribers[id] = sub
+                // freeze its run-scoped helper phase snapshot once so a
+                // same-binding restart's `endRun` cannot overwrite it.
+                if !sub.runEnded {
+                  sub.runEnded = true
+                  sub.lastHelperPhase = currentHelperPhase ?? sub.lastHelperPhase
+                  subscribers[id] = sub
+                }
               } else {
                 subscribers.removeValue(forKey: id)
               }
@@ -1111,6 +1116,64 @@
     func detachSubscriber(_ id: UUID) {
       lock.withLock {
         _ = subscribers.removeValue(forKey: id)
+      }
+    }
+
+    /// Resets replay/offset state for active and replaying subscribers watching
+    /// `bindingDigest` when an earlier uncommitted journal is retired before a
+    /// fresh replacement journal begins.
+    func noteJournalRetired(bindingDigest: String) {
+      let (event, targets) = lock.withLock {
+        () -> (TypedHelperProgressEvent, [any TypedHelperProgressSink]) in
+        let effectiveBinding = activeBindingDigest ?? bindingDigest
+        if activeBindingDigest == bindingDigest {
+          activeJournalOffsetBytes = 0
+        }
+        let sequence = allocateSequenceLocked()
+        let event = TypedHelperProgressEvent(
+          eventSequence: sequence,
+          bindingDigest: effectiveBinding,
+          kind: .journalReset,
+          helperPhase: currentHelperPhase,
+          journalLines: nil,
+          journalOffsetBytes: 0,
+          advisory: true
+        )
+        var liveTargets = [any TypedHelperProgressSink]()
+        for (id, var sub) in subscribers {
+          if sub.runEnded {
+            continue
+          }
+          if let filter = sub.bindingFilter, filter != bindingDigest {
+            continue
+          }
+          if sub.isReplaying {
+            if let phase = event.helperPhase {
+              sub.lastHelperPhase = phase
+            }
+            if sub.pendingDeliveries.count < maximumPendingDeliveries {
+              sub.pendingDeliveries.append(.journalRetired(event))
+            } else {
+              sub.overflowed = true
+              sub.pendingJournalReset = true
+            }
+            subscribers[id] = sub
+            continue
+          }
+          sub.deliveredJournalOffsetBytes = 0
+          sub.lastEmittedSequence = max(sub.lastEmittedSequence, event.eventSequence)
+          if let phase = event.helperPhase {
+            sub.lastHelperPhase = phase
+          }
+          subscribers[id] = sub
+          if let sink = sub.typedSink {
+            liveTargets.append(sink)
+          }
+        }
+        return (event, liveTargets)
+      }
+      for sink in targets {
+        sink.didEmitTypedProgress(event)
       }
     }
 
@@ -1311,6 +1374,7 @@
           deliveredJournalOffsetBytes: 0,
           lastEmittedSequence: 0,
           overflowed: false,
+          pendingJournalReset: false,
           pendingDeliveries: []
         )
         return (active, initialPhase, id)
@@ -1473,6 +1537,18 @@
               rawChunk: nil
             )
           )
+        case .journalRetired(let event):
+          sub.deliveredJournalOffsetBytes = 0
+          guard let sink = sub.typedSink else { continue }
+          let orderedEvent = monotonicEventLocked(event, for: &sub)
+          resolved.append(
+            ResolvedDelivery(
+              typedSink: sink,
+              typedEvent: orderedEvent,
+              rawSink: nil,
+              rawChunk: nil
+            )
+          )
         case .journalChunk(let chunk, let startOffset, let endOffset, let isReset, let event):
           guard
             let sliced = Self.sliceForSubscriber(
@@ -1512,29 +1588,35 @@
         }
       }
 
-      if hadOverflow, let sink = sub.typedSink {
-        let sequence = allocateSequenceLocked()
-        sub.lastEmittedSequence = max(sub.lastEmittedSequence, sequence)
-        let resyncPhase =
-          sub.runEnded
-          ? (sub.lastHelperPhase ?? fallbackPhase)
-          : (sub.lastHelperPhase ?? currentHelperPhase ?? fallbackPhase)
-        let resyncEvent = TypedHelperProgressEvent(
-          eventSequence: sequence,
-          bindingDigest: bindingDigest,
-          kind: .resyncRequired,
-          helperPhase: resyncPhase,
-          journalOffsetBytes: sub.deliveredJournalOffsetBytes,
-          advisory: true
-        )
-        resolved.append(
-          ResolvedDelivery(
-            typedSink: sink,
-            typedEvent: resyncEvent,
-            rawSink: nil,
-            rawChunk: nil
+      if hadOverflow {
+        if sub.pendingJournalReset {
+          sub.deliveredJournalOffsetBytes = 0
+          sub.pendingJournalReset = false
+        }
+        if let sink = sub.typedSink {
+          let sequence = allocateSequenceLocked()
+          sub.lastEmittedSequence = max(sub.lastEmittedSequence, sequence)
+          let resyncPhase =
+            sub.runEnded
+            ? (sub.lastHelperPhase ?? fallbackPhase)
+            : (sub.lastHelperPhase ?? currentHelperPhase ?? fallbackPhase)
+          let resyncEvent = TypedHelperProgressEvent(
+            eventSequence: sequence,
+            bindingDigest: bindingDigest,
+            kind: .resyncRequired,
+            helperPhase: resyncPhase,
+            journalOffsetBytes: sub.deliveredJournalOffsetBytes,
+            advisory: true
           )
-        )
+          resolved.append(
+            ResolvedDelivery(
+              typedSink: sink,
+              typedEvent: resyncEvent,
+              rawSink: nil,
+              rawChunk: nil
+            )
+          )
+        }
       }
       return resolved
     }
@@ -1749,18 +1831,20 @@
   {
     private let lock = NSLock()
     private let hub: TypedHelperProgressHub
+    private let expectFreshJournal: Bool
     private var hasEmittedLines = false
     private var currentOffsetBytes: UInt64 = 0
 
-    init(hub: TypedHelperProgressHub) {
+    init(hub: TypedHelperProgressHub, expectFreshJournal: Bool = false) {
       self.hub = hub
+      self.expectFreshJournal = expectFreshJournal
     }
 
     func journalDidAppend(_ completeLines: Data) {
       guard !completeLines.isEmpty else { return }
       let (isReset, updatedOffset) = lock.withLock { () -> (Bool, UInt64) in
         let replayFromSequenceOne =
-          hasEmittedLines && Self.startsWithSequenceOne(completeLines)
+          (hasEmittedLines || expectFreshJournal) && Self.startsWithSequenceOne(completeLines)
         if replayFromSequenceOne {
           currentOffsetBytes = UInt64(completeLines.count)
         } else {

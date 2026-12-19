@@ -542,7 +542,8 @@
 
       // Case 4 (N7): Ended overflowed subscriber emits `.resyncRequired` using its
       // own frozen run-scoped `lastHelperPhase`, never leaking a subsequent run's
-      // global `currentHelperPhase`.
+      // global `currentHelperPhase` — even when a second run restarts AND ends on
+      // the exact same `bindingDigest`.
       do {
         let hub = TypedHelperProgressHub(maximumPendingDeliveries: 1)
         let (run1ID, submitter1ID) = hub.beginRun(
@@ -550,7 +551,6 @@
           submitterTypedSink: RecordingTypedSink(),
           submitterJournalSink: nil
         )
-        let otherBinding = SHA256Digest(hashing: Data("other-run".utf8)).rawValue
         let sink = RecordingTypedSink()
         let (reply, subID) = try hub.attach(
           bindingDigest: bindingDigest,
@@ -564,18 +564,181 @@
             hub.emitHelperPhase("run1_phase_b")
             hub.endRun(runID: run1ID, submitterSubscriberID: submitter1ID)
             let (run2ID, submitter2ID) = hub.beginRun(
-              bindingDigest: otherBinding,
+              bindingDigest: bindingDigest,
               submitterTypedSink: RecordingTypedSink(),
               submitterJournalSink: nil
             )
-            hub.emitHelperPhase("run2_unrelated_phase")
-            _ = (run2ID, submitter2ID)
+            hub.emitHelperPhase("run2_same_binding_phase")
+            hub.endRun(runID: run2ID, submitterSubscriberID: submitter2ID)
           }
         )
         XCTAssertFalse(reply.isActive)
         XCTAssertNil(subID)
         let resync = try XCTUnwrap(sink.events.first(where: { $0.kind == .resyncRequired }))
         XCTAssertEqual(resync.helperPhase, "run1_phase_b")
+      }
+    }
+
+    func testAttachSpanningJournalRetirementAndRecreationDeliversReplacementIntact() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-journal-retire-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      try FileManager.default.createDirectory(
+        at: root,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let bindingDigest = SHA256Digest(hashing: Data("b6-1a-retire".utf8)).rawValue
+      let journalURL = try XCTUnwrap(
+        EngineJournalLocator.journalURL(workingDirectory: root, bindingDigest: bindingDigest)
+      )
+      try FileManager.default.createDirectory(
+        at: journalURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let retiredFourLineJournal = Data(
+        """
+        {"sequence":1,"type":"inspection","detail":"prior-uncommitted-run-record-one"}
+        {"sequence":2,"type":"inventory","detail":"prior-uncommitted-run-record-two"}
+        {"sequence":3,"type":"plan","detail":"prior-uncommitted-run-record-three"}
+        {"sequence":4,"type":"event","name":"apfs_preparation_started","detail":"uncommitted"}
+
+        """.utf8
+      )
+      let replacementLine1 = Data("{\"sequence\":1,\"type\":\"inspection\"}\n".utf8)
+      let replacementLine2 = Data("{\"sequence\":2,\"type\":\"inventory\"}\n".utf8)
+      XCTAssertLessThan(
+        replacementLine1.count + replacementLine2.count,
+        retiredFourLineJournal.count
+      )
+
+      // Sub-case A: Client attaches right after `setActiveBindingDigest` (reading the
+      // retired 4-line uncommitted journal), then reconciliation retires that journal
+      // and a fresh replacement journal emits shorter lines 1 & 2. Both raw and typed
+      // sinks (through `TypedEngineProgressClientRelay`) must receive lines 1 & 2 intact.
+      do {
+        try atomicWrite0600(retiredFourLineJournal, to: journalURL)
+        let hub = TypedHelperProgressHub()
+        let (runID, submitterSubID) = hub.beginRun(
+          bindingDigest: nil,
+          submitterTypedSink: RecordingTypedSink(),
+          submitterJournalSink: nil
+        )
+        hub.setActiveBindingDigest(bindingDigest)
+
+        let rawChunks = RecordingJournalSink()
+        let typedEvents = RecordingTypedSink()
+        let relay = TypedEngineProgressClientRelay(
+          journalHandler: { rawChunks.journalDidAppend($0) },
+          typedHandler: { typedEvents.didEmitTypedProgress($0) },
+          deferLiveDelivery: true
+        )
+        let (reply, subID) = try hub.attach(
+          bindingDigest: bindingDigest,
+          workingDirectory: root,
+          expectedOwner: geteuid(),
+          typedSink: XPCTypedProgressSink(client: relay),
+          journalSink: XPCJournalProgressSink(client: relay),
+          embedReplayInReply: true
+        )
+        XCTAssertTrue(reply.isActive)
+        XCTAssertNotNil(subID)
+        XCTAssertEqual(reply.journalOffsetBytes, UInt64(retiredFourLineJournal.count))
+        relay.deliverInlineReplayAndRelease(reply: reply)
+
+        // Simulate UncommittedAPFSJournalReconciler retiring the uncommitted journal,
+        // followed by a fresh bridge emitting the replacement journal from sequence 1.
+        try FileManager.default.removeItem(at: journalURL)
+        hub.noteJournalRetired(bindingDigest: bindingDigest)
+        let bridge = TypedHelperProgressJournalBridge(hub: hub, expectFreshJournal: true)
+        bridge.journalDidAppend(replacementLine1)
+        bridge.journalDidAppend(replacementLine2)
+
+        XCTAssertTrue(
+          typedEvents.events.contains(where: {
+            $0.kind == .journalReset && $0.journalLines == replacementLine1
+          })
+        )
+        XCTAssertTrue(
+          typedEvents.events.contains(where: {
+            $0.kind == .journalAppend && $0.journalLines == replacementLine2
+          })
+        )
+        let rawStrings = rawChunks.chunks.compactMap { String(data: $0, encoding: .utf8) }
+        XCTAssertTrue(rawStrings.contains(String(decoding: replacementLine1, as: UTF8.self)))
+        XCTAssertTrue(rawStrings.contains(String(decoding: replacementLine2, as: UTF8.self)))
+
+        hub.endRun(runID: runID, submitterSubscriberID: submitterSubID)
+        XCTAssertEqual(hub.activeSubscriberCount, 0)
+      }
+
+      // Sub-case B: Retirement and replacement line 1 happen WHILE the reconnecting
+      // subscriber is still `isReplaying == true` (draining after snapping the retired
+      // 4-line journal). `noteJournalRetired` must reset its buffered offset to 0 so
+      // replacement lines 1 & 2 are delivered intact without trimming.
+      do {
+        final class ReentrantRetireSink: TypedHelperProgressSink, @unchecked Sendable {
+          private let lock = NSLock()
+          private var storage = [TypedHelperProgressEvent]()
+          private var triggered = false
+          var onFirstEvent: (@Sendable () -> Void)?
+
+          var events: [TypedHelperProgressEvent] { lock.withLock { storage } }
+
+          func didEmitTypedProgress(_ event: TypedHelperProgressEvent) {
+            let trigger = lock.withLock { () -> (@Sendable () -> Void)? in
+              storage.append(event)
+              if !triggered {
+                triggered = true
+                return onFirstEvent
+              }
+              return nil
+            }
+            trigger?()
+          }
+        }
+
+        try atomicWrite0600(retiredFourLineJournal, to: journalURL)
+        let hub = TypedHelperProgressHub()
+        let (runID, submitterSubID) = hub.beginRun(
+          bindingDigest: bindingDigest,
+          submitterTypedSink: RecordingTypedSink(),
+          submitterJournalSink: nil
+        )
+        let rawSink = RecordingJournalSink()
+        let typedSink = ReentrantRetireSink()
+        typedSink.onFirstEvent = {
+          hub.noteJournalRetired(bindingDigest: bindingDigest)
+          // Even without `expectFreshJournal: true`, `noteJournalRetired` alone
+          // resets the replaying subscriber's offset so initial replacement lines
+          // emitted as `.journalAppend` are never trimmed against the retired journal.
+          let bridge = TypedHelperProgressJournalBridge(hub: hub, expectFreshJournal: false)
+          bridge.journalDidAppend(replacementLine1)
+          bridge.journalDidAppend(replacementLine2)
+        }
+        let (reply, subID) = try hub.attach(
+          bindingDigest: bindingDigest,
+          workingDirectory: root,
+          expectedOwner: geteuid(),
+          typedSink: typedSink,
+          journalSink: rawSink,
+          embedReplayInReply: true,
+          beforeSnapshotReadHook: {
+            hub.emitHelperPhase("reconciling_journal")
+          }
+        )
+        XCTAssertTrue(reply.isActive)
+        XCTAssertNotNil(subID)
+        let deliveredTypedLines = typedSink.events.compactMap(\.journalLines)
+        XCTAssertEqual(deliveredTypedLines, [replacementLine1, replacementLine2])
+        XCTAssertEqual(rawSink.chunks, [replacementLine1, replacementLine2])
+
+        hub.endRun(runID: runID, submitterSubscriberID: submitterSubID)
+        XCTAssertEqual(hub.activeSubscriberCount, 0)
       }
     }
 

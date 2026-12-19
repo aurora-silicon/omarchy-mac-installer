@@ -949,6 +949,18 @@
           }
         }
 
+        var retiredCurrentJournal = false
+        if reconciliationOutcome == .reconciled,
+          let currentJournalURL = EngineJournalLocator.journalURL(
+            workingDirectory: workingDirectory,
+            bindingDigest: package.bindingDigest
+          ),
+          !FileManager.default.fileExists(atPath: currentJournalURL.path)
+        {
+          retiredCurrentJournal = true
+          progressHub.noteJournalRetired(bindingDigest: package.bindingDigest)
+        }
+
         // Preserve prior-boot recovery evidence (trapped-space observations,
         // tight-notch checkpoints, boot-session marker) when reconciliation
         // explicitly refused an uncommitted APFS journal.
@@ -967,7 +979,10 @@
           workingDirectory: workingDirectory,
           bindingDigest: package.bindingDigest
         ) {
-          let bridge = TypedHelperProgressJournalBridge(hub: progressHub)
+          let bridge = TypedHelperProgressJournalBridge(
+            hub: progressHub,
+            expectFreshJournal: retiredCurrentJournal
+          )
           let started = EngineJournalTailer(
             journalURL: journalURL,
             expectedOwner: geteuid(),
