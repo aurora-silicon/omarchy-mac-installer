@@ -73,7 +73,7 @@ CATEGORY_LIMITS = {
     "ipsw_input": 512 << 20,
     "installed_system_wifi": 256 << 20,
 }
-MAX_TOTAL_BUNDLE_BYTES = 1536 << 20
+MAX_TOTAL_BUNDLE_BYTES = 1024 << 20
 MAX_ERROR_MESSAGE_CHARS = 512
 MAX_WARNING_MESSAGE_CHARS = 256
 MAX_WARNINGS = 32
@@ -847,7 +847,7 @@ def _validate_relative_bundle_path(raw: object, expected_prefix: str) -> str:
     if (
         not isinstance(raw, str)
         or not raw
-        or len(raw) > 1024
+        or len(raw.encode("utf-8")) > 1024
         or raw.startswith("/")
         or raw.endswith("/")
         or "\\" in raw
@@ -860,7 +860,7 @@ def _validate_relative_bundle_path(raw: object, expected_prefix: str) -> str:
     if len(parts) < 2 or parts[0] != expected_prefix:
         raise InvalidBundleError(f"bundle path outside category prefix {expected_prefix}: {raw}")
     for part in parts:
-        if not part or part in (".", "..") or part.startswith("."):
+        if not part or len(part.encode("utf-8")) > 255 or part in (".", "..") or part.startswith("."):
             raise InvalidBundleError(f"unsafe bundle path component in: {raw}")
     if is_forbidden_key_path(raw):
         raise InvalidBundleError(f"forbidden device-private key file in bundle: {raw}")
@@ -2419,18 +2419,35 @@ def execute_offline_parse(
             stage_fd = -1
             os.rmdir(stage_name, dir_fd=output_dir_fd)
             os.fsync(output_dir_fd)
-        except BaseException:
+        except BaseException as error:
             if stage_fd >= 0:
                 os.close(stage_fd)
+                stage_fd = -1
+            rollback_errors: list[str] = []
             for pub in published_dirs:
                 try:
                     _rmtree_at(output_dir_fd, pub)
-                except OSError:
-                    pass
+                except OSError as rm_error:
+                    rollback_errors.append(f"rollback {pub}: {sanitize_message(rm_error)}")
             try:
                 _rmtree_at(output_dir_fd, stage_name)
-            except OSError:
-                pass
+            except OSError as rm_error:
+                rollback_errors.append(f"rollback {stage_name}: {sanitize_message(rm_error)}")
+            try:
+                os.fsync(output_dir_fd)
+            except OSError as sync_error:
+                rollback_errors.append(f"fsync output_dir: {sanitize_message(sync_error)}")
+            if rollback_errors and isinstance(error, Exception):
+                base_code = error.code if isinstance(error, OfflineWorkerError) else "publish_failed"
+                base_msg = (
+                    error.safe_message
+                    if isinstance(error, OfflineWorkerError)
+                    else sanitize_message(error)
+                )
+                raise OfflineWorkerError(
+                    base_code,
+                    f"{base_msg}; rollback failed: {'; '.join(rollback_errors)}",
+                ) from error
             raise
 
         return {

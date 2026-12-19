@@ -608,6 +608,9 @@ class ImportIsolationAndSubprocessBanTests(unittest.TestCase):
         self.assertNotIn("from asahi_firmware import als", source_text)
 
     def test_fresh_interpreter_import_loads_no_forbidden_control_plane_modules(self):
+        # Unmodified existing `omarchy_{als,wifi,mesa,mt7932}.py` carry inert top-level
+        # stdlib imports (`subprocess`/`shutil`); Phase 5B forbids editing them, and
+        # `_install_offline_audit_hook()` blocks all runtime subprocess/network/device calls.
         forbidden = sorted(FORBIDDEN_MODULES - {"subprocess", "shutil", "urllib", "socket", "http", "pty"})
         code = (
             "import json, sys; import omarchy_offline_firmware_worker; "
@@ -1498,9 +1501,125 @@ class AtomicResultRollbackTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.output), [])
         self.assertIn("fsync result dir: EIO", stderr_capture.getvalue())
 
+    def test_publish_partial_rename_failure_surfaces_rollback_and_fsync_errors(self):
+        real_rename = os.rename
+        real_fsync = os.fsync
+        real_rmtree = worker._rmtree_at
+        rename_failed = False
+        fsync_after_fail = 0
+
+        def fail_second_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            nonlocal rename_failed
+            if src == "asahi" and dst == "asahi":
+                rename_failed = True
+                raise OSError(errno.ENOSPC, "no space left on device")
+            return real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        def rmtree_with_error(parent_fd, name):
+            if rename_failed and name == "vendorfw":
+                real_rmtree(parent_fd, name)
+                raise OSError(errno.EIO, "rollback vendorfw I/O error")
+            return real_rmtree(parent_fd, name)
+
+        def fsync_after_rollback(fd):
+            nonlocal fsync_after_fail
+            if rename_failed:
+                fsync_after_fail += 1
+                raise OSError(errno.EIO, "rollback fsync output_dir error")
+            return real_fsync(fd)
+
+        with (
+            mock.patch.object(os, "rename", side_effect=fail_second_rename),
+            mock.patch.object(worker, "_rmtree_at", side_effect=rmtree_with_error),
+            mock.patch.object(os, "fsync", side_effect=fsync_after_rollback),
+        ):
+            with self.assertRaises(worker.OfflineWorkerError) as ctx:
+                worker.execute_offline_parse(self.bundle, self.output, firmware_modules=self.fw)
+        self.assertEqual(ctx.exception.code, "publish_failed")
+        self.assertIn("rollback failed", ctx.exception.safe_message)
+        self.assertIn("rollback vendorfw", ctx.exception.safe_message)
+        self.assertIn("fsync output_dir", ctx.exception.safe_message)
+        self.assertEqual(fsync_after_fail, 1)
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_schema_v1_total_byte_cap_and_utf8_path_component_bounds(self):
+        # R2-B3: Python total bundle byte limit matches Swift (1024 MiB exact).
+        self.assertEqual(worker.MAX_TOTAL_BUNDLE_BYTES, 1024 << 20)
+        sha = "a" * 64
+
+        def manifest_with_sizes(rec_size: int, ipsw_size: int, wifi_size: int) -> dict[str, object]:
+            m = _base_manifest()
+            m["recovery_inputs"]["bluetooth_files"] = [
+                {
+                    "relative_path": "recovery_inputs/bluetooth/a.bin",
+                    "size_bytes": rec_size,
+                    "sha256": sha,
+                    "category": "recovery_input",
+                }
+            ]
+            m["ipsw_inputs"]["fud_firmware_files"] = [
+                {
+                    "relative_path": "ipsw_inputs/fud_firmware/j314s/a.im4p",
+                    "size_bytes": ipsw_size,
+                    "sha256": sha,
+                    "category": "ipsw_input",
+                }
+            ]
+            if wifi_size > 0:
+                m["installed_system_wifi"] = {
+                    "source_volume_read_only": True,
+                    "files": [
+                        {
+                            "relative_path": "installed_system_wifi/C-4387__s-C2/a.trx",
+                            "size_bytes": wifi_size,
+                            "sha256": sha,
+                            "category": "installed_system_wifi",
+                        }
+                    ],
+                }
+            return m
+
+        # Exact 1024 MiB passes; 1024 MiB + 1 fails.
+        worker.parse_manifest_json(manifest_with_sizes(512 << 20, 512 << 20, 0))
+        with self.assertRaisesRegex(worker.InvalidBundleError, "total byte cap"):
+            worker.parse_manifest_json(manifest_with_sizes(512 << 20, 512 << 20, 1))
+
+        # Exact 255-byte ASCII and multibyte UTF-8 components pass; 256-byte components fail.
+        prefix = "recovery_inputs/bluetooth/"
+        worker._validate_relative_bundle_path(prefix + "a" * 255, "recovery_inputs")
+        with self.assertRaisesRegex(worker.InvalidBundleError, "unsafe bundle path component"):
+            worker._validate_relative_bundle_path(prefix + "a" * 256, "recovery_inputs")
+
+        utf8_255 = "é" * 127 + "a"  # 255 UTF-8 bytes
+        utf8_256 = "é" * 128  # 256 UTF-8 bytes (len == 128 chars!)
+        self.assertEqual(len(utf8_255.encode("utf-8")), 255)
+        self.assertEqual(len(utf8_256.encode("utf-8")), 256)
+        worker._validate_relative_bundle_path(prefix + utf8_255, "recovery_inputs")
+        with self.assertRaisesRegex(worker.InvalidBundleError, "unsafe bundle path component"):
+            worker._validate_relative_bundle_path(prefix + utf8_256, "recovery_inputs")
+
+        # Exact 1024-byte UTF-8 total path passes; 1025-byte UTF-8 total path fails.
+        seg200 = "a" * 200
+        # len("recovery_inputs/") = 16; 4*200 + 4 slashes = 804; 16 + 804 = 820 -> 204 bytes left
+        path_1024 = "recovery_inputs/" + "/".join([seg200] * 4) + "/" + ("b" * 204)
+        self.assertEqual(len(path_1024.encode("utf-8")), 1024)
+        worker._validate_relative_bundle_path(path_1024, "recovery_inputs")
+        with self.assertRaisesRegex(worker.InvalidBundleError, "invalid relative bundle path"):
+            worker._validate_relative_bundle_path(path_1024 + "c", "recovery_inputs")
+        # Multibyte path whose char count < 1024 but UTF-8 byte length == 1025 fails!
+        utf8_1025 = "recovery_inputs/" + "/".join([seg200] * 4) + "/" + ("é" * 102) + "x"
+        self.assertEqual(len(utf8_1025.encode("utf-8")), 1025)
+        self.assertLess(len(utf8_1025), 1024)
+        with self.assertRaisesRegex(worker.InvalidBundleError, "invalid relative bundle path"):
+            worker._validate_relative_bundle_path(utf8_1025, "recovery_inputs")
+
 
 class RealLockedAsahiFirmwareIntegrationTests(unittest.TestCase):
+    EXPECTED_28_SHA256 = "0cf1aa87760f90a545298b7cef737c9b497f2cad421d79ac59f557a81f2eb146"
+
     def _extract_locked_28_asahi_firmware(self, dest_root: Path) -> None:
+        actual_sha = hashlib.sha256(CACHED_28_ENGINE.read_bytes()).hexdigest()
+        self.assertEqual(actual_sha, self.EXPECTED_28_SHA256, "locked .28 archive SHA-256 mismatch")
         with tarfile.open(CACHED_28_ENGINE, "r:*") as tf:
             for member in tf.getmembers():
                 clean = member.name.lstrip("./")

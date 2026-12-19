@@ -536,6 +536,9 @@
       var factoryBlobs: [String: Data] = [:]
       var readFactoryNames: [String] = []
       var ioregSnapshots: [IORegSnapshotKind: Data] = [:]
+      var ioregErrors: [IORegSnapshotKind: Error] = [:]
+      var errorOnFactoryList: Error?
+      var factoryReadErrors: [String: Error] = [:]
       var recoveryInputs = LiveRecoveryInputTree()
       var ipswInputs = LiveIPSWInputTree()
       var systemWiFi: LiveInstalledSystemWiFiTree?
@@ -547,11 +550,13 @@
       }
 
       func listFactoryDataEntries() throws -> [LiveFactoryEntryDescriptor] {
-        factoryEntries
+        if let errorOnFactoryList { throw errorOnFactoryList }
+        return factoryEntries
       }
 
       func readFactoryDataEntry(named name: String, maxBytes: UInt64) throws -> Data {
         readFactoryNames.append(name)
+        if let err = factoryReadErrors[name] { throw err }
         guard let data = factoryBlobs[name] else {
           throw PrivilegedFirmwareAcquisitionError.emptyInput(name)
         }
@@ -559,7 +564,8 @@
       }
 
       func readIORegSnapshot(_ kind: IORegSnapshotKind, maxBytes: UInt64) throws -> Data? {
-        ioregSnapshots[kind]
+        if let err = ioregErrors[kind] { throw err }
+        return ioregSnapshots[kind]
       }
 
       func readRecoveryInputs(maxBytes: UInt64) throws -> LiveRecoveryInputTree {
@@ -1257,12 +1263,18 @@
     }
 
     func testAdapterARealLocked28AsahiFirmwareEndToEndWhenCachePresent() throws {
+      let expected28SHA256 =
+        "0cf1aa87760f90a545298b7cef737c9b497f2cad421d79ac59f557a81f2eb146"
       let cachedEngine = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(
-          ".cache/omarchy-engine/0cf1aa87760f90a545298b7cef737c9b497f2cad421d79ac59f557a81f2eb146")
+        .appendingPathComponent(".cache/omarchy-engine/\(expected28SHA256)")
       guard FileManager.default.fileExists(atPath: cachedEngine.path) else {
         throw XCTSkip("locked .28 engine archive not cached on this machine")
       }
+      XCTAssertEqual(
+        sha256Hex(try Data(contentsOf: cachedEngine)),
+        expected28SHA256,
+        "locked .28 engine archive SHA-256 mismatch"
+      )
 
       let pkgDir = try makePrivateDir("real-28-asahi-pkg")
       // Extract ONLY asahi_firmware/*.py from the locked .28 archive.
@@ -2177,6 +2189,229 @@
       )
       XCTAssertEqual(warnResult.warnings.count, 1)
       XCTAssertFalse(warnResult.warnings[0].message.contains("WarnSecretToken42"))
+    }
+
+    // MARK: - 4. Round 3 Surgical Regression Tests (R2-B1, R2-B2, R2-B3, Trailing PAX)
+
+    func testRound3TransactionalOptionalMesaFactoryUnifiedErrorPolicyUTF8BoundsAndTrailingPAX()
+      throws
+    {
+      let stagingParent = try makePrivateDir("r3-acq")
+      let hostNeoOpt = FirmwareHostMetadata(
+        deviceClass: "j700ap",
+        deviceIdentifier: "apple,j700",
+        chipID: "0x8140",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [],
+        optionalPeripherals: [.radio, .touchID]
+      )
+      let spi2PresentPlist = try makePlist([
+        [
+          "IORegistryEntryName": "arm-io",
+          "IORegistryEntryChildren": [["IORegistryEntryName": "spi2@385108000"]],
+        ]
+      ])
+
+      // 1. R2-B1: SPI2 present, optional Touch ID, valid seal-* + invalid trustobject-current
+      // must NOT leave seal-* on disk as an unlisted file; acquisition & validateBundle succeed!
+      let badTrustReader = MockLiveFirmwareReader()
+      let seal = makeSyntheticSeal()
+      badTrustReader.iscImage = Data(repeating: 0, count: 64) + makeSyntheticFSC2IMG4()
+      badTrustReader.ioregSnapshots[.armIOSPI2] = spi2PresentPlist
+      badTrustReader.factoryEntries = [
+        LiveFactoryEntryDescriptor(name: "seal-0000", sizeBytes: UInt64(seal.count)),
+        LiveFactoryEntryDescriptor(name: "trustobject-current", sizeBytes: 12),
+      ]
+      badTrustReader.factoryBlobs = [
+        "seal-0000": seal,
+        "trustobject-current": Data("ORPHAN_TRUST".utf8),
+      ]
+      let badTrustBundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: hostNeoOpt),
+        reader: badTrustReader,
+        stagingParentDirectory: stagingParent
+      )
+      XCTAssertNil(badTrustBundle.manifest.iscFactory.sealRecord)
+      XCTAssertNil(badTrustBundle.manifest.iscFactory.trustObject)
+      XCTAssertNil(badTrustBundle.manifest.iscFactory.trustObjectCurrent)
+      let revalidated = try FirmwareAcquisitionManifest.validateBundle(
+        at: badTrustBundle.bundleDirectoryURL
+      )
+      XCTAssertEqual(revalidated, badTrustBundle)
+
+      // 2. R2-B2: Optional factory reader I/O failure degrades cleanly on Neo...
+      let ioErr = NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+      let ioListReader = MockLiveFirmwareReader()
+      ioListReader.ioregSnapshots[.armIOSPI2] = spi2PresentPlist
+      ioListReader.errorOnFactoryList = ioErr
+      let ioListBundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: hostNeoOpt),
+        reader: ioListReader,
+        stagingParentDirectory: stagingParent
+      )
+      XCTAssertNil(ioListBundle.manifest.iscFactory.sealRecord)
+      XCTAssertNil(ioListBundle.manifest.ioregSnapshots.bwc2Record)
+
+      let ioReadReader = MockLiveFirmwareReader()
+      ioReadReader.ioregSnapshots[.armIOSPI2] = spi2PresentPlist
+      ioReadReader.factoryEntries = [
+        LiveFactoryEntryDescriptor(name: "seal-0000", sizeBytes: 16),
+        LiveFactoryEntryDescriptor(name: "BWC2-0000", sizeBytes: 16),
+      ]
+      ioReadReader.factoryReadErrors = [
+        "seal-0000": ioErr,
+        "BWC2-0000": ioErr,
+      ]
+      let ioReadBundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: hostNeoOpt),
+        reader: ioReadReader,
+        stagingParentDirectory: stagingParent
+      )
+      XCTAssertNil(ioReadBundle.manifest.iscFactory.sealRecord)
+      XCTAssertNil(ioReadBundle.manifest.ioregSnapshots.bwc2Record)
+
+      // ...while security violations on an optional Neo snapshot STILL fail fatal!
+      let secSnapReader = MockLiveFirmwareReader()
+      secSnapReader.ioregErrors[.chosen] = PrivilegedFirmwareAcquisitionError.symlinkInputRejected(
+        "ioreg_snapshots/chosen.plist"
+      )
+      XCTAssertThrowsError(
+        try PrivilegedFirmwareAcquisition().acquire(
+          request: FirmwareAcquisitionRequest.standard(for: hostNeoOpt),
+          reader: secSnapReader,
+          stagingParentDirectory: stagingParent
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? PrivilegedFirmwareAcquisitionError,
+          .symlinkInputRejected("ioreg_snapshots/chosen.plist")
+        )
+      }
+
+      // 3. R2-B3: Schema v1 1024 MiB total cap + UTF-8 path (1024 B) & component (255 B) bounds.
+      XCTAssertEqual(FirmwareCaptureLimits.default.maxTotalBundleBytes, 1_073_741_824)
+      let sha = String(repeating: "a", count: 64)
+      let exactCapManifest = FirmwareAcquisitionManifest(
+        host: hostNeoOpt,
+        recoveryInputs: RecoveryInputsCaptureSection(
+          bluetoothFiles: [
+            FirmwareCapturedFile(
+              relativePath: "recovery_inputs/bluetooth/a.bin",
+              sizeBytes: 512 * 1024 * 1024,
+              sha256: sha,
+              category: .recoveryInput
+            )
+          ]
+        ),
+        ipswInputs: IPSWInputsCaptureSection(
+          fudFirmwareFiles: [
+            FirmwareCapturedFile(
+              relativePath: "ipsw_inputs/fud_firmware/j700/a.im4p",
+              sizeBytes: 512 * 1024 * 1024,
+              sha256: sha,
+              category: .ipswInput
+            )
+          ]
+        )
+      )
+      try exactCapManifest.validateStructure()
+
+      let overCapManifest = FirmwareAcquisitionManifest(
+        host: hostNeoOpt,
+        recoveryInputs: exactCapManifest.recoveryInputs,
+        ipswInputs: exactCapManifest.ipswInputs,
+        installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+          sourceVolumeReadOnly: true,
+          files: [
+            FirmwareCapturedFile(
+              relativePath: "installed_system_wifi/C-4387__s-C2/a.trx",
+              sizeBytes: 1,
+              sha256: sha,
+              category: .installedSystemWiFi
+            )
+          ]
+        )
+      )
+      XCTAssertThrowsError(try overCapManifest.validateStructure()) { error in
+        guard case .totalByteLimitExceeded = error as? FirmwareAcquisitionManifestError else {
+          return XCTFail("expected totalByteLimitExceeded, got \(error)")
+        }
+      }
+
+      let prefix = "recovery_inputs/bluetooth/"
+      try FirmwareAcquisitionManifest.validateRelativeBundlePath(
+        prefix + String(repeating: "a", count: 255), requiredPrefix: "recovery_inputs"
+      )
+      XCTAssertThrowsError(
+        try FirmwareAcquisitionManifest.validateRelativeBundlePath(
+          prefix + String(repeating: "a", count: 256), requiredPrefix: "recovery_inputs"
+        )
+      )
+      let utf8255 = String(repeating: "é", count: 127) + "a"
+      let utf8256 = String(repeating: "é", count: 128)
+      XCTAssertEqual(utf8255.utf8.count, 255)
+      XCTAssertEqual(utf8256.utf8.count, 256)
+      try FirmwareAcquisitionManifest.validateRelativeBundlePath(
+        prefix + utf8255, requiredPrefix: "recovery_inputs"
+      )
+      XCTAssertThrowsError(
+        try FirmwareAcquisitionManifest.validateRelativeBundlePath(
+          prefix + utf8256, requiredPrefix: "recovery_inputs"
+        )
+      )
+      let seg200 = String(repeating: "a", count: 200)
+      let path1024 =
+        "recovery_inputs/\(seg200)/\(seg200)/\(seg200)/\(seg200)/"
+        + String(repeating: "b", count: 204)
+      XCTAssertEqual(path1024.utf8.count, 1_024)
+      try FirmwareAcquisitionManifest.validateRelativeBundlePath(
+        path1024, requiredPrefix: "recovery_inputs"
+      )
+      XCTAssertThrowsError(
+        try FirmwareAcquisitionManifest.validateRelativeBundlePath(
+          path1024 + "c", requiredPrefix: "recovery_inputs"
+        )
+      )
+      let utf81025 =
+        "recovery_inputs/\(seg200)/\(seg200)/\(seg200)/\(seg200)/"
+        + String(repeating: "é", count: 102) + "x"
+      XCTAssertEqual(utf81025.utf8.count, 1_025)
+      XCTAssertThrowsError(
+        try FirmwareAcquisitionManifest.validateRelativeBundlePath(
+          utf81025, requiredPrefix: "recovery_inputs"
+        )
+      )
+
+      // 4. Polish: Trailing unconsumed PAX 'x' header at end of TAR rejected.
+      let paxPayload = Array("19 path=brcm/a.bin\n".utf8)
+      var paxHeader = [UInt8](repeating: 0, count: 512)
+      for (i, b) in Array("PaxHeader/a.bin".utf8).enumerated() { paxHeader[i] = b }
+      for (i, b) in Array("0000644\0".utf8).enumerated() { paxHeader[100 + i] = b }
+      for (i, b) in Array(String(format: "%011o\0", paxPayload.count).utf8).enumerated() {
+        paxHeader[124 + i] = b
+      }
+      paxHeader[156] = 0x78  // PAX 'x'
+      for i in 148..<156 { paxHeader[i] = 0x20 }
+      let paxSum = paxHeader.reduce(UInt64(0)) { $0 + UInt64($1) }
+      for (i, b) in Array(String(format: "%06o\0 ", paxSum).utf8).enumerated() {
+        paxHeader[148 + i] = b
+      }
+      var danglingPaxTar = Data(paxHeader)
+      danglingPaxTar.append(contentsOf: paxPayload)
+      danglingPaxTar.append(Data(repeating: 0, count: 512 - paxPayload.count))
+      danglingPaxTar.append(Data(repeating: 0, count: 1024))
+      XCTAssertThrowsError(
+        try FirmwareOutputContractVerifier.parseAndValidateTar(
+          danglingPaxTar,
+          label: "dangling-pax.tar",
+          requireRegularFiles: false
+        )
+      ) { error in
+        guard case .invalidTarArchive = error as? FirmwareOutputContractError else {
+          return XCTFail("expected invalidTarArchive for unconsumed PAX header, got \(error)")
+        }
+      }
     }
   }
 #endif

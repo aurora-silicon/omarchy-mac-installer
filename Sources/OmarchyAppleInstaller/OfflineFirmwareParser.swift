@@ -872,6 +872,11 @@
           "\(label) is truncated (missing end-of-archive zero blocks)"
         )
       }
+      guard nextPAX.isEmpty, nextGNULongName == nil, nextGNULongLink == nil else {
+        throw FirmwareOutputContractError.invalidTarArchive(
+          "\(label) has trailing unconsumed PAX or GNU extended header"
+        )
+      }
       if requireRegularFiles && regularFiles.isEmpty {
         throw FirmwareOutputContractError.invalidTarArchive("\(label) contains no regular files")
       }

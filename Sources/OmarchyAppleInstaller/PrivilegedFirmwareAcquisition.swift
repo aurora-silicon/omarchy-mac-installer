@@ -411,12 +411,13 @@
             maxBytes: limits.maxFactoryMetadataFileBytes
           )
         } catch {
-          // B7(f): Do not abort acquisition if an optional Neo snapshot fails;
-          // let the offline worker emit the standardized optional warning.
-          if isNeo && kind == .chosen && !neoRadioRequired {
-            continue
-          }
-          if isNeo && kind == .armIOSPI2 && !neoTouchIDRequired {
+          // B7(f) / R2-B2: Do not abort acquisition if an optional Neo snapshot
+          // hits a recoverable unavailability error; security/integrity errors
+          // always fail fatal.
+          let isOptionalNeoSnapshot =
+            (isNeo && kind == .chosen && !neoRadioRequired)
+            || (isNeo && kind == .armIOSPI2 && !neoTouchIDRequired)
+          if isOptionalNeoSnapshot && isRecoverableOptionalError(error) {
             continue
           }
           throw error
@@ -499,14 +500,8 @@
               perFileLimit: limits.maxFactoryMetadataFileBytes
             )
           }
-        } catch let error as PrivilegedFirmwareAcquisitionError {
-          if isNeo && !neoTouchIDRequired && isOptionalAcquisitionRecoverable(error) {
-            mesaCalibrationFile = nil
-          } else {
-            throw error
-          }
         } catch {
-          if isNeo && !neoTouchIDRequired {
+          if isNeo && !neoTouchIDRequired && isRecoverableOptionalError(error) {
             mesaCalibrationFile = nil
           } else {
             throw error
@@ -525,7 +520,20 @@
         effectiveCollectMesaFactory || request.collectBWC2Record || request.collectHmCARecords
         || !explicitFactoryNames.isEmpty
       if needsFactoryListing {
-        let entries = try reader.listFactoryDataEntries()
+        let factoryListingOnlyOptionalNeo =
+          isNeo && !request.collectHmCARecords && explicitFactoryNames.isEmpty
+          && !(effectiveCollectMesaFactory && neoTouchIDRequired)
+          && !(request.collectBWC2Record && neoRadioRequired)
+        let entries: [LiveFactoryEntryDescriptor]
+        do {
+          entries = try reader.listFactoryDataEntries()
+        } catch {
+          if factoryListingOnlyOptionalNeo && isRecoverableOptionalError(error) {
+            entries = []
+          } else {
+            throw error
+          }
+        }
         try captureFactoryEntries(
           entries,
           request: request,
@@ -722,18 +730,22 @@
       return verifiedBundle
     }
 
-    private func isOptionalAcquisitionRecoverable(
-      _ error: PrivilegedFirmwareAcquisitionError
-    ) -> Bool {
-      switch error {
-      case .invalidMesaCalibration, .ambiguousFactoryRecord, .trustObjectValidationFailed,
-        .emptyInput:
-        return true
-      default:
-        // Security violations (symlinks, forbidden keys, byte caps, unsafe paths)
-        // NEVER downgrade to optional warnings!
-        return false
+    /// Unified classifier for optional Neo peripheral acquisition failures:
+    /// security, integrity, cap, and staging-persistence errors ALWAYS fail
+    /// fatal, while missing/invalid optional peripheral inputs and reader
+    /// unavailability errors degrade cleanly so the offline worker emits the
+    /// standardized optional warning.
+    private func isRecoverableOptionalError(_ error: any Error) -> Bool {
+      if let acqError = error as? PrivilegedFirmwareAcquisitionError {
+        switch acqError {
+        case .invalidMesaCalibration, .ambiguousFactoryRecord, .trustObjectValidationFailed,
+          .emptyInput:
+          return true
+        default:
+          return false
+        }
       }
+      return true
     }
 
     private func captureFactoryEntries(
@@ -820,6 +832,13 @@
 
       if !sealCandidates.isEmpty || !trustNamedCandidates.isEmpty || trustCurrentCandidate != nil {
         let mustFailMesa = !isNeo || neoTouchIDRequired || !explicitFactoryNames.isEmpty
+        var stagedSeal: (name: String, bytes: Data)?
+        var stagedTrustNamed: (name: String, bytes: Data)?
+        var stagedTrustCurrent: Data?
+        var mesaValidationSucceeded = false
+
+        // R2-B1: Read and validate ALL Mesa factory entries in memory FIRST so
+        // an optional Touch ID failure never leaves an unlisted file on disk.
         do {
           if sealCandidates.count > 1 {
             throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
@@ -829,12 +848,7 @@
           }
           if let seal = sealCandidates.first {
             let bytes = try readBoundedFactoryEntry(seal, reader: reader)
-            sealFile = try writer.writeFile(
-              relativePath: "isc_factory/factory/\(seal.name)",
-              data: bytes,
-              category: .iscFactory,
-              perFileLimit: limits.maxFactoryMetadataFileBytes
-            )
+            stagedSeal = (name: seal.name, bytes: bytes)
           }
 
           if let current = trustCurrentCandidate {
@@ -855,18 +869,8 @@
                 "trustobject-current bytes differ from named \(named.name)"
               )
             }
-            trustObjectFile = try writer.writeFile(
-              relativePath: "isc_factory/factory/\(named.name)",
-              data: namedBytes,
-              category: .iscFactory,
-              perFileLimit: limits.maxFactoryMetadataFileBytes
-            )
-            trustObjectCurrentFile = try writer.writeFile(
-              relativePath: "isc_factory/factory/trustobject-current",
-              data: currentBytes,
-              category: .iscFactory,
-              perFileLimit: limits.maxFactoryMetadataFileBytes
-            )
+            stagedTrustNamed = (name: named.name, bytes: namedBytes)
+            stagedTrustCurrent = currentBytes
           } else if !trustNamedCandidates.isEmpty {
             guard trustNamedCandidates.count == 1, let sole = trustNamedCandidates.first else {
               throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
@@ -883,15 +887,11 @@
                 "trustobject digest does not match filename \(sole.name)"
               )
             }
-            trustObjectFile = try writer.writeFile(
-              relativePath: "isc_factory/factory/\(sole.name)",
-              data: namedBytes,
-              category: .iscFactory,
-              perFileLimit: limits.maxFactoryMetadataFileBytes
-            )
+            stagedTrustNamed = (name: sole.name, bytes: namedBytes)
           }
-        } catch let error as PrivilegedFirmwareAcquisitionError {
-          if !mustFailMesa && isOptionalAcquisitionRecoverable(error) {
+          mesaValidationSucceeded = true
+        } catch {
+          if !mustFailMesa && isRecoverableOptionalError(error) {
             sealFile = nil
             trustObjectFile = nil
             trustObjectCurrentFile = nil
@@ -899,10 +899,38 @@
             throw error
           }
         }
+
+        if mesaValidationSucceeded {
+          if let seal = stagedSeal {
+            sealFile = try writer.writeFile(
+              relativePath: "isc_factory/factory/\(seal.name)",
+              data: seal.bytes,
+              category: .iscFactory,
+              perFileLimit: limits.maxFactoryMetadataFileBytes
+            )
+          }
+          if let named = stagedTrustNamed {
+            trustObjectFile = try writer.writeFile(
+              relativePath: "isc_factory/factory/\(named.name)",
+              data: named.bytes,
+              category: .iscFactory,
+              perFileLimit: limits.maxFactoryMetadataFileBytes
+            )
+          }
+          if let currentBytes = stagedTrustCurrent {
+            trustObjectCurrentFile = try writer.writeFile(
+              relativePath: "isc_factory/factory/trustobject-current",
+              data: currentBytes,
+              category: .iscFactory,
+              perFileLimit: limits.maxFactoryMetadataFileBytes
+            )
+          }
+        }
       }
 
       if !bwc2Candidates.isEmpty {
         let mustFailRadio = !isNeo || neoRadioRequired || !explicitFactoryNames.isEmpty
+        var stagedBWC2: (name: String, bytes: Data)?
         do {
           if bwc2Candidates.count > 1 {
             throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
@@ -912,19 +940,22 @@
           }
           if let bwc2 = bwc2Candidates.first {
             let bytes = try readBoundedFactoryEntry(bwc2, reader: reader)
-            bwc2File = try writer.writeFile(
-              relativePath: "ioreg_snapshots/\(bwc2.name)",
-              data: bytes,
-              category: .ioregSnapshot,
-              perFileLimit: limits.maxFactoryMetadataFileBytes
-            )
+            stagedBWC2 = (name: bwc2.name, bytes: bytes)
           }
-        } catch let error as PrivilegedFirmwareAcquisitionError {
-          if !mustFailRadio && isOptionalAcquisitionRecoverable(error) {
+        } catch {
+          if !mustFailRadio && isRecoverableOptionalError(error) {
             bwc2File = nil
           } else {
             throw error
           }
+        }
+        if let bwc2 = stagedBWC2 {
+          bwc2File = try writer.writeFile(
+            relativePath: "ioreg_snapshots/\(bwc2.name)",
+            data: bwc2.bytes,
+            category: .ioregSnapshot,
+            perFileLimit: limits.maxFactoryMetadataFileBytes
+          )
         }
       }
 
