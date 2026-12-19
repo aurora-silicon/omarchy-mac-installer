@@ -1698,7 +1698,472 @@
     case outputContractViolation(FirmwareOutputContractError)
     case workerResultMismatch(String)
     case missingRequiredPeripheralFirmware(peripheral: String, missingFiles: [String])
+    case nativeParserFailed(code: String, message: String)
     case publishFailed(String)
+  }
+
+  /// Shared security-critical lifecycle helpers used identically by BOTH
+  /// Adapter A (`PythonOfflineFirmwareParserAdapter`) and Adapter B
+  /// (`SwiftOfflineFirmwareParserAdapter`): bundle re-validation, empty private
+  /// `0700` output directory checks, sibling scratch directory creation,
+  /// required-vs-optional peripheral enforcement, atomic `RENAME_EXCL` publish
+  /// with full rollback, and diagnostic message redaction.
+  enum OfflineFirmwareAdapterSupport {
+    static func revalidateBundle(
+      _ bundle: AcquiredFirmwareBundle,
+      expectedOwner: uid_t,
+      limits: FirmwareCaptureLimits,
+      pinned25G83RadioPins: [String: PinnedRadio25G83Pin]
+    ) throws -> AcquiredFirmwareBundle {
+      let revalidatedBundle: AcquiredFirmwareBundle
+      do {
+        revalidatedBundle = try FirmwareAcquisitionManifest.validateBundle(
+          at: bundle.bundleDirectoryURL,
+          expectedOwner: expectedOwner,
+          limits: limits,
+          pinned25G83RadioPins: pinned25G83RadioPins
+        )
+      } catch let error as FirmwareAcquisitionManifestError {
+        throw OfflineFirmwareParserError.bundleValidationFailed(error)
+      }
+      guard revalidatedBundle.manifestSHA256 == bundle.manifestSHA256 else {
+        throw OfflineFirmwareParserError.bundleDigestChanged
+      }
+      return revalidatedBundle
+    }
+
+    static func openValidatedEmptyOutputDirectory(
+      _ outputDirectory: URL,
+      bundleDirectoryURL: URL,
+      expectedOwner: uid_t
+    ) throws -> (canonicalOutput: URL, outputFD: Int32, outputDev: dev_t) {
+      let canonicalOutput: URL
+      do {
+        canonicalOutput = try FirmwareBundlePOSIX.validateNoSymlinkAncestors(
+          for: outputDirectory,
+          leafMustExist: true
+        )
+      } catch {
+        throw OfflineFirmwareParserError.invalidOutputDirectory(outputDirectory.path)
+      }
+      if FirmwareBundlePOSIX.pathsOverlap(bundleDirectoryURL, canonicalOutput) {
+        throw OfflineFirmwareParserError.overlappingPaths("bundle and outputDirectory overlap")
+      }
+
+      let outputFD: Int32
+      do {
+        outputFD = try FirmwareBundlePOSIX.openValidatedPrivateDirectory(
+          at: canonicalOutput,
+          expectedOwner: expectedOwner
+        )
+      } catch {
+        throw OfflineFirmwareParserError.invalidOutputDirectory(canonicalOutput.path)
+      }
+
+      var outputStat = stat()
+      guard fstat(outputFD, &outputStat) == 0 else {
+        Darwin.close(outputFD)
+        throw OfflineFirmwareParserError.invalidOutputDirectory(canonicalOutput.path)
+      }
+
+      do {
+        guard try isDirectoryEmpty(fd: outputFD) else {
+          Darwin.close(outputFD)
+          throw OfflineFirmwareParserError.outputDirectoryNotEmpty(canonicalOutput.path)
+        }
+      } catch let error as OfflineFirmwareParserError {
+        if case .outputDirectoryNotEmpty = error {
+          throw error
+        }
+        Darwin.close(outputFD)
+        throw error
+      } catch {
+        Darwin.close(outputFD)
+        throw OfflineFirmwareParserError.invalidOutputDirectory(canonicalOutput.path)
+      }
+
+      return (canonicalOutput, outputFD, outputStat.st_dev)
+    }
+
+    static func createPrivateScratchDirectory(
+      alongside canonicalOutput: URL,
+      expectedOwner: uid_t,
+      expectedDev: dev_t
+    ) throws -> (scratchParentFD: Int32, scratchName: String, scratchURL: URL, scratchFD: Int32) {
+      let scratchParentURL = canonicalOutput.deletingLastPathComponent()
+      let scratchParentFD = open(
+        scratchParentURL.path,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      )
+      guard scratchParentFD >= 0 else {
+        throw OfflineFirmwareParserError.invalidOutputDirectory(scratchParentURL.path)
+      }
+
+      let scratchName = ".omarchy-fw-parse-\(UUID().uuidString.lowercased())"
+      guard mkdirat(scratchParentFD, scratchName, 0o700) == 0 else {
+        Darwin.close(scratchParentFD)
+        throw OfflineFirmwareParserError.processSetupFailed
+      }
+
+      let scratchURL = scratchParentURL.appendingPathComponent(scratchName, isDirectory: true)
+      let scratchFD = openat(
+        scratchParentFD,
+        scratchName,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      )
+      guard scratchFD >= 0 else {
+        FirmwareBundlePOSIX.removeTreeDescriptorRelative(
+          parentFD: scratchParentFD,
+          name: scratchName
+        )
+        Darwin.close(scratchParentFD)
+        throw OfflineFirmwareParserError.processSetupFailed
+      }
+
+      var scratchStat = stat()
+      guard fchmod(scratchFD, 0o700) == 0,
+        fstat(scratchFD, &scratchStat) == 0,
+        (scratchStat.st_mode & S_IFMT) == S_IFDIR,
+        scratchStat.st_uid == expectedOwner,
+        (scratchStat.st_mode & 0o7777) == 0o700,
+        scratchStat.st_dev == expectedDev
+      else {
+        Darwin.close(scratchFD)
+        FirmwareBundlePOSIX.removeTreeDescriptorRelative(
+          parentFD: scratchParentFD,
+          name: scratchName
+        )
+        Darwin.close(scratchParentFD)
+        throw OfflineFirmwareParserError.processSetupFailed
+      }
+
+      return (scratchParentFD, scratchName, scratchURL, scratchFD)
+    }
+
+    static func createPrivateSubdir(
+      parentFD: Int32,
+      parentURL: URL,
+      name: String
+    ) throws -> URL {
+      guard mkdirat(parentFD, name, 0o700) == 0 else {
+        throw OfflineFirmwareParserError.processSetupFailed
+      }
+      let fd = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard fd >= 0 else {
+        throw OfflineFirmwareParserError.processSetupFailed
+      }
+      defer { Darwin.close(fd) }
+      guard fchmod(fd, 0o700) == 0 else {
+        throw OfflineFirmwareParserError.processSetupFailed
+      }
+      return parentURL.appendingPathComponent(name, isDirectory: true)
+    }
+
+    static func publishStagedOutput(
+      from stageOutputURL: URL,
+      toOutputFD outputFD: Int32
+    ) throws {
+      let stageFD = open(
+        stageOutputURL.path,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      )
+      guard stageFD >= 0 else {
+        throw OfflineFirmwareParserError.publishFailed("cannot open verified staging directory")
+      }
+      defer { Darwin.close(stageFD) }
+
+      var published: [String] = []
+      do {
+        for topDir in ["vendorfw", "asahi"] {
+          guard renameatx_np(stageFD, topDir, outputFD, topDir, UInt32(RENAME_EXCL)) == 0 else {
+            throw OfflineFirmwareParserError.publishFailed(
+              "atomic publish failed for \(topDir) (errno=\(errno))"
+            )
+          }
+          published.append(topDir)
+        }
+        guard fsync(outputFD) == 0 else {
+          throw OfflineFirmwareParserError.publishFailed("fsync outputDirectory failed")
+        }
+      } catch {
+        var rollbackErrors: [String] = []
+        for pub in published {
+          rollbackErrors.append(
+            contentsOf: FirmwareBundlePOSIX.removeTreeDescriptorRelativeCollectingErrors(
+              parentFD: outputFD,
+              name: pub
+            )
+          )
+        }
+        if fsync(outputFD) != 0 {
+          rollbackErrors.append("fsync outputDirectory failed (errno=\(errno))")
+        }
+        if !rollbackErrors.isEmpty {
+          let baseMessage: String
+          if case OfflineFirmwareParserError.publishFailed(let msg) = error {
+            baseMessage = msg
+          } else {
+            baseMessage = sanitizeDiagnosticMessage(String(describing: error), limit: 256)
+          }
+          throw OfflineFirmwareParserError.publishFailed(
+            "\(baseMessage); rollback failed: \(rollbackErrors.joined(separator: "; "))"
+          )
+        }
+        throw error
+      }
+    }
+
+    static func enforcePeripheralRequirements(
+      bundle: AcquiredFirmwareBundle,
+      snapshot: FirmwareOutputParitySnapshot,
+      expectedOwner: uid_t,
+      limits: FirmwareCaptureLimits
+    ) throws {
+      let host = bundle.manifest.host
+      let names = Set(snapshot.manifestEntries.keys)
+      let required = Set(host.requiredPeripherals)
+
+      // MacBook Neo (j700ap) always requires trackpad, ALS, and 3 ISP setfiles.
+      if host.deviceClass == "j700ap" {
+        let mandatoryNeo = [
+          "apple/tpmtfw-j700.bin",
+          "apple/j700-aop-als-cal.bin",
+          "apple/isp_1921_01XX.dat",
+          "apple/isp_1922_02XX.dat",
+          "apple/isp_1925_03XX.dat",
+        ]
+        let missing = mandatoryNeo.filter { !names.contains($0) }
+        if !missing.isEmpty {
+          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+            peripheral: "j700-core",
+            missingFiles: missing
+          )
+        }
+        if !required.isDisjoint(with: [.radio, .wifi, .bluetooth]) {
+          let requiredRadio = [
+            "mediatek/mt7932/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin",
+            "mediatek/mt7932/IZUBA_W7932_2.bin",
+            "mediatek/mt7932/ppr.bin",
+            "mediatek/mt7932/oca2.bin",
+            "mediatek/mt7932/wcal.bin",
+            "mediatek/mt7932/config-original.bin",
+            "mediatek/mt7932/policy/world-XZ.bin",
+            "mediatek/mt7932/policy/US.bin",
+            "mediatek/MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
+            "mediatek/MT7932B1_OS_TypeB_0.1.133.0_260128190103.bin",
+            "mediatek/MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx",
+            "mediatek/j700-mt7932-btcal.bin",
+            "mediatek/j700-mt7932-bdaddr.bin",
+          ]
+          let missingRadio = requiredRadio.filter { !names.contains($0) }
+          if !missingRadio.isEmpty {
+            throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+              peripheral: "radio",
+              missingFiles: missingRadio
+            )
+          }
+        }
+        if required.contains(.touchID) {
+          // Defense-in-depth: independently confirm whether arm-io advertises
+          // built-in spi2; if present, `apple/mesacal-j700.bin` must exist.
+          let hasSPI2 = try bundleHasBuiltinSPI2(
+            bundle,
+            expectedOwner: expectedOwner,
+            limits: limits
+          )
+          if hasSPI2 && !names.contains("apple/mesacal-j700.bin") {
+            throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+              peripheral: "touch-id",
+              missingFiles: ["apple/mesacal-j700.bin"]
+            )
+          }
+        }
+        // Never emit or accept device-private root key `apple/msrk-j700.bin`.
+        if names.contains("apple/msrk-j700.bin") {
+          throw OfflineFirmwareParserError.outputContractViolation(
+            .forbiddenKeyInOutputArchive("apple/msrk-j700.bin")
+          )
+        }
+      }
+
+      if host.deviceClass != "j700ap" && (required.contains(.wifi) || required.contains(.bluetooth))
+      {
+        guard bundle.manifest.ioregSnapshots.wlanPlist != nil else {
+          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+            peripheral: required.contains(.wifi) ? "wifi" : "bluetooth",
+            missingFiles: ["ioreg_snapshots/wlan.plist"]
+          )
+        }
+      }
+      if required.contains(.wifi) && host.deviceClass != "j700ap" {
+        let hasWiFi = names.contains { $0.hasPrefix("brcm/brcmfmac") && $0.hasSuffix(".bin") }
+        if !hasWiFi {
+          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+            peripheral: "wifi",
+            missingFiles: ["brcm/brcmfmac*.bin"]
+          )
+        }
+      }
+      if required.contains(.bluetooth) && host.deviceClass != "j700ap" {
+        let hasBT = names.contains { $0.hasPrefix("brcm/brcmbt") && $0.hasSuffix(".bin") }
+        if !hasBT {
+          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+            peripheral: "bluetooth",
+            missingFiles: ["brcm/brcmbt*.bin"]
+          )
+        }
+      }
+      if required.contains(.camera) {
+        let hasISP = names.contains { $0.hasPrefix("apple/isp_") && $0.hasSuffix(".dat") }
+        if !hasISP {
+          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+            peripheral: "camera",
+            missingFiles: ["apple/isp_*.dat"]
+          )
+        }
+      }
+      if required.contains(.multitouch) {
+        let hasMT = names.contains {
+          ($0.hasPrefix("apple/tpmtfw-") || $0.hasPrefix("apple/dfrmtfw-")) && $0.hasSuffix(".bin")
+        }
+        if !hasMT {
+          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+            peripheral: "multitouch",
+            missingFiles: ["apple/tpmtfw-*.bin"]
+          )
+        }
+      }
+      if required.contains(.asmedia) || required.contains(.kernel) {
+        guard snapshot.asmediaSHA256 != nil else {
+          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+            peripheral: "asmedia",
+            missingFiles: [FirmwareOutputContractVerifier.asmediaManifestKey]
+          )
+        }
+      }
+      if required.contains(.als) {
+        let expectedALS =
+          host.deviceClass == "j700ap" ? "apple/j700-aop-als-cal.bin" : "apple/aop-als-cal.bin"
+        if !names.contains(expectedALS) {
+          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+            peripheral: "als",
+            missingFiles: [expectedALS]
+          )
+        }
+      }
+    }
+
+    static func bundleHasBuiltinSPI2(
+      _ bundle: AcquiredFirmwareBundle,
+      expectedOwner: uid_t,
+      limits: FirmwareCaptureLimits
+    ) throws -> Bool {
+      guard let spi2Entry = bundle.manifest.ioregSnapshots.armIOSPI2Plist else {
+        throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+          peripheral: "touch-id",
+          missingFiles: ["ioreg_snapshots/arm_io_spi2.plist"]
+        )
+      }
+      let rootFD = try FirmwareBundlePOSIX.openValidatedPrivateDirectory(
+        at: bundle.bundleDirectoryURL,
+        expectedOwner: expectedOwner
+      )
+      defer { Darwin.close(rootFD) }
+      var rootStat = stat()
+      guard fstat(rootFD, &rootStat) == 0 else {
+        throw OfflineFirmwareParserError.bundleDigestChanged
+      }
+      let parts = spi2Entry.relativePath.split(separator: "/").map(String.init)
+      var dirFD = dup(rootFD)
+      guard dirFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
+      defer { Darwin.close(dirFD) }
+      for comp in parts.dropLast() {
+        let nextFD = openat(dirFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard nextFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
+        Darwin.close(dirFD)
+        dirFD = nextFD
+      }
+      let fileFD = openat(
+        dirFD,
+        parts.last ?? "",
+        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+      )
+      guard fileFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
+      defer { Darwin.close(fileFD) }
+      let (plistData, actualSHA) = try FirmwareBundlePOSIX.readBoundedFileAndHash(
+        fd: fileFD,
+        relativePath: spi2Entry.relativePath,
+        maxBytes: limits.maxFactoryMetadataFileBytes
+      )
+      guard actualSHA == spi2Entry.sha256 else {
+        throw OfflineFirmwareParserError.bundleDigestChanged
+      }
+      guard
+        let roots = try? PropertyListSerialization.propertyList(from: plistData, format: nil)
+          as? [[String: Any]],
+        roots.count == 1,
+        let root = roots.first,
+        (root["IORegistryEntryName"] as? String)?.split(separator: "@").first == "arm-io",
+        let children = root["IORegistryEntryChildren"] as? [[String: Any]],
+        !children.isEmpty
+      else {
+        throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+          peripheral: "touch-id",
+          missingFiles: ["apple/mesacal-j700.bin"]
+        )
+      }
+      return children.contains { child in
+        (child["IORegistryEntryName"] as? String)?.split(separator: "@").first == "spi2"
+      }
+    }
+
+    static func isDirectoryEmpty(fd: Int32) throws -> Bool {
+      let dupFD = dup(fd)
+      guard dupFD >= 0, let stream = fdopendir(dupFD) else {
+        if dupFD >= 0 { Darwin.close(dupFD) }
+        throw OfflineFirmwareParserError.invalidOutputDirectory("cannot enumerate outputDirectory")
+      }
+      defer { closedir(stream) }
+      while true {
+        errno = 0
+        guard let ent = readdir(stream) else {
+          if errno != 0 {
+            throw OfflineFirmwareParserError.invalidOutputDirectory(
+              "cannot enumerate outputDirectory (errno=\(errno))"
+            )
+          }
+          break
+        }
+        let name = withUnsafePointer(to: ent.pointee.d_name) { ptr in
+          ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+            String(cString: $0)
+          }
+        }
+        if name != "." && name != ".." {
+          return false
+        }
+      }
+      return true
+    }
+
+    static func sanitizeDiagnosticMessage(_ raw: String, limit: Int) -> String {
+      var text = raw.replacingOccurrences(
+        of: #"(?i)(https?://)[^/\s@]+@"#,
+        with: "$1[redacted]@",
+        options: .regularExpression
+      )
+      text = text.replacingOccurrences(
+        of: #"(?i)(https?://[^\s?#]+)\?[^\s#]*"#,
+        with: "$1?[redacted]",
+        options: .regularExpression
+      )
+      text = EngineStandardErrorRedactor.summary(from: text, secrets: [])
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.count > limit {
+        return String(trimmed.prefix(max(0, limit - 3))) + "..."
+      }
+      return trimmed.isEmpty ? "offline firmware worker diagnostic" : trimmed
+    }
   }
 
   /// Adapter A implementing `OfflineFirmwareParsing` by invoking the minimal
@@ -1743,20 +2208,12 @@
       outputDirectory: URL
     ) throws -> ParsedFirmwareArtifacts {
       // 1. Re-validate bundle on disk and verify manifest SHA-256 continuity.
-      let revalidatedBundle: AcquiredFirmwareBundle
-      do {
-        revalidatedBundle = try FirmwareAcquisitionManifest.validateBundle(
-          at: bundle.bundleDirectoryURL,
-          expectedOwner: expectedOwner,
-          limits: limits,
-          pinned25G83RadioPins: pinned25G83RadioPins
-        )
-      } catch let error as FirmwareAcquisitionManifestError {
-        throw OfflineFirmwareParserError.bundleValidationFailed(error)
-      }
-      guard revalidatedBundle.manifestSHA256 == bundle.manifestSHA256 else {
-        throw OfflineFirmwareParserError.bundleDigestChanged
-      }
+      let revalidatedBundle = try OfflineFirmwareAdapterSupport.revalidateBundle(
+        bundle,
+        expectedOwner: expectedOwner,
+        limits: limits,
+        pinned25G83RadioPins: pinned25G83RadioPins
+      )
 
       // 2. Validate python executable and module search paths.
       guard pythonExecutableURL.isFileURL,
@@ -1788,93 +2245,42 @@
 
       // 3. Validate outputDirectory is an existing, empty, private 0700 directory
       // disjoint from bundleDirectoryURL.
-      let canonicalOutput: URL
-      do {
-        canonicalOutput = try FirmwareBundlePOSIX.validateNoSymlinkAncestors(
-          for: outputDirectory,
-          leafMustExist: true
-        )
-      } catch {
-        throw OfflineFirmwareParserError.invalidOutputDirectory(outputDirectory.path)
-      }
-      if FirmwareBundlePOSIX.pathsOverlap(revalidatedBundle.bundleDirectoryURL, canonicalOutput) {
-        throw OfflineFirmwareParserError.overlappingPaths("bundle and outputDirectory overlap")
-      }
-
-      let outputFD: Int32
-      do {
-        outputFD = try FirmwareBundlePOSIX.openValidatedPrivateDirectory(
-          at: canonicalOutput,
+      let (canonicalOutput, outputFD, outputDev) =
+        try OfflineFirmwareAdapterSupport.openValidatedEmptyOutputDirectory(
+          outputDirectory,
+          bundleDirectoryURL: revalidatedBundle.bundleDirectoryURL,
           expectedOwner: expectedOwner
         )
-      } catch {
-        throw OfflineFirmwareParserError.invalidOutputDirectory(canonicalOutput.path)
-      }
       defer { Darwin.close(outputFD) }
-
-      var outputStat = stat()
-      guard fstat(outputFD, &outputStat) == 0 else {
-        throw OfflineFirmwareParserError.invalidOutputDirectory(canonicalOutput.path)
-      }
-
-      guard try isDirectoryEmpty(fd: outputFD) else {
-        throw OfflineFirmwareParserError.outputDirectoryNotEmpty(canonicalOutput.path)
-      }
 
       // 4. Create isolated 0700 scratch directory alongside outputDirectory's
       // parent so staging renameat into outputDirectory stays on the same volume
       // while remaining strictly disjoint from both bundle and outputDirectory.
-      let scratchParentURL = canonicalOutput.deletingLastPathComponent()
-      let scratchParentFD = open(
-        scratchParentURL.path,
-        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-      )
-      guard scratchParentFD >= 0 else {
-        throw OfflineFirmwareParserError.invalidOutputDirectory(scratchParentURL.path)
-      }
-      defer { Darwin.close(scratchParentFD) }
-
-      let scratchName = ".omarchy-fw-parse-\(UUID().uuidString.lowercased())"
-      guard mkdirat(scratchParentFD, scratchName, 0o700) == 0 else {
-        throw OfflineFirmwareParserError.processSetupFailed
-      }
+      let (scratchParentFD, scratchName, scratchURL, scratchFD) =
+        try OfflineFirmwareAdapterSupport.createPrivateScratchDirectory(
+          alongside: canonicalOutput,
+          expectedOwner: expectedOwner,
+          expectedDev: outputDev
+        )
       defer {
+        Darwin.close(scratchFD)
         FirmwareBundlePOSIX.removeTreeDescriptorRelative(
-          parentFD: scratchParentFD, name: scratchName)
+          parentFD: scratchParentFD,
+          name: scratchName
+        )
+        Darwin.close(scratchParentFD)
       }
 
-      let scratchURL = scratchParentURL.appendingPathComponent(scratchName, isDirectory: true)
-      let scratchFD = openat(
-        scratchParentFD,
-        scratchName,
-        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-      )
-      guard scratchFD >= 0 else {
-        throw OfflineFirmwareParserError.processSetupFailed
-      }
-      defer { Darwin.close(scratchFD) }
-      guard fchmod(scratchFD, 0o700) == 0 else {
-        throw OfflineFirmwareParserError.processSetupFailed
-      }
-      var scratchStat = stat()
-      guard fstat(scratchFD, &scratchStat) == 0,
-        (scratchStat.st_mode & S_IFMT) == S_IFDIR,
-        scratchStat.st_uid == expectedOwner,
-        (scratchStat.st_mode & 0o7777) == 0o700,
-        scratchStat.st_dev == outputStat.st_dev
-      else {
-        throw OfflineFirmwareParserError.processSetupFailed
-      }
-
-      let homeURL = try createPrivateSubdir(
+      let homeURL = try OfflineFirmwareAdapterSupport.createPrivateSubdir(
         parentFD: scratchFD, parentURL: scratchURL, name: "home")
-      let tmpURL = try createPrivateSubdir(parentFD: scratchFD, parentURL: scratchURL, name: "tmp")
-      let resultDirURL = try createPrivateSubdir(
+      let tmpURL = try OfflineFirmwareAdapterSupport.createPrivateSubdir(
+        parentFD: scratchFD, parentURL: scratchURL, name: "tmp")
+      let resultDirURL = try OfflineFirmwareAdapterSupport.createPrivateSubdir(
         parentFD: scratchFD,
         parentURL: scratchURL,
         name: "result"
       )
-      let stageOutputURL = try createPrivateSubdir(
+      let stageOutputURL = try OfflineFirmwareAdapterSupport.createPrivateSubdir(
         parentFD: scratchFD,
         parentURL: scratchURL,
         name: "stage-output"
@@ -1971,60 +2377,18 @@
       )
 
       // 8. Enforce required-vs-optional peripheral rules from the host manifest.
-      try enforcePeripheralRequirements(
+      try OfflineFirmwareAdapterSupport.enforcePeripheralRequirements(
         bundle: revalidatedBundle,
-        snapshot: verifiedContract.paritySnapshot
+        snapshot: verifiedContract.paritySnapshot,
+        expectedOwner: expectedOwner,
+        limits: limits
       )
 
       // 9. Atomically publish verified vendorfw/ and asahi/ into outputDirectory.
-      let stageFD = open(
-        stageOutputURL.path,
-        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      try OfflineFirmwareAdapterSupport.publishStagedOutput(
+        from: stageOutputURL,
+        toOutputFD: outputFD
       )
-      guard stageFD >= 0 else {
-        throw OfflineFirmwareParserError.publishFailed("cannot open verified staging directory")
-      }
-      defer { Darwin.close(stageFD) }
-
-      var published: [String] = []
-      do {
-        for topDir in ["vendorfw", "asahi"] {
-          guard renameatx_np(stageFD, topDir, outputFD, topDir, UInt32(RENAME_EXCL)) == 0 else {
-            throw OfflineFirmwareParserError.publishFailed(
-              "atomic publish failed for \(topDir) (errno=\(errno))"
-            )
-          }
-          published.append(topDir)
-        }
-        guard fsync(outputFD) == 0 else {
-          throw OfflineFirmwareParserError.publishFailed("fsync outputDirectory failed")
-        }
-      } catch {
-        var rollbackErrors: [String] = []
-        for pub in published {
-          rollbackErrors.append(
-            contentsOf: FirmwareBundlePOSIX.removeTreeDescriptorRelativeCollectingErrors(
-              parentFD: outputFD,
-              name: pub
-            )
-          )
-        }
-        if fsync(outputFD) != 0 {
-          rollbackErrors.append("fsync outputDirectory failed (errno=\(errno))")
-        }
-        if !rollbackErrors.isEmpty {
-          let baseMessage: String
-          if case OfflineFirmwareParserError.publishFailed(let msg) = error {
-            baseMessage = msg
-          } else {
-            baseMessage = Self.sanitizeDiagnosticMessage(String(describing: error), limit: 256)
-          }
-          throw OfflineFirmwareParserError.publishFailed(
-            "\(baseMessage); rollback failed: \(rollbackErrors.joined(separator: "; "))"
-          )
-        }
-        throw error
-      }
 
       let sanitizedWarnings = (parsed.warnings ?? []).prefix(32).map { warning in
         OfflineFirmwareWarning(
@@ -2045,202 +2409,6 @@
         warnings: sanitizedWarnings,
         paritySnapshot: verifiedContract.paritySnapshot
       )
-    }
-
-    // MARK: - Peripheral Requirement Enforcement
-
-    private func enforcePeripheralRequirements(
-      bundle: AcquiredFirmwareBundle,
-      snapshot: FirmwareOutputParitySnapshot
-    ) throws {
-      let host = bundle.manifest.host
-      let names = Set(snapshot.manifestEntries.keys)
-      let required = Set(host.requiredPeripherals)
-
-      // MacBook Neo (j700ap) always requires trackpad, ALS, and 3 ISP setfiles.
-      if host.deviceClass == "j700ap" {
-        let mandatoryNeo = [
-          "apple/tpmtfw-j700.bin",
-          "apple/j700-aop-als-cal.bin",
-          "apple/isp_1921_01XX.dat",
-          "apple/isp_1922_02XX.dat",
-          "apple/isp_1925_03XX.dat",
-        ]
-        let missing = mandatoryNeo.filter { !names.contains($0) }
-        if !missing.isEmpty {
-          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-            peripheral: "j700-core",
-            missingFiles: missing
-          )
-        }
-        if !required.isDisjoint(with: [.radio, .wifi, .bluetooth]) {
-          let requiredRadio = [
-            "mediatek/mt7932/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin",
-            "mediatek/mt7932/IZUBA_W7932_2.bin",
-            "mediatek/mt7932/ppr.bin",
-            "mediatek/mt7932/oca2.bin",
-            "mediatek/mt7932/wcal.bin",
-            "mediatek/mt7932/config-original.bin",
-            "mediatek/mt7932/policy/world-XZ.bin",
-            "mediatek/mt7932/policy/US.bin",
-            "mediatek/MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
-            "mediatek/MT7932B1_OS_TypeB_0.1.133.0_260128190103.bin",
-            "mediatek/MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx",
-            "mediatek/j700-mt7932-btcal.bin",
-            "mediatek/j700-mt7932-bdaddr.bin",
-          ]
-          let missingRadio = requiredRadio.filter { !names.contains($0) }
-          if !missingRadio.isEmpty {
-            throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-              peripheral: "radio",
-              missingFiles: missingRadio
-            )
-          }
-        }
-        if required.contains(.touchID) {
-          // Defense-in-depth: independently confirm whether arm-io advertises
-          // built-in spi2; if present, `apple/mesacal-j700.bin` must exist.
-          let hasSPI2 = try bundleHasBuiltinSPI2(bundle)
-          if hasSPI2 && !names.contains("apple/mesacal-j700.bin") {
-            throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-              peripheral: "touch-id",
-              missingFiles: ["apple/mesacal-j700.bin"]
-            )
-          }
-        }
-        // Never emit or accept device-private root key `apple/msrk-j700.bin`.
-        if names.contains("apple/msrk-j700.bin") {
-          throw OfflineFirmwareParserError.outputContractViolation(
-            .forbiddenKeyInOutputArchive("apple/msrk-j700.bin")
-          )
-        }
-      }
-
-      if host.deviceClass != "j700ap" && (required.contains(.wifi) || required.contains(.bluetooth))
-      {
-        guard bundle.manifest.ioregSnapshots.wlanPlist != nil else {
-          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-            peripheral: required.contains(.wifi) ? "wifi" : "bluetooth",
-            missingFiles: ["ioreg_snapshots/wlan.plist"]
-          )
-        }
-      }
-      if required.contains(.wifi) && host.deviceClass != "j700ap" {
-        let hasWiFi = names.contains { $0.hasPrefix("brcm/brcmfmac") && $0.hasSuffix(".bin") }
-        if !hasWiFi {
-          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-            peripheral: "wifi",
-            missingFiles: ["brcm/brcmfmac*.bin"]
-          )
-        }
-      }
-      if required.contains(.bluetooth) && host.deviceClass != "j700ap" {
-        let hasBT = names.contains { $0.hasPrefix("brcm/brcmbt") && $0.hasSuffix(".bin") }
-        if !hasBT {
-          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-            peripheral: "bluetooth",
-            missingFiles: ["brcm/brcmbt*.bin"]
-          )
-        }
-      }
-      if required.contains(.camera) {
-        let hasISP = names.contains { $0.hasPrefix("apple/isp_") && $0.hasSuffix(".dat") }
-        if !hasISP {
-          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-            peripheral: "camera",
-            missingFiles: ["apple/isp_*.dat"]
-          )
-        }
-      }
-      if required.contains(.multitouch) {
-        let hasMT = names.contains {
-          ($0.hasPrefix("apple/tpmtfw-") || $0.hasPrefix("apple/dfrmtfw-")) && $0.hasSuffix(".bin")
-        }
-        if !hasMT {
-          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-            peripheral: "multitouch",
-            missingFiles: ["apple/tpmtfw-*.bin"]
-          )
-        }
-      }
-      if required.contains(.asmedia) || required.contains(.kernel) {
-        guard snapshot.asmediaSHA256 != nil else {
-          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-            peripheral: "asmedia",
-            missingFiles: [FirmwareOutputContractVerifier.asmediaManifestKey]
-          )
-        }
-      }
-      if required.contains(.als) {
-        let expectedALS =
-          host.deviceClass == "j700ap" ? "apple/j700-aop-als-cal.bin" : "apple/aop-als-cal.bin"
-        if !names.contains(expectedALS) {
-          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-            peripheral: "als",
-            missingFiles: [expectedALS]
-          )
-        }
-      }
-    }
-
-    private func bundleHasBuiltinSPI2(_ bundle: AcquiredFirmwareBundle) throws -> Bool {
-      guard let spi2Entry = bundle.manifest.ioregSnapshots.armIOSPI2Plist else {
-        throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-          peripheral: "touch-id",
-          missingFiles: ["ioreg_snapshots/arm_io_spi2.plist"]
-        )
-      }
-      let rootFD = try FirmwareBundlePOSIX.openValidatedPrivateDirectory(
-        at: bundle.bundleDirectoryURL,
-        expectedOwner: expectedOwner
-      )
-      defer { Darwin.close(rootFD) }
-      var rootStat = stat()
-      guard fstat(rootFD, &rootStat) == 0 else {
-        throw OfflineFirmwareParserError.bundleDigestChanged
-      }
-      let parts = spi2Entry.relativePath.split(separator: "/").map(String.init)
-      var dirFD = dup(rootFD)
-      guard dirFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
-      defer { Darwin.close(dirFD) }
-      for comp in parts.dropLast() {
-        let nextFD = openat(dirFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard nextFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
-        Darwin.close(dirFD)
-        dirFD = nextFD
-      }
-      let fileFD = openat(
-        dirFD,
-        parts.last ?? "",
-        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-      )
-      guard fileFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
-      defer { Darwin.close(fileFD) }
-      let (plistData, actualSHA) = try FirmwareBundlePOSIX.readBoundedFileAndHash(
-        fd: fileFD,
-        relativePath: spi2Entry.relativePath,
-        maxBytes: limits.maxFactoryMetadataFileBytes
-      )
-      guard actualSHA == spi2Entry.sha256 else {
-        throw OfflineFirmwareParserError.bundleDigestChanged
-      }
-      guard
-        let roots = try? PropertyListSerialization.propertyList(from: plistData, format: nil)
-          as? [[String: Any]],
-        roots.count == 1,
-        let root = roots.first,
-        (root["IORegistryEntryName"] as? String)?.split(separator: "@").first == "arm-io",
-        let children = root["IORegistryEntryChildren"] as? [[String: Any]],
-        !children.isEmpty
-      else {
-        throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-          peripheral: "touch-id",
-          missingFiles: ["apple/mesacal-j700.bin"]
-        )
-      }
-      return children.contains { child in
-        (child["IORegistryEntryName"] as? String)?.split(separator: "@").first == "spi2"
-      }
     }
 
     // MARK: - Subprocess & Result Decoding Helpers
@@ -2335,22 +2503,7 @@
     /// Defense-in-depth sanitizer/redactor applied to every worker stderr line,
     /// error message, and warning before leaving Adapter A.
     static func sanitizeDiagnosticMessage(_ raw: String, limit: Int) -> String {
-      var text = raw.replacingOccurrences(
-        of: #"(?i)(https?://)[^/\s@]+@"#,
-        with: "$1[redacted]@",
-        options: .regularExpression
-      )
-      text = text.replacingOccurrences(
-        of: #"(?i)(https?://[^\s?#]+)\?[^\s#]*"#,
-        with: "$1?[redacted]",
-        options: .regularExpression
-      )
-      text = EngineStandardErrorRedactor.summary(from: text, secrets: [])
-      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-      if trimmed.count > limit {
-        return String(trimmed.prefix(max(0, limit - 3))) + "..."
-      }
-      return trimmed.isEmpty ? "offline firmware worker diagnostic" : trimmed
+      OfflineFirmwareAdapterSupport.sanitizeDiagnosticMessage(raw, limit: limit)
     }
 
     private struct WorkerResultJSON: Decodable {
@@ -2541,54 +2694,6 @@
           )
         }
       }
-    }
-
-    private func isDirectoryEmpty(fd: Int32) throws -> Bool {
-      let dupFD = dup(fd)
-      guard dupFD >= 0, let stream = fdopendir(dupFD) else {
-        if dupFD >= 0 { Darwin.close(dupFD) }
-        throw OfflineFirmwareParserError.invalidOutputDirectory("cannot enumerate outputDirectory")
-      }
-      defer { closedir(stream) }
-      while true {
-        errno = 0
-        guard let ent = readdir(stream) else {
-          if errno != 0 {
-            throw OfflineFirmwareParserError.invalidOutputDirectory(
-              "cannot enumerate outputDirectory (errno=\(errno))"
-            )
-          }
-          break
-        }
-        let name = withUnsafePointer(to: ent.pointee.d_name) { ptr in
-          ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-            String(cString: $0)
-          }
-        }
-        if name != "." && name != ".." {
-          return false
-        }
-      }
-      return true
-    }
-
-    private func createPrivateSubdir(
-      parentFD: Int32,
-      parentURL: URL,
-      name: String
-    ) throws -> URL {
-      guard mkdirat(parentFD, name, 0o700) == 0 else {
-        throw OfflineFirmwareParserError.processSetupFailed
-      }
-      let fd = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-      guard fd >= 0 else {
-        throw OfflineFirmwareParserError.processSetupFailed
-      }
-      defer { Darwin.close(fd) }
-      guard fchmod(fd, 0o700) == 0 else {
-        throw OfflineFirmwareParserError.processSetupFailed
-      }
-      return parentURL.appendingPathComponent(name, isDirectory: true)
     }
   }
 #endif
