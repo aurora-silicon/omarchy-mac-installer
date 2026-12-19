@@ -1255,7 +1255,7 @@
       XCTAssertTrue(
         FileManager.default.fileExists(
           atPath: system.appendingPathComponent(
-            "Omarchy Installer.app/Contents/MacOS/OmarchyRecovery"
+            "\(InstallerProductIdentity.recoveryAppBundleName)/Contents/MacOS/OmarchyRecovery"
           ).path
         )
       )
