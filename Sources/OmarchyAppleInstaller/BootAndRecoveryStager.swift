@@ -943,10 +943,8 @@
         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
       )
       guard subFD >= 0 else {
-        if errno == ELOOP || errno == ENOTDIR {
-          throw BootAndRecoveryStagingError.unsafeESPPath(actualSubdir)
-        }
-        return
+        if errno == ENOENT { return }
+        throw BootAndRecoveryStagingError.unsafeESPPath(actualSubdir)
       }
       var subStat = stat()
       guard fstat(subFD, &subStat) == 0,
@@ -986,7 +984,8 @@
 
         var itemStat = stat()
         guard fstatat(dirfd(subStream), name, &itemStat, AT_SYMLINK_NOFOLLOW) == 0 else {
-          continue
+          if errno == ENOENT { continue }
+          throw BootAndRecoveryStagingError.unsafeESPPath("\(actualSubdir)/\(name)")
         }
         guard (itemStat.st_mode & S_IFMT) == S_IFREG, itemStat.st_dev == rootDevice else {
           throw BootAndRecoveryStagingError.unsafeESPPath("\(actualSubdir)/\(name)")
@@ -1136,15 +1135,17 @@
     }
   }
 
-  /// Helper-verified host, volume, and bootstrap context returned by
-  /// `LiveRecoveryStagingVerifying` before fresh Recovery staging trusts any
-  /// mount path, boot mode, or device identity (`omarchy_recovery.py:215-271`).
+  /// Helper-verified host, volume, signing-identity, and bootstrap context
+  /// returned by `LiveRecoveryStagingVerifying` before fresh Recovery staging
+  /// trusts any mount path, boot mode, signing requirement, or device identity
+  /// (`omarchy_recovery.py:215-271`).
   public struct VerifiedFreshRecoveryContext: Equatable, Sendable {
     public let deviceIdentifier: String
     public let chipID: UInt64
     public let verifiedTarget: RecoveryAccountTarget
     public let verifiedESPUUID: String
     public let verifiedBootstrap: RecoverySourceBootstrap?
+    public let verifiedSigningRequirement: String
     public let expectedJournalOwner: uid_t
 
     public init(
@@ -1153,6 +1154,7 @@
       verifiedTarget: RecoveryAccountTarget,
       verifiedESPUUID: String,
       verifiedBootstrap: RecoverySourceBootstrap?,
+      verifiedSigningRequirement: String,
       expectedJournalOwner: uid_t = 0
     ) {
       self.deviceIdentifier = deviceIdentifier
@@ -1160,30 +1162,50 @@
       self.verifiedTarget = verifiedTarget
       self.verifiedESPUUID = verifiedESPUUID
       self.verifiedBootstrap = verifiedBootstrap
+      self.verifiedSigningRequirement = verifiedSigningRequirement
       self.expectedJournalOwner = expectedJournalOwner
     }
   }
 
-  /// Verifies host firmware identity, target stub/Preboot/ESP live diskutil
-  /// identities, and source owner bootstrap before fresh Recovery staging.
+  /// Verifies host firmware identity, helper-derived signing identity, target
+  /// stub/Preboot/ESP APFS container & mount identities, and independently
+  /// derived live source-owner bootstrap before fresh Recovery staging.
   public protocol LiveRecoveryStagingVerifying: Sendable {
     func verify(request: FreshRecoveryStagingRequest) throws -> VerifiedFreshRecoveryContext
   }
 
-  /// Live helper verifier checking `IOKitHostFirmwareReader` and `diskutil info`
-  /// on the target stub System, Preboot, and ESP mounts (`omarchy_recovery.py:246-277`).
+  /// Live helper verifier checking `RecoveryTemplateIdentity`,
+  /// `IOKitHostFirmwareReader`, `diskutil info`, `diskutil apfs list -plist`
+  /// (proving target System & Preboot belong to the same APFS container with
+  /// `Preboot` role), and independent `LiveSourceOwnerBootstrapReader`
+  /// derivation (`omarchy_recovery.py:215-277`).
   public struct HelperLiveRecoveryStagingVerifier: LiveRecoveryStagingVerifying {
     private let hostReader: any HostFirmwareReading
     private let diskInfo: @Sendable (String) throws -> [String: Any]
+    private let apfsList: @Sendable () throws -> [String: Any]
+    private let expectedSigningRequirementProvider: @Sendable () -> String?
+    private let sourceBootstrapDeriver:
+      @Sendable (RecoveryAccountTarget) throws -> RecoverySourceBootstrap?
     private let expectedJournalOwner: uid_t
 
     public init(
       hostReader: any HostFirmwareReading = IOKitHostFirmwareReader(),
       diskInfo: (@Sendable (String) throws -> [String: Any])? = nil,
+      apfsList: (@Sendable () throws -> [String: Any])? = nil,
+      expectedSigningRequirementProvider: (@Sendable () -> String?)? = nil,
+      sourceBootstrapDeriver:
+        (@Sendable (RecoveryAccountTarget) throws -> RecoverySourceBootstrap?)? = nil,
       expectedJournalOwner: uid_t = 0
     ) {
       self.hostReader = hostReader
       self.diskInfo = diskInfo ?? { try AccountNativeCommand.disk($0) }
+      self.apfsList = apfsList ?? Self.liveAPFSList
+      self.expectedSigningRequirementProvider =
+        expectedSigningRequirementProvider
+        ?? {
+          RecoveryTemplateIdentity.requirement(environment: ProcessInfo.processInfo.environment)
+        }
+      self.sourceBootstrapDeriver = sourceBootstrapDeriver ?? Self.liveDeriveSourceBootstrap
       self.expectedJournalOwner = expectedJournalOwner
     }
 
@@ -1196,6 +1218,17 @@
       else {
         throw BootAndRecoveryStagingError.invalidUUID(request.espUUID)
       }
+
+      // 1. Independently derive the helper's own Recovery template signing
+      //    requirement and refuse any caller requirement that differs.
+      guard let helperRequirement = expectedSigningRequirementProvider(),
+        HelperCodeSigningIdentity.isAcceptedRecoveryRequirement(helperRequirement),
+        request.signingRequirement == helperRequirement
+      else {
+        throw BootAndRecoveryStagingError.invalidSigningRequirement(request.signingRequirement)
+      }
+
+      // 2. Independently read host hardware identity and enforce chip boot mode.
       let host: HostFirmwareProfile
       let hostDeviceID: String
       do {
@@ -1224,6 +1257,8 @@
         )
       }
 
+      // 3. Verify live System, Preboot, and ESP mounts + same APFS container
+      //    membership and explicit Preboot role via diskutil apfs list.
       let systemInfo = try diskInfo(request.systemVolumeURL.path)
       let prebootInfo = try diskInfo(request.target.prebootUUID)
       let espInfo = try diskInfo(request.espMountURL.path)
@@ -1243,13 +1278,151 @@
         )
       }
 
+      try verifyTargetAPFSContainerMembership(
+        target: request.target,
+        systemInfo: systemInfo,
+        prebootInfo: prebootInfo
+      )
+
+      // 4. Independently derive live source-owner bootstrap and require exact
+      //    agreement with any caller-supplied bootstrap (never trust blindly).
+      let derivedBootstrap: RecoverySourceBootstrap?
+      do {
+        derivedBootstrap = try sourceBootstrapDeriver(request.target)
+      } catch let error as BootAndRecoveryStagingError {
+        throw error
+      } catch {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "unable to verify live source owner bootstrap: \(error)"
+        )
+      }
+      guard derivedBootstrap == request.bootstrap else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "source owner bootstrap disagrees with live verified owner"
+        )
+      }
+
       return VerifiedFreshRecoveryContext(
         deviceIdentifier: hostDeviceID,
         chipID: chipID,
         verifiedTarget: request.target,
         verifiedESPUUID: canonicalESP,
-        verifiedBootstrap: request.bootstrap,
+        verifiedBootstrap: derivedBootstrap,
+        verifiedSigningRequirement: helperRequirement,
         expectedJournalOwner: expectedJournalOwner
+      )
+    }
+
+    private func verifyTargetAPFSContainerMembership(
+      target: RecoveryAccountTarget,
+      systemInfo: [String: Any],
+      prebootInfo: [String: Any]
+    ) throws {
+      let listing = try apfsList()
+      guard let containers = listing["Containers"] as? [[String: Any]] else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "diskutil apfs list missing Containers"
+        )
+      }
+      let matchingContainers = containers.filter { container in
+        let volumes = (container["Volumes"] as? [[String: Any]]) ?? []
+        return volumes.contains { volume in
+          (volume["APFSVolumeUUID"] as? String)?.uppercased() == target.systemUUID
+        }
+      }
+      guard matchingContainers.count == 1, let targetContainer = matchingContainers.first else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "target System volume not found uniquely in live APFS container list"
+        )
+      }
+      let containerRef = targetContainer["ContainerReference"] as? String
+      if let sysRef = systemInfo["APFSContainerReference"] as? String,
+        let containerRef, sysRef != containerRef
+      {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "target System container reference mismatch"
+        )
+      }
+      if let preRef = prebootInfo["APFSContainerReference"] as? String,
+        let containerRef, preRef != containerRef
+      {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "target Preboot belongs to a different APFS container"
+        )
+      }
+
+      let volumes = (targetContainer["Volumes"] as? [[String: Any]]) ?? []
+      let matchingPreboots = volumes.filter { volume in
+        let roles = (volume["Roles"] as? [String]) ?? []
+        return roles.contains("Preboot")
+          && (volume["APFSVolumeUUID"] as? String)?.uppercased() == target.prebootUUID
+      }
+      guard matchingPreboots.count == 1 else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "target Preboot volume missing Preboot role in target APFS container"
+        )
+      }
+      // If Data volume appears in APFS list, it must reside in the same container.
+      let foreignData = containers.contains { container in
+        guard (container["ContainerReference"] as? String) != containerRef else { return false }
+        let otherVolumes = (container["Volumes"] as? [[String: Any]]) ?? []
+        return otherVolumes.contains { volume in
+          (volume["APFSVolumeUUID"] as? String)?.uppercased() == target.dataUUID
+        }
+      }
+      guard !foreignData else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "target Data volume belongs to a different APFS container"
+        )
+      }
+    }
+
+    private static func liveAPFSList() throws -> [String: Any] {
+      let bytes = try AccountNativeCommand.checked(
+        "/usr/sbin/diskutil", ["apfs", "list", "-plist"])
+      guard
+        let plist = try PropertyListSerialization.propertyList(from: bytes, format: nil)
+          as? [String: Any]
+      else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "invalid diskutil apfs list plist"
+        )
+      }
+      return plist
+    }
+
+    private static func liveDeriveSourceBootstrap(
+      for target: RecoveryAccountTarget
+    ) throws -> RecoverySourceBootstrap? {
+      guard let username = ProcessInfo.processInfo.environment["OMARCHY_MACHINE_OWNER"],
+        !username.isEmpty
+      else {
+        return nil
+      }
+      let reader = LiveSourceOwnerBootstrapReader()
+      let context = try reader.resolveLiveSourceContext(targetGroupUUID: target.groupUUID)
+      guard let sourceSystemUUID = UUID(uuidString: context.sourceSystemUUID),
+        let sourceGroupUUID = UUID(uuidString: context.sourceGroupUUID)
+      else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "invalid live source volume UUIDs"
+        )
+      }
+      let listUsersPlist = try reader.readListUsersPlist(volumeUUID: sourceSystemUUID)
+      let adminPlist = try reader.readPrebootAdminRecoveryInfoPlist(
+        prebootMountPath: context.sourcePrebootMountPath,
+        sourceGroupUUID: sourceGroupUUID
+      )
+      let record = try APFSVolumeOwnershipResolver.resolveAuthorizedBootstrapOwner(
+        username: username,
+        context: context,
+        prebootAdminPlist: adminPlist,
+        listUsersPlist: listUsersPlist
+      )
+      return RecoverySourceBootstrap(
+        sourceSystemUUID: record.sourceSystemUUID,
+        sourceGroupUUID: record.sourceGroupUUID,
+        ownerUUIDs: record.ownerUUIDs
       )
     }
   }
@@ -1268,6 +1441,9 @@
     public let templateManifestURL: URL?
     public let signingRequirement: String
     public let bootstrap: RecoverySourceBootstrap?
+    /// Walk options enforced on the staged `Omarchy Installer.app` inside the
+    /// target stub volume (defaults to `requiredOwner: 0` on live helper paths;
+    /// override in unprivileged tests).
     public let walkOptions: RecoveryBundleInventory.WalkOptions
 
     public init(
@@ -1282,7 +1458,7 @@
       templateManifestURL: URL? = nil,
       signingRequirement: String,
       bootstrap: RecoverySourceBootstrap? = nil,
-      walkOptions: RecoveryBundleInventory.WalkOptions = .init()
+      walkOptions: RecoveryBundleInventory.WalkOptions = .init(requiredOwner: 0)
     ) {
       self.target = target
       self.espUUID = espUUID
@@ -1376,15 +1552,14 @@
     ) throws -> FreshRecoveryStagingResult {
       let fm = FileManager.default
 
-      // 1. Enforce helper-derived Recovery signing requirement format BEFORE use.
-      guard HelperCodeSigningIdentity.isAcceptedRecoveryRequirement(request.signingRequirement)
-      else {
-        throw BootAndRecoveryStagingError.invalidSigningRequirement(request.signingRequirement)
-      }
-
-      // 2. Verify live host hardware identity, target stub/Preboot/ESP mounts,
-      //    chip boot-mode compatibility, and bootstrap binding inside the helper.
+      // 1. Verify live host hardware identity, helper-derived signing identity,
+      //    target stub/Preboot/ESP APFS container & mount identities, chip boot
+      //    mode, and independently derived source-owner bootstrap.
       let verifiedContext = try targetVerifier.verify(request: request)
+      let verifiedRequirement = verifiedContext.verifiedSigningRequirement
+      guard HelperCodeSigningIdentity.isAcceptedRecoveryRequirement(verifiedRequirement) else {
+        throw BootAndRecoveryStagingError.invalidSigningRequirement(verifiedRequirement)
+      }
       let configuration = try RecoveryInstallConfiguration(
         target: verifiedContext.verifiedTarget,
         espUUID: verifiedContext.verifiedESPUUID,
@@ -1393,12 +1568,25 @@
         bootstrap: verifiedContext.verifiedBootstrap
       )
 
-      // 3. Validate source template exact audit (inventory + modes + cleanliness) + signature.
+      // 2. Validate source template exact audit (inventory + modes + cleanliness)
+      //    + helper-derived signature. Source template in /Applications or DMG
+      //    may be user-owned while staged copies enforce request.walkOptions.
+      let sourceWalkOptions = RecoveryBundleInventory.WalkOptions(
+        requiredOwner: nil,
+        rejectGroupOrWorldWritable: request.walkOptions.rejectGroupOrWorldWritable,
+        requireExecutableBit: request.walkOptions.requireExecutableBit,
+        ignoreAppleDoubleSidecars: request.walkOptions.ignoreAppleDoubleSidecars,
+        requireLocalizedLaunchName: request.walkOptions.requireLocalizedLaunchName,
+        rejectHardlinks: request.walkOptions.rejectHardlinks,
+        rejectExtendedAttributesAndACLs: request.walkOptions.rejectExtendedAttributesAndACLs,
+        allowMacOSProvenanceXattr: request.walkOptions.allowMacOSProvenanceXattr,
+        rejectBSDFlags: request.walkOptions.rejectBSDFlags
+      )
       let templateAudit: RecoveryBundleAudit
       do {
         templateAudit = try RecoveryBundleInventory.computeAudit(
           for: request.templateAppURL,
-          options: request.walkOptions
+          options: sourceWalkOptions
         )
       } catch {
         throw BootAndRecoveryStagingError.recoveryStagingFailed(
@@ -1428,7 +1616,7 @@
       do {
         try signatureVerifier.verifyBundle(
           at: request.templateAppURL,
-          requirement: request.signingRequirement
+          requirement: verifiedRequirement
         )
       } catch {
         throw BootAndRecoveryStagingError.recoveryStagingFailed(
@@ -1541,12 +1729,15 @@
         payloadFiles: payloadFiles
       )
 
-      let templateCanonicalBytes = try templateInventory.encodedManifestData()
+      // Exact byte-for-byte parity with omarchy_recovery.py:432:
+      // digest(json.dumps(app_inventory(app_source), sort_keys=True).encode())
+      let templatePythonSortedBytes = try templateInventory.encodedPythonSortedJSONData()
       let expectedIdentity = RecoveryPublicationIdentity(
         configuration: configuration,
         files: payloadFiles.mapValues { SHA256Digest(hashing: $0).hexadecimal },
-        template: SHA256Digest(hashing: templateCanonicalBytes).hexadecimal
+        template: SHA256Digest(hashing: templatePythonSortedBytes).hexadecimal
       )
+      let expectedIdentityJSON = try JSONEncoder().encode(expectedIdentity)
 
       let pendingURL = system.appendingPathComponent(".omarchy-recovery-publication.json")
       let journal: RecoveryPublicationJournal
@@ -1571,6 +1762,9 @@
         guard
           let rawJournal = try? JSONSerialization.jsonObject(with: existingBytes) as? [String: Any],
           Set(rawJournal.keys) == ["identity", "launcher", "marker", "markerMode"],
+          let rawIdentity = rawJournal["identity"],
+          let rawIdentityData = try? PythonSortedJSONEncoder.encode(rawIdentity),
+          PythonSortedJSONEncoder.jsonValuesEqual(rawIdentityData, expectedIdentityJSON),
           let existing = try? JSONDecoder().decode(
             RecoveryPublicationJournal.self,
             from: existingBytes
@@ -1612,7 +1806,7 @@
       let destinationAppExists = try verifyExistingDestinationAppIfPresent(
         at: destinationAppURL,
         expectedAudit: templateAudit,
-        requirement: request.signingRequirement,
+        requirement: verifiedRequirement,
         walkOptions: request.walkOptions
       )
       let installDataExists = try verifyExistingInstallDataIfPresent(
@@ -1622,9 +1816,12 @@
         expectedPayloads: payloadFiles
       )
 
-      let compactEncoder = JSONEncoder()
-      compactEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-      let journalData = try compactEncoder.encode(journal)
+      // Encode journal in Python json.dumps(journal, sort_keys=True) format
+      // for full bidirectional resume compatibility with omarchy_recovery.py.
+      let journalObject = try JSONSerialization.jsonObject(
+        with: try JSONEncoder().encode(journal)
+      )
+      let journalData = try PythonSortedJSONEncoder.encode(journalObject)
       guard journalData.count <= Self.maxPublicationJournalBytes else {
         throw BootAndRecoveryStagingError.recoveryStagingFailed(
           "Recovery publication journal exceeds maximum size"
@@ -1653,7 +1850,7 @@
           try verifyStagedApp(
             at: stagedAppURL,
             expectedAudit: templateAudit,
-            requirement: request.signingRequirement,
+            requirement: verifiedRequirement,
             walkOptions: request.walkOptions
           )
           try RecoveryFileTransaction.flushTree(stagedAppURL)
@@ -1735,7 +1932,7 @@
         try verifyStagedApp(
           at: destinationAppURL,
           expectedAudit: templateAudit,
-          requirement: request.signingRequirement,
+          requirement: verifiedRequirement,
           walkOptions: request.walkOptions
         )
         try verifyInstallDataTree(
@@ -1926,8 +2123,18 @@
           "existing Recovery installation data is incomplete or changed"
         )
       }
+      let jsonPaths: Set<String> = ["install-config.json", "AuraPayloads/manifest.json"]
       for (path, expectedData) in expectedFiles {
-        guard observedFiles[path] == expectedData else {
+        guard let observed = observedFiles[path] else {
+          throw BootAndRecoveryStagingError.recoveryStagingFailed(
+            "existing Recovery installation data missing \(path)"
+          )
+        }
+        let matches =
+          jsonPaths.contains(path)
+          ? PythonSortedJSONEncoder.jsonValuesEqual(observed, expectedData)
+          : observed == expectedData
+        guard matches else {
           throw BootAndRecoveryStagingError.recoveryStagingFailed(
             "existing Recovery installation data content mismatch at \(path)"
           )

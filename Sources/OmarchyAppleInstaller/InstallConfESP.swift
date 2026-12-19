@@ -1,6 +1,7 @@
 #if os(macOS)
   import Darwin
   import Foundation
+  import OmarchyInstallerSystem
 
   public enum InstallConfESPError: Error, Equatable, Sendable {
     case invalidStoreIdentifier
@@ -444,10 +445,17 @@
   }
 
   /// External consumption store preventing `install.conf` replay across writer
-  /// instances and helper restarts.
+  /// instances, concurrent threads, and helper restarts via atomic pre-write
+  /// reservation.
   public protocol InstallConfConsumptionStoring: Sendable {
     func isConsumed(key: String) throws -> Bool
-    func markConsumed(key: String) throws
+    /// Atomically claims `key` BEFORE any ESP write begins. Returns `true`
+    /// only if `key` was previously unconsumed and is now durably reserved;
+    /// returns `false` if another attempt already claimed `key`.
+    func tryReserve(key: String) throws -> Bool
+    /// Releases a previously reserved `key` ONLY after a confirmed pre-rename
+    /// failure where `omarchy/install.conf` was not modified on disk.
+    func releaseReservation(key: String) throws
   }
 
   /// Process-wide in-memory consumption store shared across writer instances.
@@ -463,39 +471,137 @@
       lock.withLock { consumedKeys.contains(key) }
     }
 
-    public func markConsumed(key: String) throws {
-      lock.withLock { _ = consumedKeys.insert(key) }
+    public func tryReserve(key: String) throws -> Bool {
+      lock.withLock { consumedKeys.insert(key).inserted }
+    }
+
+    public func releaseReservation(key: String) throws {
+      lock.withLock { _ = consumedKeys.remove(key) }
     }
   }
 
-  /// Durable file-backed consumption store persisting consumed `install.conf`
-  /// bindings atomically with `fsync` and `O_NOFOLLOW` so replay remains
-  /// blocked across helper restarts.
+  /// Durable file-backed consumption store serialized across threads and
+  /// processes with `omarchy_installer_flock`, persisting reservations
+  /// atomically with `fsync` and `O_NOFOLLOW` BEFORE `install.conf` is written.
   public final class DurableInstallConfConsumptionStore:
     InstallConfConsumptionStoring, @unchecked Sendable
   {
     private let lock = NSLock()
     private let fileURL: URL
+    private let requiredOwner: uid_t?
 
-    public init(fileURL: URL) {
+    public init(fileURL: URL, requiredOwner: uid_t? = nil) {
       self.fileURL = fileURL
+      self.requiredOwner = requiredOwner
     }
 
     public func isConsumed(key: String) throws -> Bool {
-      try lock.withLock {
+      try withCrossProcessLock {
         try loadKeys().contains(key)
       }
     }
 
-    public func markConsumed(key: String) throws {
-      try lock.withLock {
+    public func tryReserve(key: String) throws -> Bool {
+      try withCrossProcessLock {
         var keys = try loadKeys()
-        keys.insert(key)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let bytes = try encoder.encode(keys.sorted())
-        try AtomicProtectedFileWriter.write(bytes, to: fileURL, mode: 0o600)
+        guard keys.insert(key).inserted else {
+          return false
+        }
+        try saveKeys(keys)
+        return true
       }
+    }
+
+    public func releaseReservation(key: String) throws {
+      try withCrossProcessLock {
+        var keys = try loadKeys()
+        guard keys.remove(key) != nil else { return }
+        try saveKeys(keys)
+      }
+    }
+
+    private func withCrossProcessLock<T>(_ body: () throws -> T) throws -> T {
+      try lock.withLock {
+        let parentURL = fileURL.deletingLastPathComponent()
+        let lockFileName = ".\(fileURL.lastPathComponent).lock"
+        let parentFD = Darwin.open(
+          parentURL.path,
+          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        )
+        guard parentFD >= 0 else {
+          throw InSessionInstallConfError.consumptionStoreFailed(
+            "cannot open consumption store directory"
+          )
+        }
+        defer { Darwin.close(parentFD) }
+
+        var lockFD: Int32 = -1
+        var lastErrno: Int32 = 0
+        for _ in 0..<16 {
+          let created = Darwin.openat(
+            parentFD,
+            lockFileName,
+            O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+            mode_t(0o600)
+          )
+          if created >= 0 {
+            lockFD = created
+            break
+          }
+          lastErrno = errno
+          if lastErrno == EEXIST {
+            let opened = Darwin.openat(
+              parentFD,
+              lockFileName,
+              O_RDWR | O_NOFOLLOW | O_CLOEXEC
+            )
+            if opened >= 0 {
+              lockFD = opened
+              break
+            }
+            lastErrno = errno
+            if lastErrno == ENOENT || lastErrno == EINTR { continue }
+            break
+          }
+          if lastErrno == EINTR { continue }
+          break
+        }
+        guard lockFD >= 0 else {
+          throw InSessionInstallConfError.consumptionStoreFailed(
+            "cannot open consumption store lock (errno \(lastErrno))"
+          )
+        }
+        defer {
+          _ = omarchy_installer_flock(lockFD, LOCK_UN)
+          Darwin.close(lockFD)
+        }
+
+        var lockStat = stat()
+        guard fstat(lockFD, &lockStat) == 0,
+          (lockStat.st_mode & S_IFMT) == S_IFREG,
+          (lockStat.st_mode & 0o077) == 0,
+          requiredOwner == nil || lockStat.st_uid == requiredOwner
+        else {
+          throw InSessionInstallConfError.consumptionStoreFailed(
+            "unsafe consumption store lock file"
+          )
+        }
+
+        while omarchy_installer_flock(lockFD, LOCK_EX) != 0 {
+          if errno == EINTR { continue }
+          throw InSessionInstallConfError.consumptionStoreFailed(
+            "cannot acquire consumption store flock"
+          )
+        }
+        return try body()
+      }
+    }
+
+    private func saveKeys(_ keys: Set<String>) throws {
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys]
+      let bytes = try encoder.encode(keys.sorted())
+      try AtomicProtectedFileWriter.write(bytes, to: fileURL, mode: 0o600)
     }
 
     private func loadKeys() throws -> Set<String> {
@@ -506,6 +612,7 @@
       }
       let data = try AtomicProtectedFileWriter.readRegularFile(
         at: fileURL,
+        requiredOwner: requiredOwner,
         rejectGroupOrWorldWritable: true,
         maximumBytes: 1 << 20
       )
@@ -590,16 +697,6 @@
       }
 
       return try lock.withLock {
-        let alreadyConsumed: Bool
-        do {
-          alreadyConsumed = try consumptionStore.isConsumed(key: consumptionKey)
-        } catch {
-          throw InSessionInstallConfError.consumptionStoreFailed(String(describing: error))
-        }
-        guard !alreadyConsumed else {
-          throw InSessionInstallConfError.replayRejected
-        }
-
         // Resolve the authoritative EFI - OMARC partition inside the approved extent.
         let identity: InstallConfESPIdentity
         do {
@@ -625,6 +722,21 @@
           throw InSessionInstallConfError.espError(.mountFailed)
         }
 
+        // Atomically reserve consumption cross-process BEFORE mutating the ESP,
+        // so concurrent writers cannot race and a confirmed ESP write can never
+        // be downgraded to .notRecorded or left unconsumed.
+        let reserved: Bool
+        do {
+          reserved = try consumptionStore.tryReserve(key: consumptionKey)
+        } catch {
+          Darwin.close(descriptor)
+          throw InSessionInstallConfError.consumptionStoreFailed(String(describing: error))
+        }
+        guard reserved else {
+          Darwin.close(descriptor)
+          throw InSessionInstallConfError.replayRejected
+        }
+
         do {
           try InstallConfESPMountWriter.writeAndVerify(
             conf,
@@ -633,21 +745,13 @@
             contentsOf: contentsOf,
             synchronizeDirectory: synchronizeDirectory
           )
-          do {
-            try consumptionStore.markConsumed(key: consumptionKey)
-          } catch {
-            throw InSessionInstallConfError.consumptionStoreFailed(String(describing: error))
-          }
           return .recorded
         } catch let error as InstallConfESPError {
           if error.followedConfirmedWrite {
-            do {
-              try consumptionStore.markConsumed(key: consumptionKey)
-            } catch {
-              throw InSessionInstallConfError.consumptionStoreFailed(String(describing: error))
-            }
             return .unconfirmed(encrypt: conf.encrypt)
           }
+          // Confirmed pre-rename failure: release the reservation cleanly.
+          try? consumptionStore.releaseReservation(key: consumptionKey)
           throw InSessionInstallConfError.espError(error)
         }
       }

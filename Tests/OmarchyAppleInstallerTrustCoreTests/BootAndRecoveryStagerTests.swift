@@ -609,7 +609,8 @@
       }
 
       // 6. Explicit InSessionInstallConfRetryAuthorization allows ONE authorized retry;
-      //    readback mismatch returns .unconfirmed(encrypt:) AND blocks reuse of that token!
+      //    readback mismatch returns .unconfirmed(encrypt:) via BOTH write() and record()
+      //    (NEVER .notRecorded once ESP write landed!) AND blocks reuse of that token!
       let retryAuth = InSessionInstallConfRetryAuthorization(binding: targetBinding)
       let unconfirmedWriter = InSessionInstallConfWriter(
         approvedTarget: targetBinding,
@@ -618,7 +619,7 @@
         openMount: openESP,
         contentsOf: { _ in Data("corrupted".utf8) }
       )
-      let retryOutcome = try unconfirmedWriter.write(
+      let retryOutcome = unconfirmedWriter.record(
         try InstallConf(encrypt: true, lane: "rc"),
         storeIdentifier: targetBinding.storeIdentifier,
         offsetBytes: targetBinding.offsetBytes,
@@ -644,7 +645,41 @@
         XCTAssertEqual($0 as? InSessionInstallConfError, .replayRejected)
       }
 
-      // 7. Symlink omarchy directory must be refused without touching sentinel outside ESP or consuming.
+      // 7. Concurrent racing writers sharing DurableInstallConfConsumptionStore serialize via
+      //    omarchy_installer_flock: EXACTLY ONE succeeds, ALL others fail with .replayRejected!
+      let raceStoreFile = tempRoot.appendingPathComponent("race-consumed.json")
+      let raceTracker = RaceOutcomeTracker()
+      DispatchQueue.concurrentPerform(iterations: 8) { _ in
+        let racingWriter = InSessionInstallConfWriter(
+          approvedTarget: targetBinding,
+          partitionsProvider: matchingPartitions,
+          consumptionStore: DurableInstallConfConsumptionStore(fileURL: raceStoreFile),
+          openMount: openESP
+        )
+        do {
+          let outcome = try racingWriter.write(
+            conf,
+            storeIdentifier: targetBinding.storeIdentifier,
+            offsetBytes: targetBinding.offsetBytes,
+            lengthBytes: targetBinding.lengthBytes,
+            mountedAt: espRoot
+          )
+          if outcome == .recorded {
+            raceTracker.recordSuccess()
+          }
+        } catch InSessionInstallConfError.replayRejected {
+          raceTracker.recordReplayRejected()
+        } catch {
+          raceTracker.recordOtherError(String(describing: error))
+        }
+      }
+      let raceSummary = raceTracker.snapshot()
+      XCTAssertEqual(raceSummary.recorded, 1)
+      XCTAssertEqual(raceSummary.replayRejected, 7)
+      XCTAssertTrue(
+        raceSummary.otherErrors.isEmpty, "Unexpected race errors: \(raceSummary.otherErrors)")
+
+      // 8. Symlink omarchy directory must be refused without touching sentinel outside ESP or consuming.
       let linkESP = tempRoot.appendingPathComponent("LinkESP", isDirectory: true)
       let outside = tempRoot.appendingPathComponent("Outside", isDirectory: true)
       try FileManager.default.createDirectory(at: linkESP, withIntermediateDirectories: true)
@@ -720,29 +755,52 @@
           targetVerifier: liveVerifier
         )
 
-        // Weak / arbitrary signing requirement ("always") MUST be rejected!
-        XCTAssertThrowsError(
-          try stager.stageFreshRecovery(
-            FreshRecoveryStagingRequest(
-              target: target,
-              espUUID: espUUIDUpper,
-              deviceIdentifier: deviceID,
-              bootMode: .raw,
-              systemVolumeURL: system,
-              espMountURL: esp,
-              bootObjectURL: system.appendingPathComponent("boot.bin"),
-              templateAppURL: template,
-              signingRequirement: "always"
+        // Live default walkOptions enforces root owner (0); unprivileged tests pass geteuid().
+        let defaultReq = FreshRecoveryStagingRequest(
+          target: target,
+          espUUID: espUUIDUpper,
+          deviceIdentifier: deviceID,
+          bootMode: .raw,
+          systemVolumeURL: system,
+          espMountURL: esp,
+          bootObjectURL: system.appendingPathComponent("boot.bin"),
+          templateAppURL: template,
+          signingRequirement: validPinnedRequirement
+        )
+        XCTAssertEqual(defaultReq.walkOptions.requiredOwner, 0)
+        let testWalkOptions = RecoveryBundleInventory.WalkOptions(requiredOwner: geteuid())
+
+        // Weak / arbitrary signing requirement ("always") AND a syntactically valid CDHash
+        // that disagrees with the helper's RecoveryTemplateIdentity MUST BOTH be rejected!
+        for badReq in [
+          "always",
+          #"cdhash H"ffffffffffffffffffffffffffffffffffffffff""#,
+        ] {
+          XCTAssertThrowsError(
+            try stager.stageFreshRecovery(
+              FreshRecoveryStagingRequest(
+                target: target,
+                espUUID: espUUIDUpper,
+                deviceIdentifier: deviceID,
+                bootMode: .raw,
+                systemVolumeURL: system,
+                espMountURL: esp,
+                bootObjectURL: system.appendingPathComponent("boot.bin"),
+                templateAppURL: template,
+                signingRequirement: badReq,
+                walkOptions: testWalkOptions
+              )
+            ),
+            badReq
+          ) {
+            XCTAssertEqual(
+              $0 as? BootAndRecoveryStagingError,
+              .invalidSigningRequirement(badReq)
             )
-          )
-        ) {
-          XCTAssertEqual(
-            $0 as? BootAndRecoveryStagingError,
-            .invalidSigningRequirement("always")
-          )
+          }
         }
 
-        // Valid pinned CDHash requirement succeeds
+        // Valid helper-derived pinned CDHash requirement succeeds
         let result = try stager.stageFreshRecovery(
           FreshRecoveryStagingRequest(
             target: target,
@@ -753,7 +811,8 @@
             espMountURL: esp,
             bootObjectURL: system.appendingPathComponent("boot.bin"),
             templateAppURL: template,
-            signingRequirement: validPinnedRequirement
+            signingRequirement: validPinnedRequirement,
+            walkOptions: testWalkOptions
           )
         )
         XCTAssertEqual(result.configuration.allowCustomBootArguments, expectedCustomArgs, deviceID)
@@ -785,7 +844,8 @@
             espMountURL: esp,
             bootObjectURL: system.appendingPathComponent("boot.bin"),
             templateAppURL: template,
-            signingRequirement: validPinnedRequirement
+            signingRequirement: validPinnedRequirement,
+            walkOptions: testWalkOptions
           )
         )
         XCTAssertEqual(rerun, result)
@@ -843,7 +903,62 @@
             espMountURL: mESP,
             bootObjectURL: mSystem.appendingPathComponent("boot.bin"),
             templateAppURL: mTemplate,
-            signingRequirement: validPinnedRequirement
+            signingRequirement: validPinnedRequirement,
+            walkOptions: .init(requiredOwner: geteuid())
+          )
+        )
+      )
+
+      // Preboot UUID in a DIFFERENT APFS container (or missing Preboot role) fails closed!
+      let foreignPrebootVerifier = makeMockLiveRecoveryVerifier(
+        deviceIdentifier: "apple,j314s",
+        chipID: 0x6000,
+        target: target,
+        espUUID: espUUIDUpper,
+        system: mSystem,
+        esp: mESP,
+        putPrebootInDifferentContainer: true
+      )
+      XCTAssertThrowsError(
+        try BootAndRecoveryStager(
+          signatureVerifier: AlwaysPassBundleVerifier(),
+          targetVerifier: foreignPrebootVerifier
+        ).stageFreshRecovery(
+          FreshRecoveryStagingRequest(
+            target: target,
+            espUUID: espUUIDUpper,
+            deviceIdentifier: "apple,j314s",
+            bootMode: .raw,
+            systemVolumeURL: mSystem,
+            espMountURL: mESP,
+            bootObjectURL: mSystem.appendingPathComponent("boot.bin"),
+            templateAppURL: mTemplate,
+            signingRequirement: validPinnedRequirement,
+            walkOptions: .init(requiredOwner: geteuid())
+          )
+        )
+      )
+
+      // Caller-supplied bootstrap disagreeing with live verified source owner fails closed!
+      let forgedBootstrap = RecoverySourceBootstrap(
+        sourceSystemUUID: "55555555-5555-4555-8555-555555555555",
+        sourceGroupUUID: "66666666-6666-4666-8666-666666666666",
+        ownerUUIDs: ["77777777-7777-4777-8777-777777777777"]
+      )
+      XCTAssertThrowsError(
+        try m1Stager.stageFreshRecovery(
+          FreshRecoveryStagingRequest(
+            target: target,
+            espUUID: espUUIDUpper,
+            deviceIdentifier: "apple,j314s",
+            bootMode: .raw,
+            systemVolumeURL: mSystem,
+            espMountURL: mESP,
+            bootObjectURL: mSystem.appendingPathComponent("boot.bin"),
+            templateAppURL: mTemplate,
+            signingRequirement: validPinnedRequirement,
+            bootstrap: forgedBootstrap,
+            walkOptions: .init(requiredOwner: geteuid())
           )
         )
       )
@@ -903,7 +1018,8 @@
             espMountURL: cESP,
             bootObjectURL: cSystem.appendingPathComponent("boot.bin"),
             templateAppURL: cTemplate,
-            signingRequirement: validPinnedRequirement
+            signingRequirement: validPinnedRequirement,
+            walkOptions: .init(requiredOwner: geteuid())
           )
         )
       )
@@ -926,13 +1042,171 @@
             espMountURL: cESP,
             bootObjectURL: cSystem.appendingPathComponent("boot.bin"),
             templateAppURL: cTemplate,
-            signingRequirement: validPinnedRequirement
+            signingRequirement: validPinnedRequirement,
+            walkOptions: .init(requiredOwner: geteuid())
           )
         )
       )
       XCTAssertEqual(
         try Data(contentsOf: existingApp.appendingPathComponent("Contents/MacOS/OmarchyRecovery")),
         Data("existing-untouched".utf8)
+      )
+    }
+
+    func testFreshRecoveryResumesPythonGeneratedPublicationJournalAndInstallData() throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("fresh-python-resume-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let system = root.appendingPathComponent("SystemStub", isDirectory: true)
+      let esp = root.appendingPathComponent("ESP", isDirectory: true)
+      let template = root.appendingPathComponent(
+        "Template/Omarchy Installer.app", isDirectory: true)
+      try createMinimalRecoveryTemplate(at: template)
+      try createStubAndESPFixtures(system: system, esp: esp)
+
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444"
+      )
+
+      // Invoke REAL Python (Engine/overlay/src/omarchy_recovery.py) to generate:
+      // 1. Aurora/Recovery/InstallData/install-config.json & AuraPayloads/manifest.json
+      //    using Python's json.dumps(..., sort_keys=True, indent=2)
+      // 2. .omarchy-recovery-publication.json using Python's exact identity hash
+      //    digest(json.dumps(app_inventory(template), sort_keys=True).encode())
+      // Simulating a crash after Python moved InstallData but before moving Omarchy Installer.app!
+      let overlaySrc = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Engine/overlay/src")
+      let pyScript = """
+        import base64, hashlib, json, os, sys
+        from pathlib import Path
+        sys.path.insert(0, sys.argv[1])
+        import omarchy_recovery as rec
+
+        system = Path(sys.argv[2])
+        esp = Path(sys.argv[3])
+        template = Path(sys.argv[4])
+
+        config = {
+            "schema": 2,
+            "volumeName": "Omarchy",
+            "systemUUID": "11111111-1111-4111-8111-111111111111",
+            "groupUUID": "33333333-3333-4333-8333-333333333333",
+            "prebootUUID": "44444444-4444-4444-8444-444444444444",
+            "espUUID": "180190F8-1111-4222-8333-444444444444",
+            "bootMode": "raw",
+            "stage2Path": "m1n1/boot.bin",
+            "bootstrap": None,
+            "allowCustomBootArguments": False,
+        }
+        stage1 = (system / "boot.bin").read_bytes()
+        stage2 = (esp / "m1n1/boot.bin").read_bytes()
+        fw = {
+            "vendorfw/firmware.tar": (esp / "vendorfw/firmware.tar").read_bytes(),
+            "vendorfw/firmware.cpio": (esp / "vendorfw/firmware.cpio").read_bytes(),
+            "vendorfw/manifest.txt": (esp / "vendorfw/manifest.txt").read_bytes(),
+        }
+        files = {"raw/aura-raw.bin": stage1, "raw/boot.bin": stage2, **fw}
+        manifest = {
+            "schema": 2,
+            "defaultMode": "raw",
+            "nestedVirtualization": False,
+            "modes": {"raw": {"espPath": "m1n1/boot.bin"}},
+            "vendorFirmware": sorted(fw),
+            "files": {k: {"sha256": rec.digest(v), "bytes": len(v)} for k, v in files.items()},
+        }
+        install_data = system / "Aurora/Recovery/InstallData"
+        payloads = install_data / "AuraPayloads"
+        for k, v in files.items():
+            p = payloads / k
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(v)
+            os.chmod(p, 0o600)
+        (install_data / "install-config.json").write_text(
+            json.dumps(config, sort_keys=True, indent=2) + "\\n"
+        )
+        (payloads / "manifest.json").write_text(
+            json.dumps(manifest, sort_keys=True, indent=2) + "\\n"
+        )
+        identity = {
+            "configuration": config,
+            "files": {k: rec.digest(v) for k, v in files.items()},
+            "template": rec.digest(json.dumps(rec.app_inventory(template), sort_keys=True).encode()),
+        }
+        step2 = system / "Finish Installation.app/Contents/Resources/step2.sh"
+        marker = system / ".IAPhysicalMedia"
+        journal = {
+            "identity": identity,
+            "launcher": base64.b64encode(step2.read_bytes()).decode(),
+            "marker": base64.b64encode(marker.read_bytes()).decode(),
+            "markerMode": marker.stat().st_mode & 0o777,
+        }
+        pending = system / ".omarchy-recovery-publication.json"
+        pending.write_text(json.dumps(journal, sort_keys=True))
+        os.chmod(pending, 0o600)
+        """
+      let py = Process()
+      py.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+      py.arguments = ["-c", pyScript, overlaySrc.path, system.path, esp.path, template.path]
+      let stderrPipe = Pipe()
+      py.standardError = stderrPipe
+      try py.run()
+      let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+      py.waitUntilExit()
+      XCTAssertEqual(
+        py.terminationStatus, 0,
+        "Python helper failed: \(String(decoding: stderrData, as: UTF8.self))"
+      )
+
+      // Swift BootAndRecoveryStager MUST validate Python's exact identity hash & InstallData
+      // JSON equality, stage only the missing Omarchy Installer.app, switch step2.sh + marker,
+      // and unlink Python's .omarchy-recovery-publication.json!
+      let verifier = makeMockLiveRecoveryVerifier(
+        deviceIdentifier: "apple,j314s",
+        chipID: 0x6000,
+        target: target,
+        espUUID: espUUIDUpper,
+        system: system,
+        esp: esp
+      )
+      let stager = BootAndRecoveryStager(
+        signatureVerifier: AlwaysPassBundleVerifier(),
+        targetVerifier: verifier
+      )
+      let result = try stager.stageFreshRecovery(
+        FreshRecoveryStagingRequest(
+          target: target,
+          espUUID: espUUIDUpper,
+          deviceIdentifier: "apple,j314s",
+          bootMode: .raw,
+          systemVolumeURL: system,
+          espMountURL: esp,
+          bootObjectURL: system.appendingPathComponent("boot.bin"),
+          templateAppURL: template,
+          signingRequirement: validPinnedRequirement,
+          walkOptions: .init(requiredOwner: geteuid())
+        )
+      )
+      XCTAssertEqual(result.configuration.allowCustomBootArguments, false)
+      XCTAssertFalse(
+        FileManager.default.fileExists(
+          atPath: system.appendingPathComponent(".omarchy-recovery-publication.json").path
+        )
+      )
+      XCTAssertTrue(
+        FileManager.default.fileExists(
+          atPath: system.appendingPathComponent(
+            "Omarchy Installer.app/Contents/MacOS/OmarchyRecovery"
+          ).path
+        )
       )
     }
 
@@ -944,7 +1218,10 @@
       target: RecoveryAccountTarget,
       espUUID: String,
       system: URL,
-      esp: URL
+      esp: URL,
+      putPrebootInDifferentContainer: Bool = false,
+      expectedRequirement: String? = nil,
+      derivedBootstrap: RecoverySourceBootstrap? = nil
     ) -> HelperLiveRecoveryStagingVerifier {
       let suffix =
         deviceIdentifier.hasPrefix("apple,")
@@ -959,6 +1236,7 @@
           sfrRestoreVersion: "14.8.3"
         )
       )
+      let requiredReq = expectedRequirement ?? validPinnedRequirement
       return HelperLiveRecoveryStagingVerifier(
         hostReader: hostReader,
         diskInfo: { arg in
@@ -966,12 +1244,16 @@
             return [
               "VolumeUUID": target.systemUUID,
               "APFSVolumeGroupID": target.groupUUID,
+              "APFSContainerReference": "disk5",
               "VolumeName": target.volumeName,
               "MountPoint": system.path,
             ]
           }
           if arg == target.prebootUUID {
-            return ["VolumeUUID": target.prebootUUID]
+            return [
+              "VolumeUUID": target.prebootUUID,
+              "APFSContainerReference": putPrebootInDifferentContainer ? "disk3" : "disk5",
+            ]
           }
           if arg == esp.path {
             return [
@@ -983,6 +1265,41 @@
           throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
             "unexpected diskInfo \(arg)")
         },
+        apfsList: {
+          if putPrebootInDifferentContainer {
+            return [
+              "Containers": [
+                [
+                  "ContainerReference": "disk5",
+                  "Volumes": [
+                    ["APFSVolumeUUID": target.systemUUID, "Roles": ["System"]],
+                    ["APFSVolumeUUID": target.dataUUID, "Roles": ["Data"]],
+                  ],
+                ],
+                [
+                  "ContainerReference": "disk3",
+                  "Volumes": [
+                    ["APFSVolumeUUID": target.prebootUUID, "Roles": ["Preboot"]]
+                  ],
+                ],
+              ]
+            ]
+          }
+          return [
+            "Containers": [
+              [
+                "ContainerReference": "disk5",
+                "Volumes": [
+                  ["APFSVolumeUUID": target.systemUUID, "Roles": ["System"]],
+                  ["APFSVolumeUUID": target.dataUUID, "Roles": ["Data"]],
+                  ["APFSVolumeUUID": target.prebootUUID, "Roles": ["Preboot"]],
+                ],
+              ]
+            ]
+          ]
+        },
+        expectedSigningRequirementProvider: { requiredReq },
+        sourceBootstrapDeriver: { _ in derivedBootstrap },
         expectedJournalOwner: geteuid()
       )
     }
@@ -1183,6 +1500,20 @@
   private struct StaticHostFirmwareReader: HostFirmwareReading {
     let profile: HostFirmwareProfile
     func read() throws -> HostFirmwareProfile { profile }
+  }
+
+  private final class RaceOutcomeTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded = 0
+    private var replayRejected = 0
+    private var otherErrors = [String]()
+
+    func recordSuccess() { lock.withLock { recorded += 1 } }
+    func recordReplayRejected() { lock.withLock { replayRejected += 1 } }
+    func recordOtherError(_ error: String) { lock.withLock { otherErrors.append(error) } }
+    func snapshot() -> (recorded: Int, replayRejected: Int, otherErrors: [String]) {
+      lock.withLock { (recorded, replayRejected, otherErrors) }
+    }
   }
 
   private final class SyncCounter: @unchecked Sendable {

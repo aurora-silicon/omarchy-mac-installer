@@ -293,20 +293,22 @@
       XCTAssertEqual(sigOutcome, .replaced(reason: .signatureRejected))
       verifier.rejectExactPath = nil
 
-      // 5. Wrong chip boot mode (M4 execute-window chip 0x8132 with bootMode: "raw") -> FORCED UPDATE!
+      // 5. Wrong chip boot mode (M4 execute-window chip 0x8132 with bootMode: "raw") -> FAIL CLOSED!
+      //    Replacing the app binary cannot repair an incompatible external install-config.json.
       let m4Ops = makeTestOperations(
         system: system, deviceID: "apple,j713", chipID: 0x8132, verifier: verifier)
-      let bootModeOutcome = try RecoveryAccountHandoff.updateRecoveryApp(
-        for: target,
-        clientBundle: clientBundle,
-        expectedDeviceIdentifier: "apple,j713",
-        expectedChipID: 0x8132,
-        environment: devIDEnvironment,
-        operations: m4Ops
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.updateRecoveryApp(
+          for: target,
+          clientBundle: clientBundle,
+          expectedDeviceIdentifier: "apple,j713",
+          expectedChipID: 0x8132,
+          environment: devIDEnvironment,
+          operations: m4Ops
+        )
       )
-      XCTAssertEqual(bootModeOutcome, .replaced(reason: .bootModeMismatch))
 
-      // 6. Malformed bootstrap in install-config.json -> FORCED UPDATE (.targetConfigMismatch)!
+      // 6. Malformed bootstrap in install-config.json -> FAIL CLOSED (NEVER return .replaced)!
       let configURL = system.appendingPathComponent(
         "Aurora/Recovery/InstallData/install-config.json"
       )
@@ -316,15 +318,16 @@
       )
       badBootstrap["bootstrap"] = ["mode": "bogus"]
       try JSONSerialization.data(withJSONObject: badBootstrap).write(to: configURL)
-      let bootstrapOutcome = try RecoveryAccountHandoff.updateRecoveryApp(
-        for: target,
-        clientBundle: clientBundle,
-        expectedDeviceIdentifier: "apple,j314s",
-        expectedChipID: 0x6000,
-        environment: devIDEnvironment,
-        operations: operations
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.updateRecoveryApp(
+          for: target,
+          clientBundle: clientBundle,
+          expectedDeviceIdentifier: "apple,j314s",
+          expectedChipID: 0x6000,
+          environment: devIDEnvironment,
+          operations: operations
+        )
       )
-      XCTAssertEqual(bootstrapOutcome, .replaced(reason: .targetConfigMismatch))
     }
 
     func testHandoffEnforcesTargetCompatibilityAndFailsClosedOnDisallowedCustomBootArgs() throws {
@@ -346,19 +349,20 @@
 
       let verifier = PathFilteringBundleVerifier()
 
-      // Case A: Non-escalating mismatch (config has allowCustomBootArguments=false on J700
-      // where compiled ceiling expects true) -> refuses skip, forces update!
+      // Case A: Capability ceiling mismatch (config has allowCustomBootArguments=false on J700
+      // where compiled ceiling expects true) -> FAIL CLOSED (cannot fix external config via app swap)!
       let j700Ops = makeTestOperations(
         system: system, deviceID: "apple,j700", chipID: 0x8140, verifier: verifier)
-      let j700Outcome = try RecoveryAccountHandoff.updateRecoveryApp(
-        for: target,
-        clientBundle: clientBundle,
-        expectedDeviceIdentifier: "apple,j700",
-        expectedChipID: 0x8140,
-        environment: devIDEnvironment,
-        operations: j700Ops
+      XCTAssertThrowsError(
+        try RecoveryAccountHandoff.updateRecoveryApp(
+          for: target,
+          clientBundle: clientBundle,
+          expectedDeviceIdentifier: "apple,j700",
+          expectedChipID: 0x8140,
+          environment: devIDEnvironment,
+          operations: j700Ops
+        )
       )
-      XCTAssertEqual(j700Outcome, .replaced(reason: .customBootArgumentsCeilingMismatch))
 
       // Case B: Privilege escalation (install-config.json claims allowCustomBootArguments=true on
       // M1 Pro apple,j314s) -> MUST FAIL CLOSED!
@@ -789,6 +793,7 @@
 
       let capturedTarget = self.target
       let capturedESPUUID = self.espUUID
+      let capturedReq = self.validDevIDRequirement
       let targetVerifier = HelperLiveRecoveryStagingVerifier(
         hostReader: TestHostFirmwareReader(deviceID: deviceID, chipID: chipID),
         diskInfo: { arg in
@@ -796,15 +801,35 @@
             return [
               "VolumeUUID": capturedTarget.systemUUID,
               "APFSVolumeGroupID": capturedTarget.groupUUID,
+              "APFSContainerReference": "disk5",
               "VolumeName": capturedTarget.volumeName,
               "MountPoint": system.path,
             ]
           }
           if arg == capturedTarget.prebootUUID {
-            return ["VolumeUUID": capturedTarget.prebootUUID]
+            return [
+              "VolumeUUID": capturedTarget.prebootUUID,
+              "APFSContainerReference": "disk5",
+            ]
           }
           return ["DiskUUID": capturedESPUUID, "Content": "EFI", "MountPoint": esp.path]
         },
+        apfsList: {
+          [
+            "Containers": [
+              [
+                "ContainerReference": "disk5",
+                "Volumes": [
+                  ["APFSVolumeUUID": capturedTarget.systemUUID, "Roles": ["System"]],
+                  ["APFSVolumeUUID": capturedTarget.dataUUID, "Roles": ["Data"]],
+                  ["APFSVolumeUUID": capturedTarget.prebootUUID, "Roles": ["Preboot"]],
+                ],
+              ]
+            ]
+          ]
+        },
+        expectedSigningRequirementProvider: { capturedReq },
+        sourceBootstrapDeriver: { _ in nil },
         expectedJournalOwner: geteuid()
       )
       let stager = BootAndRecoveryStager(
@@ -821,7 +846,8 @@
           espMountURL: esp,
           bootObjectURL: system.appendingPathComponent("boot.bin"),
           templateAppURL: template,
-          signingRequirement: validDevIDRequirement
+          signingRequirement: validDevIDRequirement,
+          walkOptions: .init(requiredOwner: geteuid())
         )
       )
     }

@@ -262,6 +262,22 @@
       return try encoder.encode(self)
     }
 
+    /// Exact byte-for-byte parity with Python's
+    /// `json.dumps(app_inventory(app_source), sort_keys=True).encode()`
+    /// (`omarchy_recovery.py:432`), using `", "` / `": "` separators,
+    /// code-point sorted keys, and `ensure_ascii=True` string escaping.
+    public func encodedPythonSortedJSONData() throws -> Data {
+      let fileObjects = files.mapValues { entry -> Any in
+        ["bytes": entry.bytes, "sha256": entry.sha256]
+      }
+      let root: [String: Any] = [
+        "buildMode": buildMode,
+        "files": fileObjects,
+        "schema": schema,
+      ]
+      return try PythonSortedJSONEncoder.encode(root)
+    }
+
     /// Removes genuine macOS AppleDouble `._*` sidecars under `root` without
     /// following symlinks (exact port of `omarchy_recovery.remove_appledouble_sidecars`).
     public static func removeAppleDoubleSidecars(under root: URL) throws {
@@ -467,12 +483,16 @@
         return true
       }
       // Reject any extended ACL entries on bundle files or directories.
+      // Fail closed on any acl_get_fd_np error other than ENOENT/ENOTSUP.
+      errno = 0
       if let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) {
         defer { acl_free(UnsafeMutableRawPointer(acl)) }
         var entry: acl_entry_t?
         if acl_get_entry(acl, ACL_FIRST_ENTRY.rawValue, &entry) == 0 {
           return false
         }
+      } else if errno != ENOENT && errno != ENOTSUP {
+        return false
       }
       // Reject extended attributes (including com.apple.ResourceFork and
       // com.apple.quarantine), optionally permitting only macOS's automatic
@@ -862,6 +882,99 @@
       }
 
       return .valid
+    }
+  }
+
+  /// Deterministic JSON encoder matching Python's `json.dumps(value, sort_keys=True)`
+  /// (`separators=(", ", ": ")`, `ensure_ascii=True`, Unicode scalar key sorting)
+  /// so cross-implementation SHA-256 identity hashes match `omarchy_recovery.py`
+  /// byte for byte.
+  enum PythonSortedJSONEncoder {
+    static func encode(_ value: Any) throws -> Data {
+      var output = ""
+      try appendJSON(value, to: &output)
+      return Data(output.utf8)
+    }
+
+    /// Strict decoded JSON value equality (distinguishing JSON booleans from
+    /// integers, unlike Foundation's `NSNumber` bridging).
+    static func jsonValuesEqual(_ lhs: Data, _ rhs: Data) -> Bool {
+      guard let left = try? JSONSerialization.jsonObject(with: lhs, options: [.fragmentsAllowed]),
+        let right = try? JSONSerialization.jsonObject(with: rhs, options: [.fragmentsAllowed]),
+        let leftCanonical = try? encode(left),
+        let rightCanonical = try? encode(right)
+      else {
+        return false
+      }
+      return leftCanonical == rightCanonical
+    }
+
+    private static func appendJSON(_ value: Any, to output: inout String) throws {
+      if value is NSNull {
+        output.append("null")
+      } else if let str = value as? String {
+        appendEscapedASCIIString(str, to: &output)
+      } else if let number = value as? NSNumber {
+        if CFGetTypeID(number as CFTypeRef) == CFBooleanGetTypeID() {
+          output.append(number.boolValue ? "true" : "false")
+        } else if !CFNumberIsFloatType(number) {
+          output.append(String(number.int64Value))
+        } else {
+          let doubleVal = number.doubleValue
+          guard doubleVal.isFinite else {
+            throw RecoveryBundleInventoryError.invalidManifest
+          }
+          output.append(String(doubleVal))
+        }
+      } else if let array = value as? [Any] {
+        output.append("[")
+        for (index, element) in array.enumerated() {
+          if index > 0 { output.append(", ") }
+          try appendJSON(element, to: &output)
+        }
+        output.append("]")
+      } else if let dict = value as? [String: Any] {
+        output.append("{")
+        let sortedKeys = dict.keys.sorted {
+          $0.unicodeScalars.lexicographicallyPrecedes($1.unicodeScalars)
+        }
+        for (index, key) in sortedKeys.enumerated() {
+          if index > 0 { output.append(", ") }
+          appendEscapedASCIIString(key, to: &output)
+          output.append(": ")
+          try appendJSON(dict[key]!, to: &output)
+        }
+        output.append("}")
+      } else {
+        throw RecoveryBundleInventoryError.invalidManifest
+      }
+    }
+
+    private static func appendEscapedASCIIString(_ string: String, to output: inout String) {
+      output.append("\"")
+      for scalar in string.unicodeScalars {
+        switch scalar.value {
+        case 0x22: output.append("\\\"")
+        case 0x5C: output.append("\\\\")
+        case 0x08: output.append("\\b")
+        case 0x0C: output.append("\\f")
+        case 0x0A: output.append("\\n")
+        case 0x0D: output.append("\\r")
+        case 0x09: output.append("\\t")
+        case 0x00..<0x20:
+          output.append(String(format: "\\u%04x", scalar.value))
+        case 0x20..<0x7F:
+          output.unicodeScalars.append(scalar)
+        case 0x7F...0xFFFF:
+          output.append(String(format: "\\u%04x", scalar.value))
+        default:
+          let adjusted = scalar.value - 0x1_0000
+          let high = 0xD800 + (adjusted >> 10)
+          let low = 0xDC00 + (adjusted & 0x3FF)
+          output.append(String(format: "\\u%04x\\u%04x", high, low))
+        }
+      }
+      output.append("\"")
     }
   }
 #endif

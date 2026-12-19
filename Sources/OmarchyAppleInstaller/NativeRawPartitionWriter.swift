@@ -11,6 +11,7 @@
     case invalidPartitionUUID(String)
     case invalidImageSize(declared: UInt64, partitionSize: UInt64)
     case invalidReadbackAttempts(Int)
+    case readbackRequiredForBootPartition
     case unauthenticatedImageSource
     case unauthorizedPartitionTarget(String)
     case livePartitionIdentityMismatch(String)
@@ -110,16 +111,34 @@
     func verifyLivePartition(partitionIdentifier: String) throws -> StoragePartition
   }
 
-  /// Authorization context binding a raw partition write to both a durable
-  /// pre-write partition receipt and freshly verified live partition geometry.
+  /// Explicitly permitted raw-image partition roles (`boot.img` / `root.img`).
+  /// APFS stub and FAT32 EFI partitions can NEVER be authorized for raw image writes.
+  public enum RawImagePartitionRole: String, Equatable, Sendable {
+    case boot
+    case root
+
+    public var preWriteRole: PreWritePartitionRole {
+      switch self {
+      case .boot: return .boot
+      case .root: return .root
+      }
+    }
+  }
+
+  /// Authorization context binding a raw partition write to an explicit raw
+  /// image role (`.boot` or `.root`), a durable pre-write partition receipt,
+  /// and freshly verified live partition geometry.
   public struct RawPartitionWriteAuthorization: Sendable {
+    public let role: RawImagePartitionRole
     public let receipt: PreWritePartitionReceipt
     public let liveVerifier: any LivePartitionIdentityVerifying
 
     public init(
+      role: RawImagePartitionRole,
       receipt: PreWritePartitionReceipt,
       liveVerifier: any LivePartitionIdentityVerifying
     ) {
+      self.role = role
       self.receipt = receipt
       self.liveVerifier = liveVerifier
     }
@@ -551,11 +570,23 @@
         throw NativeRawPartitionWriterError.invalidPartitionUUID(target.partitionUUID)
       }
 
-      // Bind write target to the approved durable pre-write receipt.
+      // Enforce mandatory readback verification on the Boot partition
+      // (matching omarchy_asahi.py:2689-2700,2905-2929).
+      if authorization.role == .boot {
+        guard case .verifyReadback = readbackPolicy else {
+          throw NativeRawPartitionWriterError.readbackRequiredForBootPartition
+        }
+      }
+
+      // Bind write target strictly to an approved `.boot` or `.root` record in
+      // the durable pre-write receipt (never `.stub` or `.efi`).
       try authorization.receipt.validate()
+      let expectedRole = authorization.role.preWriteRole
       guard
         let approvedRecord = authorization.receipt.partitions.first(where: {
-          $0.partitionIdentifier == target.partitionIdentifier
+          $0.role == expectedRole
+            && ($0.role == .boot || $0.role == .root)
+            && $0.partitionIdentifier == target.partitionIdentifier
             && $0.uuid == canonicalUpperUUID
             && $0.sizeBytes == target.partitionSizeBytes
         })
@@ -588,11 +619,9 @@
         )
       }
 
-      // Require authenticated source integrity (CRC-32, source SHA-256, or receipt SHA-256).
-      guard
-        source.expectedCRC32 != nil || source.expectedSHA256 != nil
-          || approvedRecord.expectedSHA256 != nil
-      else {
+      // Require authenticated cryptographic SHA-256 integrity (from source or
+      // durable receipt); CRC-32 alone is not sufficient authentication.
+      guard source.expectedSHA256 != nil || approvedRecord.expectedSHA256 != nil else {
         throw NativeRawPartitionWriterError.unauthenticatedImageSource
       }
       if let sourceSHA = source.expectedSHA256, let receiptSHA = approvedRecord.expectedSHA256,
@@ -860,7 +889,9 @@
           let remaining = raw.count - offset
           let slice = UnsafeRawBufferPointer(rebasing: raw[offset..<raw.count])
           let written = try handle.writeChunk(slice)
-          guard written > 0, written <= remaining else {
+          guard written > 0, written <= remaining,
+            written % Int(Self.blockAlignmentBytes) == 0
+          else {
             throw NativeRawPartitionWriterError.invalidWriteProgress(
               written: written,
               remaining: remaining
@@ -1164,10 +1195,21 @@
     }
 
     public static func readStubInfo(at url: URL) throws -> LegacyStubInfoReceipt {
-      let data = try AtomicProtectedFileWriter.readRegularFile(
-        at: url,
-        maximumBytes: maxStubInfoBytes
-      )
+      let standardized = url.standardizedFileURL
+      let parent = standardized.deletingLastPathComponent()
+      let data: Data
+      if parent.lastPathComponent == "asahi" {
+        data = try AtomicProtectedFileWriter.readRelativeRegularFile(
+          under: parent.deletingLastPathComponent(),
+          components: ["asahi", standardized.lastPathComponent],
+          maximumBytes: maxStubInfoBytes
+        )
+      } else {
+        data = try AtomicProtectedFileWriter.readRegularFile(
+          at: standardized,
+          maximumBytes: maxStubInfoBytes
+        )
+      }
       return try parseStubInfo(data)
     }
 
@@ -1207,10 +1249,21 @@
     }
 
     public static func readInstallerLog(at url: URL) throws -> [LegacyInstallerLogPartition] {
-      let data = try AtomicProtectedFileWriter.readRegularFile(
-        at: url,
-        maximumBytes: maxInstallerLogBytes
-      )
+      let standardized = url.standardizedFileURL
+      let parent = standardized.deletingLastPathComponent()
+      let data: Data
+      if parent.lastPathComponent == "asahi" {
+        data = try AtomicProtectedFileWriter.readRelativeRegularFile(
+          under: parent.deletingLastPathComponent(),
+          components: ["asahi", standardized.lastPathComponent],
+          maximumBytes: maxInstallerLogBytes
+        )
+      } else {
+        data = try AtomicProtectedFileWriter.readRegularFile(
+          at: standardized,
+          maximumBytes: maxInstallerLogBytes
+        )
+      }
       return try parseInstallerLog(data)
     }
 
@@ -1281,9 +1334,14 @@
       return try parseLegacyPartitionReceipt(data)
     }
 
-    public static func readLegacyPartitionReceipt(at url: URL) throws -> LegacyPartitionReceipt {
+    public static func readLegacyPartitionReceipt(
+      at url: URL,
+      requiredOwner: uid_t? = nil
+    ) throws -> LegacyPartitionReceipt {
       let data = try AtomicProtectedFileWriter.readRegularFile(
-        at: url,
+        at: url.standardizedFileURL,
+        requiredOwner: requiredOwner,
+        rejectGroupOrWorldWritable: true,
         maximumBytes: maxPartitionReceiptBytes
       )
       return try parseLegacyPartitionReceipt(data)

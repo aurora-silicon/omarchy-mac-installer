@@ -205,7 +205,10 @@
       XCTAssertEqual(layout.boot.contentType, "Linux Filesystem")
       XCTAssertEqual(layout.root.contentType, "Linux Filesystem")
 
-      let expectedRootSize = installLength - stubSize - 524_288_000 - 2_147_483_648
+      let rawRemainingRoot = installLength - stubSize - 524_288_000 - 2_147_483_648
+      let expectedRootSize =
+        (rawRemainingRoot / NativeRawPartitionWriter.blockAlignmentBytes)
+        * NativeRawPartitionWriter.blockAlignmentBytes
       XCTAssertEqual(
         runner.commands,
         [
@@ -383,8 +386,50 @@
         preparedStub: stub,
         removalPartitionsReceiptURL: tempDir.appendingPathComponent("journal.partitions.receipt")
       )
-      // Root MUST be sized from actual live stub size so endBytes == targetOffset + installLength!
-      XCTAssertEqual(layout.root.endBytes, targetOffset + installLength)
+      // Root MUST be sized from actual live stub size and aligned down to 4 KiB so endBytes <= planEnd!
+      XCTAssertLessThanOrEqual(layout.root.endBytes, targetOffset + installLength)
+      XCTAssertGreaterThan(
+        layout.root.endBytes,
+        targetOffset + installLength - NativeRawPartitionWriter.blockAlignmentBytes
+      )
+
+      // 1 MiB accepted gap on EFI MUST dynamically shrink Root so Root NEVER exceeds planEnd!
+      let efiGapRunner = makeBaseResizeRunner(
+        ceiling: macOSSize,
+        limits: APFSResizeLimits(minimumPreferredSizeBytes: 250_000_000_000),
+        osPartitionGapBytes: 1_048_576  // Exact 1 MiB accepted EFI gap
+      )
+      let efiGapPartitioner = NativeTargetPartitioner(runner: efiGapRunner)
+      let efiGapSnap = try efiGapPartitioner.preflight(plan: plan)
+      let efiGapStub = try efiGapPartitioner.prepareTarget(
+        plan: plan, preflightSnapshot: efiGapSnap)
+      let efiGapLayout = try efiGapPartitioner.createOSPartitionsAndRecordReceipt(
+        plan: plan,
+        preparedStub: efiGapStub,
+        removalPartitionsReceiptURL: tempDir.appendingPathComponent("efi-gap.receipt")
+      )
+      XCTAssertEqual(efiGapLayout.efi.offsetBytes, efiGapStub.partition.endBytes + 1_048_576)
+      XCTAssertLessThanOrEqual(efiGapLayout.root.endBytes, targetOffset + installLength)
+      XCTAssertGreaterThan(
+        efiGapLayout.root.endBytes,
+        targetOffset + installLength - NativeRawPartitionWriter.blockAlignmentBytes
+      )
+
+      // Aliasing extendedReceiptURL with removalPartitionsReceiptURL (even case-varied) MUST refuse!
+      let aliasReceipt = tempDir.appendingPathComponent("alias.receipt")
+      let aliasUpper = tempDir.appendingPathComponent("ALIAS.RECEIPT")
+      XCTAssertThrowsError(
+        try efiGapPartitioner.createOSPartitionsAndRecordReceipt(
+          plan: plan,
+          preparedStub: efiGapStub,
+          removalPartitionsReceiptURL: aliasReceipt,
+          extendedReceiptURL: aliasUpper
+        )
+      ) { error in
+        guard case .invalidPlan = error as? TargetPartitioningError else {
+          return XCTFail("Expected invalidPlan for aliasing receipts, got \(error)")
+        }
+      }
 
       // Live stub UUID drift between prepareTarget and createOSPartitionsAndRecordReceipt refuses!
       let driftRunner = makeBaseResizeRunner(
@@ -609,7 +654,26 @@
         stubSizeBytes: stubSize
       )
 
-      // 1. Failure reading live disk state AFTER addPartition(stub) wraps in .mutationFailedAfterStart(.verifyCreatedStub)
+      // 1. Pre-mutation readLiveDiskState failure after betweenChecks classifies uniformly
+      //    under TargetPartitioningError.preMutationCheckFailed!
+      let preMutFailRunner = makeBaseResizeRunner(
+        ceiling: macOSSize,
+        limits: APFSResizeLimits(minimumPreferredSizeBytes: 250_000_000_000),
+        failOnReadLiveDiskStateCall: 2  // 1=preflight, 2=prepareTarget post-betweenChecks
+      )
+      let preMutPartitioner = NativeTargetPartitioner(runner: preMutFailRunner)
+      let preMutSnap = try preMutPartitioner.preflight(plan: plan)
+      XCTAssertThrowsError(
+        try preMutPartitioner.prepareTarget(plan: plan, preflightSnapshot: preMutSnap)
+      ) { error in
+        guard
+          case .preMutationCheckFailed(.preflight, _, _) = error as? TargetPartitioningError
+        else {
+          return XCTFail("Expected preMutationCheckFailed(.preflight), got \(error)")
+        }
+      }
+
+      // 2. Failure reading live disk state AFTER addPartition(stub) wraps in .mutationFailedAfterStart(.verifyCreatedStub)
       let postStubFailRunner = makeBaseResizeRunner(
         ceiling: macOSSize,
         limits: APFSResizeLimits(minimumPreferredSizeBytes: 250_000_000_000),

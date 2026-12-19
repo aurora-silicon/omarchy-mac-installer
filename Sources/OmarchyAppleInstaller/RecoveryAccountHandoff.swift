@@ -469,6 +469,18 @@
       switch evaluation {
       case .exactMatchSkipAllowed:
         mismatchReason = .inventoryMismatch
+      case .requiresUpdate(.targetConfigMismatch):
+        throw AccountSetupFailure(
+          "The Recovery installation configuration on the target volume is invalid or incompatible."
+        )
+      case .requiresUpdate(.bootModeMismatch):
+        throw AccountSetupFailure(
+          "The Recovery boot mode on the target volume is incompatible with this Mac."
+        )
+      case .requiresUpdate(.customBootArgumentsCeilingMismatch):
+        throw AccountSetupFailure(
+          "The Recovery boot-argument configuration does not match this Mac’s capability ceiling."
+        )
       case .requiresUpdate(let reason):
         mismatchReason = reason
       }

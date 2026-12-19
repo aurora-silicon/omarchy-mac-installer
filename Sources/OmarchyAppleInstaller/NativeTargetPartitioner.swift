@@ -894,7 +894,24 @@
         }
       }
 
-      var state = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
+      var state: LiveTargetDiskState
+      do {
+        state = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
+      } catch let error as TargetPartitioningError {
+        throw error
+      } catch {
+        let cleanAbort = evaluateCleanAbort(
+          plan: plan,
+          preflightSnapshot: preflightSnapshot,
+          prebootContext: prebootContext,
+          mutationAttempted: mutationAttempted
+        )
+        throw TargetPartitioningError.preMutationCheckFailed(
+          stage: .preflight,
+          detail: String(describing: error),
+          cleanAbort: cleanAbort
+        )
+      }
       let currentSnapshot = TargetPartitionSnapshot(
         planDigest: plan.planDigest,
         state: state,
@@ -906,12 +923,30 @@
       try verifyAllAPFSContainersConsistent(in: state)
 
       if case .resize(let sourceIdentifier, let minimumContainerBytes) = plan.candidateKind {
-        let (source, newSize) = try verifyResizeCandidate(
-          sourceIdentifier: sourceIdentifier,
-          minimumContainerBytes: minimumContainerBytes,
-          plan: plan,
-          in: state
-        )
+        let source: StoragePartition
+        let newSize: UInt64
+        do {
+          (source, newSize) = try verifyResizeCandidate(
+            sourceIdentifier: sourceIdentifier,
+            minimumContainerBytes: minimumContainerBytes,
+            plan: plan,
+            in: state
+          )
+        } catch let error as TargetPartitioningError {
+          throw error
+        } catch {
+          let cleanAbort = evaluateCleanAbort(
+            plan: plan,
+            preflightSnapshot: preflightSnapshot,
+            prebootContext: prebootContext,
+            mutationAttempted: mutationAttempted
+          )
+          throw TargetPartitioningError.preMutationCheckFailed(
+            stage: .preflight,
+            detail: String(describing: error),
+            cleanAbort: cleanAbort
+          )
+        }
         mutationAttempted = true
         do {
           try runner.resizeAPFSContainer(
@@ -1008,6 +1043,13 @@
           "prepared stub does not match approved plan"
         )
       }
+      if let extendedReceiptURL,
+        Self.urlsMayAlias(removalPartitionsReceiptURL, extendedReceiptURL)
+      {
+        throw TargetPartitioningError.invalidPlan(
+          "extendedReceiptURL must not alias removalPartitionsReceiptURL"
+        )
+      }
 
       // Re-verify live stub partition UUID, type, offset, and size before creating OS partitions.
       let liveBeforeOS = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
@@ -1028,31 +1070,95 @@
         )
       }
 
-      // Size Root using the actual created stub size so a +5% stub never overflows planEnd.
-      let allocations = try Self.computeOSPartitionAllocations(
+      // Validate baseline plan and compute aligned minimum sizes for each OS partition.
+      let baseAllocations = try Self.computeOSPartitionAllocations(
         for: plan,
         actualStubSizeBytes: liveStub.sizeBytes
       )
-      let planEnd = plan.offsetBytes + plan.lengthBytes
+      let minimumAlignedSizes = try baseAllocations.map {
+        try Self.alignUpTo1MiB($0.spec.sizeBytes)
+      }
+      let (planEnd, planEndOverflow) = plan.offsetBytes.addingReportingOverflow(plan.lengthBytes)
+      guard !planEndOverflow else {
+        throw TargetPartitioningError.invalidPlan("plan extent overflows")
+      }
 
       var created = [StoragePartition]()
       var seenUUIDs: Set<String> = [expectedStubUUID]
       var previousPartition = liveStub
 
-      for allocation in allocations {
-        let spec = allocation.spec
+      for (index, baseAllocation) in baseAllocations.enumerated() {
+        let spec = baseAllocation.spec
         let filesystem = "%\(spec.partitionType)%"
+        let minimumThis = minimumAlignedSizes[index]
+        let minimumTrailing = minimumAlignedSizes[(index + 1)...].reduce(UInt64(0), +)
+
+        // Recompute remaining capacity from verified live previousEnd before each
+        // partition creation so an accepted <= 1 MiB gap or oversize on EFI/Boot
+        // never pushes Root past planEnd.
+        let effectiveAllocation: PlannedOSPartitionAllocation
+        do {
+          guard previousPartition.endBytes <= planEnd else {
+            throw TargetPartitioningError.approvedExtentTooSmall(
+              available: 0,
+              required: minimumThis + minimumTrailing
+            )
+          }
+          let remainingBytes = planEnd - previousPartition.endBytes
+          guard remainingBytes >= minimumThis + minimumTrailing else {
+            throw TargetPartitioningError.approvedExtentTooSmall(
+              available: remainingBytes,
+              required: minimumThis + minimumTrailing
+            )
+          }
+          let requestedSize: UInt64
+          if spec.expand {
+            let rawAvailable = remainingBytes - minimumTrailing
+            let alignedDown =
+              (rawAvailable / NativeRawPartitionWriter.blockAlignmentBytes)
+              * NativeRawPartitionWriter.blockAlignmentBytes
+            guard alignedDown >= minimumThis,
+              alignedDown >= (spec.minimumImageBytes ?? 0),
+              previousPartition.endBytes.addingReportingOverflow(alignedDown).overflow == false,
+              previousPartition.endBytes + alignedDown <= planEnd
+            else {
+              throw TargetPartitioningError.approvedExtentTooSmall(
+                available: alignedDown,
+                required: max(minimumThis, spec.minimumImageBytes ?? 0)
+              )
+            }
+            requestedSize = alignedDown
+          } else {
+            requestedSize = minimumThis
+          }
+          effectiveAllocation = PlannedOSPartitionAllocation(
+            spec: spec,
+            allocatedSizeBytes: requestedSize,
+            fatVolumeLabel: baseAllocation.fatVolumeLabel
+          )
+        } catch {
+          throw TargetPartitioningError.mutationFailedAfterStart(
+            stage: .addOSPartition(
+              name: spec.name,
+              afterIdentifier: previousPartition.identifier,
+              sizeBytes: minimumThis
+            ),
+            detail: String(describing: error),
+            createdPartitionsSoFar: [liveStub] + created
+          )
+        }
+
         let newPartition: StoragePartition
         do {
           try runner.addPartition(
             afterIdentifier: previousPartition.identifier,
             filesystem: filesystem,
             label: "%noformat%",
-            sizeBytes: allocation.allocatedSizeBytes
+            sizeBytes: effectiveAllocation.allocatedSizeBytes
           )
           let state = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
           newPartition = try locateAndVerifyCreatedOSPartition(
-            allocation: allocation,
+            allocation: effectiveAllocation,
             after: previousPartition,
             planEndBytes: planEnd,
             seenUUIDs: seenUUIDs,
@@ -1063,7 +1169,7 @@
             stage: .addOSPartition(
               name: spec.name,
               afterIdentifier: previousPartition.identifier,
-              sizeBytes: allocation.allocatedSizeBytes
+              sizeBytes: effectiveAllocation.allocatedSizeBytes
             ),
             detail: String(describing: error),
             createdPartitionsSoFar: [liveStub] + created
@@ -1076,7 +1182,7 @@
         created.append(newPartition)
 
         if case .fat32(let volumeID) = spec.format {
-          guard let label = allocation.fatVolumeLabel else {
+          guard let label = effectiveAllocation.fatVolumeLabel else {
             throw TargetPartitioningError.mutationFailedAfterStart(
               stage: .formatFAT32(partitionIdentifier: newPartition.identifier, volumeLabel: ""),
               detail: "missing FAT32 volume label",
@@ -1129,7 +1235,7 @@
           uuid: efi.uuid,
           offsetBytes: efi.offsetBytes,
           sizeBytes: efi.sizeBytes,
-          expectedSHA256: allocations[0].spec.expectedImageSHA256
+          expectedSHA256: baseAllocations[0].spec.expectedImageSHA256
         ),
         PreWritePartitionRecord(
           role: .boot,
@@ -1137,7 +1243,7 @@
           uuid: boot.uuid,
           offsetBytes: boot.offsetBytes,
           sizeBytes: boot.sizeBytes,
-          expectedSHA256: allocations[1].spec.expectedImageSHA256
+          expectedSHA256: baseAllocations[1].spec.expectedImageSHA256
         ),
         PreWritePartitionRecord(
           role: .root,
@@ -1145,7 +1251,7 @@
           uuid: root.uuid,
           offsetBytes: root.offsetBytes,
           sizeBytes: root.sizeBytes,
-          expectedSHA256: allocations[2].spec.expectedImageSHA256
+          expectedSHA256: baseAllocations[2].spec.expectedImageSHA256
         ),
       ]
       let receipt = PreWritePartitionReceipt(
@@ -1446,6 +1552,29 @@
         )
       }
       return created
+    }
+
+    private static func urlsMayAlias(_ lhs: URL, _ rhs: URL) -> Bool {
+      let leftStd = lhs.standardizedFileURL
+      let rightStd = rhs.standardizedFileURL
+      if leftStd.path.lowercased() == rightStd.path.lowercased() {
+        return true
+      }
+      let leftParent = leftStd.deletingLastPathComponent().resolvingSymlinksInPath()
+      let rightParent = rightStd.deletingLastPathComponent().resolvingSymlinksInPath()
+      let leftCanonical = leftParent.appendingPathComponent(leftStd.lastPathComponent).path
+      let rightCanonical = rightParent.appendingPathComponent(rightStd.lastPathComponent).path
+      if leftCanonical.lowercased() == rightCanonical.lowercased() {
+        return true
+      }
+      var leftStat = stat()
+      var rightStat = stat()
+      if lstat(leftStd.path, &leftStat) == 0, lstat(rightStd.path, &rightStat) == 0,
+        leftStat.st_dev == rightStat.st_dev, leftStat.st_ino == rightStat.st_ino
+      {
+        return true
+      }
+      return false
     }
 
     private func evaluateCleanAbort(
