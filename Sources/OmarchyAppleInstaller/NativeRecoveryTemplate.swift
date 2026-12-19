@@ -58,7 +58,7 @@
     // This flat, bounded data container has no links, executable extraction
     // rules or archive paths. Only the reconstructed app's signature authorizes it.
     static func archiveData(from app: URL) throws -> Data {
-      let recorded = try inventory(app, owner: nil)
+      let recorded = try inventory(app, owner: nil, allowQuarantineXattr: true)
       var files = [String: Data]()
       for (name, identity) in recorded.files {
         let bytes = try Data(contentsOf: app.appendingPathComponent(name))
@@ -177,7 +177,11 @@
       else { throw NativeRecoveryTemplateError.unsafeTemplate }
     }
 
-    private static func inventory(_ app: URL, owner: uid_t?) throws -> RecoveryBundleInventory {
+    private static func inventory(
+      _ app: URL,
+      owner: uid_t?,
+      allowQuarantineXattr: Bool = false
+    ) throws -> RecoveryBundleInventory {
       do {
         return try RecoveryBundleInventory.compute(
           for: app,
@@ -186,7 +190,8 @@
             rejectGroupOrWorldWritable: true,
             requireExecutableBit: true,
             ignoreAppleDoubleSidecars: false,
-            requireLocalizedLaunchName: false
+            requireLocalizedLaunchName: false,
+            allowMacOSQuarantineXattr: allowQuarantineXattr
           )
         )
       } catch RecoveryBundleInventoryError.invalidBundleMetadata {

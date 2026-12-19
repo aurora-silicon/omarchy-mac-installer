@@ -1591,6 +1591,7 @@
         rejectHardlinks: request.walkOptions.rejectHardlinks,
         rejectExtendedAttributesAndACLs: request.walkOptions.rejectExtendedAttributesAndACLs,
         allowMacOSProvenanceXattr: request.walkOptions.allowMacOSProvenanceXattr,
+        allowMacOSQuarantineXattr: true,
         rejectBSDFlags: request.walkOptions.rejectBSDFlags
       )
       let templateAudit: RecoveryBundleAudit

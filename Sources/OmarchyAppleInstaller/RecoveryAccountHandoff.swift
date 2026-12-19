@@ -202,6 +202,23 @@
     /// Stages a short executable `/Volumes/<stub>/setup` launcher so users who
     /// enter paired 1TR via Startup Options → Options → Utilities → Terminal
     /// only have to run `/Volumes/Omarchy/setup`.
+    private static func stripQuarantineXattr(recursivelyAt root: URL) {
+      let attr = "com.apple.quarantine"
+      _ = removexattr(root.path, attr, XATTR_NOFOLLOW)
+      guard
+        let enumerator = FileManager.default.enumerator(
+          at: root,
+          includingPropertiesForKeys: nil,
+          options: []
+        )
+      else {
+        return
+      }
+      for case let itemURL as URL in enumerator {
+        _ = removexattr(itemURL.path, attr, XATTR_NOFOLLOW)
+      }
+    }
+
     static func writeManualSetupLauncher(in system: URL) throws {
       let target = system.appendingPathComponent(manualSetupLauncherName)
       let bytes = Data(manualSetupLauncherScript.utf8)
@@ -330,8 +347,9 @@
             : "This installer’s Recovery app failed its signature check. Download the installer again."
         )
       }
-      // Client bundle templates may be user-owned when launched from /Applications
-      // or a DMG, whereas the staged copy on the stub volume is root-owned.
+      // Client bundle templates may be user-owned and carry Safari's
+      // com.apple.quarantine marker when unpacked from a downloaded ZIP,
+      // whereas the staged copy on the stub volume is root-owned and clean.
       let sourceWalkOptions = RecoveryBundleInventory.WalkOptions(
         requiredOwner: nil,
         rejectGroupOrWorldWritable: operations.walkOptions.rejectGroupOrWorldWritable,
@@ -341,6 +359,7 @@
         rejectHardlinks: operations.walkOptions.rejectHardlinks,
         rejectExtendedAttributesAndACLs: operations.walkOptions.rejectExtendedAttributesAndACLs,
         allowMacOSProvenanceXattr: operations.walkOptions.allowMacOSProvenanceXattr,
+        allowMacOSQuarantineXattr: true,
         rejectBSDFlags: operations.walkOptions.rejectBSDFlags
       )
       let sourceAudit: RecoveryBundleAudit
@@ -493,6 +512,7 @@
       let candidate = scratch.appendingPathComponent(
         InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
       try fm.copyItem(at: source, to: candidate)
+      stripQuarantineXattr(recursivelyAt: candidate)
       do {
         try operations.signatureVerifier.verifyBundle(at: candidate, requirement: requirement)
       } catch {

@@ -93,6 +93,7 @@
       public let rejectHardlinks: Bool
       public let rejectExtendedAttributesAndACLs: Bool
       public let allowMacOSProvenanceXattr: Bool
+      public let allowMacOSQuarantineXattr: Bool
       public let rejectBSDFlags: Bool
 
       public init(
@@ -104,6 +105,7 @@
         rejectHardlinks: Bool = true,
         rejectExtendedAttributesAndACLs: Bool = true,
         allowMacOSProvenanceXattr: Bool = true,
+        allowMacOSQuarantineXattr: Bool = false,
         rejectBSDFlags: Bool = true
       ) {
         self.requiredOwner = requiredOwner
@@ -114,6 +116,7 @@
         self.rejectHardlinks = rejectHardlinks
         self.rejectExtendedAttributesAndACLs = rejectExtendedAttributesAndACLs
         self.allowMacOSProvenanceXattr = allowMacOSProvenanceXattr
+        self.allowMacOSQuarantineXattr = allowMacOSQuarantineXattr
         self.rejectBSDFlags = rejectBSDFlags
       }
     }
@@ -518,7 +521,10 @@
           else {
             return false
           }
-          if !(options.allowMacOSProvenanceXattr && attrName == "com.apple.provenance") {
+          let allowedXattr =
+            (options.allowMacOSProvenanceXattr && attrName == "com.apple.provenance")
+            || (options.allowMacOSQuarantineXattr && attrName == "com.apple.quarantine")
+          if !allowedXattr {
             return false
           }
           start = end + 1

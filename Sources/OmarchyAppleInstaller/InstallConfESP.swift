@@ -462,6 +462,7 @@
   public final class InMemoryInstallConfConsumptionStore:
     InstallConfConsumptionStoring, @unchecked Sendable
   {
+    public static let shared = InMemoryInstallConfConsumptionStore()
     private let lock = NSLock()
     private var consumedKeys = Set<String>()
 
@@ -643,7 +644,8 @@
     public init(
       approvedTarget: InSessionInstallConfTargetBinding,
       partitionsProvider: (@Sendable (String) throws -> [InstallConfESPPartition])? = nil,
-      consumptionStore: any InstallConfConsumptionStoring = InMemoryInstallConfConsumptionStore(),
+      consumptionStore: any InstallConfConsumptionStoring =
+        InMemoryInstallConfConsumptionStore.shared,
       openMount: (@Sendable (String, URL) throws -> Int32)? = nil,
       contentsOf: (@Sendable (Int32) throws -> Data)? = nil,
       synchronizeDirectory: (@Sendable (Int32) -> Void)? = nil
