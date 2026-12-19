@@ -444,6 +444,192 @@
       }
     }
 
+    func testRejectsWritableSourceFileDescriptor() throws {
+      let fixture = try makeFixture(payload: Data("strict-read-only-source".utf8))
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let rwFD = Darwin.open(fixture.sourceFile.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
+      XCTAssertGreaterThanOrEqual(rwFD, 0)
+      defer { Darwin.close(rwFD) }
+
+      XCTAssertThrowsError(
+        try HardenedPayloadImporter().importArtifact(
+          from: rwFD,
+          into: fixture.destinationDir,
+          fileName: "payload.zip",
+          role: "payload",
+          expectedSizeBytes: UInt64(fixture.payload.count),
+          expectedDigest: fixture.digest
+        )
+      ) { error in
+        XCTAssertEqual(error as? HardenedPayloadImportError, .unsafeSourceFile("payload"))
+      }
+      XCTAssertTrue(try entries(in: fixture.destinationDir).isEmpty)
+    }
+
+    func testVerifiedEngineFDExtractsThroughPinnedExecutorAndDetectsPathSubstitution() async throws
+    {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-verified-fd-exec-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+      let sourceDir = root.appendingPathComponent("source", isDirectory: true)
+      let workDir = root.appendingPathComponent("work", isDirectory: true)
+      let archiveSrc = root.appendingPathComponent("archive-src", isDirectory: true)
+      for dir in [root, sourceDir, workDir, archiveSrc] {
+        try FileManager.default.createDirectory(
+          at: dir,
+          withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700]
+        )
+      }
+
+      // Build a minimal real gzipped tar bundle with fake python3.13 executable + main.py.
+      let pythonBinDir = archiveSrc.appendingPathComponent(
+        "Frameworks/Python.framework/Versions/3.13/bin",
+        isDirectory: true
+      )
+      try FileManager.default.createDirectory(
+        at: pythonBinDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let fakePython = pythonBinDir.appendingPathComponent("python3.13")
+      let transcriptScript = """
+        #!/bin/sh
+        cat <<'EOF' > "$OMARCHY_ENGINE_JOURNAL"
+        {"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}
+        EOF
+        """
+      try Data(transcriptScript.utf8).write(to: fakePython, options: .withoutOverwriting)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o700],
+        ofItemAtPath: fakePython.path
+      )
+      let mainPy = archiveSrc.appendingPathComponent("main.py")
+      try Data("# stub\n".utf8).write(to: mainPy, options: .withoutOverwriting)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600],
+        ofItemAtPath: mainPy.path
+      )
+
+      let engineArchiveURL = sourceDir.appendingPathComponent("engine.tar.gz")
+      let tar = Process()
+      tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+      tar.arguments = ["-czf", engineArchiveURL.path, "-C", archiveSrc.path, "."]
+      try tar.run()
+      tar.waitUntilExit()
+      XCTAssertEqual(tar.terminationStatus, 0)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o400],
+        ofItemAtPath: engineArchiveURL.path
+      )
+
+      let engineData = try Data(contentsOf: engineArchiveURL)
+      let metadataData = Data(
+        #"{"os_list":[{"omarchy_target":"apple-silicon-full-os"}]}"#.utf8
+      )
+      let payloadData = Data("payload-bytes".utf8)
+      let decoderData = Data("decoder-bytes".utf8)
+      let metadataURL = sourceDir.appendingPathComponent("installer_data.json")
+      let payloadURL = sourceDir.appendingPathComponent("omarchy.zip")
+      let decoderURL = sourceDir.appendingPathComponent(RestoreImageHelper.fileName)
+      for (data, url, mode) in [
+        (metadataData, metadataURL, 0o400),
+        (payloadData, payloadURL, 0o400),
+        (decoderData, decoderURL, 0o500),
+      ] {
+        try data.write(to: url, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+      }
+
+      let engineDigest = SHA256Digest(hashing: engineData).rawValue
+      let metadataDigest = SHA256Digest(hashing: metadataData).rawValue
+      let payloadDigest = SHA256Digest(hashing: payloadData).rawValue
+      let decoderDigest = SHA256Digest(hashing: decoderData).rawValue
+      let layoutDigest = SHA256Digest(hashing: Data("layout".utf8)).rawValue
+      let planDigest = HelperCatalogAuthenticator.reconstructPlanDigest(
+        deviceIdentifier: "apple,j314s",
+        storeIdentifier: "disk0",
+        layoutDigest: layoutDigest,
+        candidateKind: "free",
+        sourceIdentifier: "disk0s3",
+        offsetBytes: 2_000,
+        lengthBytes: 1_000,
+        engineVersion: "v0.9.0-omarchy.29",
+        engineDigest: engineDigest,
+        metadataDigest: metadataDigest,
+        payloadDigest: payloadDigest,
+        repairManifestDigest: nil,
+        requiredHumanSteps: ["enterOneTrueRecovery", "authenticateMachineOwner"]
+      )
+      let bindingDigest = SHA256Digest(hashing: Data("binding-verified-fd".utf8)).rawValue
+      let manifestJSON = """
+        {"format":1,"binding_digest":"\(bindingDigest)","request_file":"request.json","identity_file":"identity.json","engine":{"file_name":"engine.tar.gz","digest":"\(engineDigest)","size_bytes":\(engineData.count)},"metadata":{"file_name":"installer_data.json","digest":"\(metadataDigest)","size_bytes":\(metadataData.count)},"payload":{"file_name":"omarchy.zip","digest":"\(payloadDigest)","size_bytes":\(payloadData.count)},"restore_image":{"file_name":"\(RestoreImageHelper.fileName)","digest":"\(decoderDigest)","size_bytes":\(decoderData.count)}}
+        """
+      let requestJSON = """
+        {"format":1,"operation":"install","plan_digest":"\(planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\(layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":2000,"length_bytes":1000,"engine_version":"v0.9.0-omarchy.29","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}
+        """
+      let identityJSON = """
+        {"format":1,"binding_digest":"\(bindingDigest)","trust_root_fingerprint":"\(SHA256Digest(hashing: Data("key".utf8)).rawValue)","catalog_sequence":1,"catalog_payload_digest":"\(SHA256Digest(hashing: Data("cat".utf8)).rawValue)","plan_digest":"\(planDigest)","engine_digest":"\(engineDigest)","metadata_digest":"\(metadataDigest)","payload_digest":"\(payloadDigest)"}
+        """
+      for (name, content) in [
+        ("manifest.json", manifestJSON),
+        ("request.json", requestJSON),
+        ("identity.json", identityJSON),
+      ] {
+        let url = sourceDir.appendingPathComponent(name)
+        try Data(content.utf8).write(to: url, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
+      }
+
+      let srcDirFD = Darwin.open(sourceDir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+      XCTAssertGreaterThanOrEqual(srcDirFD, 0)
+      let srcDirHandle = FileHandle(fileDescriptor: srcDirFD, closeOnDealloc: true)
+      defer { try? srcDirHandle.close() }
+
+      let imported = try EngineHandoffPackageImporter().prepare(from: srcDirHandle, in: workDir)
+      defer {
+        imported.verifiedArtifactHandles?.closeAll()
+        try? FileManager.default.removeItem(at: imported.packageURL)
+      }
+
+      // Verified handles must be retained and open on ImportedEngineHandoffPackage.
+      let retained = try XCTUnwrap(imported.verifiedArtifactHandles)
+      XCTAssertGreaterThanOrEqual(retained.engine.fileHandle.fileDescriptor, 0)
+      var engineStat = stat()
+      XCTAssertEqual(lstat(imported.engineURL.path, &engineStat), 0)
+      XCTAssertEqual(retained.engine.deviceID, engineStat.st_dev)
+      XCTAssertEqual(retained.engine.inode, engineStat.st_ino)
+
+      let executor = PinnedAsahiEngineExecutor(
+        effectiveUserID: { 0 },
+        expectedFileOwnerID: { geteuid() },
+        restoreImageRequirement: #"identifier "com.example.decoder""#,
+        verifyRestoreImage: { _, _ in }
+      )
+      let auth = try MachineOwnerAuthorization(username: "owner", password: Data("secret".utf8))
+      let output = try await executor.execute(imported, authorization: auth, operation: .install)
+      XCTAssertTrue(String(decoding: output, as: UTF8.self).contains("apple,j314s"))
+
+      // Replacing engineURL on disk with a new inode breaks verified-object continuity
+      // and must be rejected immediately before extraction.
+      let replacement = imported.packageURL.appendingPathComponent("engine-swap.tar.gz")
+      try engineData.write(to: replacement, options: .withoutOverwriting)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o400],
+        ofItemAtPath: replacement.path
+      )
+      XCTAssertEqual(Darwin.rename(replacement.path, imported.engineURL.path), 0)
+      do {
+        _ = try await executor.execute(imported, authorization: auth, operation: .install)
+        XCTFail("Expected unsafeArchive when engine inode changed after import")
+      } catch let error as PinnedAsahiEngineExecutionError {
+        XCTAssertEqual(error, .unsafeArchive)
+      }
+    }
+
     // MARK: Fixture
 
     private struct Fixture {

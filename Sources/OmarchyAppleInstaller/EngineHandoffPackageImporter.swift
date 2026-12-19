@@ -32,6 +32,85 @@
     }
   }
 
+  /// A retained, verified read-only file descriptor and inode identity for a
+  /// privately imported artifact so downstream consumers (such as
+  /// `PinnedAsahiEngineExecutor`) can verify `(st_dev, st_ino)` continuity and
+  /// consume the exact verified object without relying purely on pathname reopens.
+  public struct VerifiedImportedArtifactHandle: Sendable {
+    public let role: String
+    public let fileName: String
+    public let fileURL: URL
+    public let fileHandle: FileHandle
+    public let deviceID: dev_t
+    public let inode: ino_t
+    public let sizeBytes: UInt64
+    public let digest: String
+
+    public init(_ artifact: HardenedImportedArtifact) {
+      role = artifact.role
+      fileName = artifact.fileName
+      fileURL = artifact.fileURL
+      fileHandle = artifact.verifiedFileHandle
+      deviceID = artifact.deviceID
+      inode = artifact.inode
+      sizeBytes = artifact.sizeBytes
+      digest = artifact.digest
+    }
+
+    public func close() {
+      try? fileHandle.close()
+    }
+  }
+
+  public struct VerifiedImportedArtifactHandles: Sendable {
+    public let engine: VerifiedImportedArtifactHandle
+    public let metadata: VerifiedImportedArtifactHandle
+    public let payload: VerifiedImportedArtifactHandle
+    public let restoreImage: VerifiedImportedArtifactHandle
+    public let repairManifest: VerifiedImportedArtifactHandle?
+    public let recoveryTemplate: VerifiedImportedArtifactHandle?
+
+    public init(
+      engine: VerifiedImportedArtifactHandle,
+      metadata: VerifiedImportedArtifactHandle,
+      payload: VerifiedImportedArtifactHandle,
+      restoreImage: VerifiedImportedArtifactHandle,
+      repairManifest: VerifiedImportedArtifactHandle? = nil,
+      recoveryTemplate: VerifiedImportedArtifactHandle? = nil
+    ) {
+      self.engine = engine
+      self.metadata = metadata
+      self.payload = payload
+      self.restoreImage = restoreImage
+      self.repairManifest = repairManifest
+      self.recoveryTemplate = recoveryTemplate
+    }
+
+    public var allHandles: [VerifiedImportedArtifactHandle] {
+      [engine, metadata, payload, restoreImage]
+        + (repairManifest.map { [$0] } ?? [])
+        + (recoveryTemplate.map { [$0] } ?? [])
+    }
+
+    public func closeAll() {
+      for item in allHandles {
+        item.close()
+      }
+    }
+  }
+
+  /// Small bounded control documents (`manifest.json`, `request.json`,
+  /// `identity.json`) parsed before multi-gigabyte artifact import so the
+  /// helper can fail closed on catalog/device/version/ceiling/declared-digest
+  /// mismatches before cloning or streaming any payload bytes.
+  public struct ParsedHandoffControlPackage: Equatable, Sendable {
+    public let bindingDigest: String
+    public let planDigest: String
+    public let parsedRequest: HelperExecutionRequest
+    public let parsedIdentity: HelperExecutionIdentity
+    public let declaredArtifacts: VerifiedImportedArtifacts
+  }
+
   public struct ImportedEngineHandoffPackage: Sendable {
     public let packageURL: URL
     public let manifestURL: URL
@@ -52,6 +131,9 @@
     public let storeIdentifier: String
     /// Digests and sizes verified on the helper's private imported clones.
     public let verifiedArtifacts: VerifiedImportedArtifacts?
+    /// Retained verified `O_RDONLY` descriptors and `(st_dev, st_ino)`
+    /// identities for privately imported artifacts.
+    public let verifiedArtifactHandles: VerifiedImportedArtifactHandles?
     public let parsedRequest: HelperExecutionRequest?
     public let parsedIdentity: HelperExecutionIdentity?
 
@@ -71,6 +153,7 @@
       deviceIdentifier: String,
       storeIdentifier: String,
       verifiedArtifacts: VerifiedImportedArtifacts? = nil,
+      verifiedArtifactHandles: VerifiedImportedArtifactHandles? = nil,
       parsedRequest: HelperExecutionRequest? = nil,
       parsedIdentity: HelperExecutionIdentity? = nil
     ) {
@@ -89,6 +172,7 @@
       self.deviceIdentifier = deviceIdentifier
       self.storeIdentifier = storeIdentifier
       self.verifiedArtifacts = verifiedArtifacts
+      self.verifiedArtifactHandles = verifiedArtifactHandles
       self.parsedRequest = parsedRequest
       self.parsedIdentity = parsedIdentity
     }
@@ -102,6 +186,10 @@
     case invalidIdentity
     case bindingMismatch
     case unsafeFile(String)
+    case nonRegularSource(String)
+    case hardlinkedSource(String)
+    case sanitizationFailed(String)
+    case cloneFailed(role: String, errno: Int32)
     case sizeMismatch(String)
     case digestMismatch(String)
     case insufficientDiskSpace(String)
@@ -151,6 +239,92 @@
       )
     }
 
+    /// Parses and cross-checks only the small bounded control files
+    /// (`manifest.json`, `request.json`, `identity.json`) without importing any
+    /// multi-gigabyte artifacts, enabling pre-import catalog authentication.
+    public func parseControlPackage(
+      from controlDirectory: FileHandle,
+      directArtifacts: DirectHandoffArtifactDescriptors? = nil
+    ) throws -> ParsedHandoffControlPackage {
+      let sourceDescriptor = controlDirectory.fileDescriptor
+      try validateSourceDirectory(sourceDescriptor)
+
+      let manifestData = try readControlFile("manifest.json", from: sourceDescriptor)
+      let requestData = try readControlFile("request.json", from: sourceDescriptor)
+      let identityData = try readControlFile("identity.json", from: sourceDescriptor)
+      let manifest = try decodeManifest(manifestData)
+      let request = try decodeRequest(requestData)
+      let identity = try decodeIdentity(identityData)
+      try validateBindings(manifest: manifest, request: request, identity: identity)
+      if let directArtifacts {
+        guard (manifest.repairManifest != nil) == (directArtifacts.repairManifest != nil) else {
+          throw EngineHandoffImportError.bindingMismatch
+        }
+      }
+
+      let parsedRequest = HelperExecutionRequest(
+        format: request.format,
+        operation: request.operation,
+        planDigest: request.planDigest,
+        deviceIdentifier: request.deviceIdentifier,
+        storeIdentifier: request.storeIdentifier,
+        layoutDigest: request.layoutDigest,
+        candidateKind: request.candidateKind,
+        sourceIdentifier: request.sourceIdentifier,
+        offsetBytes: request.offsetBytes,
+        lengthBytes: request.lengthBytes,
+        engineVersion: request.engineVersion,
+        requiredHumanSteps: request.requiredHumanSteps
+      )
+      let parsedIdentity = HelperExecutionIdentity(
+        format: identity.format,
+        bindingDigest: identity.bindingDigest,
+        trustRootFingerprint: identity.trustRootFingerprint,
+        catalogSequence: identity.catalogSequence,
+        catalogPayloadDigest: identity.catalogPayloadDigest,
+        planDigest: identity.planDigest,
+        engineDigest: identity.engineDigest,
+        metadataDigest: identity.metadataDigest,
+        payloadDigest: identity.payloadDigest,
+        repairManifestDigest: identity.repairManifestDigest
+      )
+      let declaredArtifacts = VerifiedImportedArtifacts(
+        engine: VerifiedImportedArtifact(
+          role: "engine",
+          fileName: manifest.engine.fileName,
+          digest: manifest.engine.digest,
+          sizeBytes: manifest.engine.sizeBytes
+        ),
+        metadata: VerifiedImportedArtifact(
+          role: "metadata",
+          fileName: manifest.metadata.fileName,
+          digest: manifest.metadata.digest,
+          sizeBytes: manifest.metadata.sizeBytes
+        ),
+        payload: VerifiedImportedArtifact(
+          role: "payload",
+          fileName: manifest.payload.fileName,
+          digest: manifest.payload.digest,
+          sizeBytes: manifest.payload.sizeBytes
+        ),
+        repairManifest: manifest.repairManifest.map {
+          VerifiedImportedArtifact(
+            role: "repair-manifest",
+            fileName: $0.fileName,
+            digest: $0.digest,
+            sizeBytes: $0.sizeBytes
+          )
+        }
+      )
+      return ParsedHandoffControlPackage(
+        bindingDigest: identity.bindingDigest,
+        planDigest: request.planDigest,
+        parsedRequest: parsedRequest,
+        parsedIdentity: parsedIdentity,
+        declaredArtifacts: declaredArtifacts
+      )
+    }
+
     private func preparePackage(
       controlDirectory: FileHandle,
       directArtifacts: DirectHandoffArtifactDescriptors?,
@@ -197,8 +371,12 @@
         attributes: [.posixPermissions: 0o700]
       )
       var keepPackage = false
+      var retainedHandles = [FileHandle]()
       defer {
         if !keepPackage {
+          for handle in retainedHandles {
+            try? handle.close()
+          }
           try? FileManager.default.removeItem(at: package)
         }
       }
@@ -228,6 +406,7 @@
         destinationDirectoryFD: packageDirFD,
         permissions: S_IRUSR
       )
+      retainedHandles.append(engineImported.verifiedFileHandle)
       let metadataImported = try importHardenedArtifact(
         manifest.metadata,
         role: "metadata",
@@ -237,6 +416,7 @@
         destinationDirectoryFD: packageDirFD,
         permissions: S_IRUSR
       )
+      retainedHandles.append(metadataImported.verifiedFileHandle)
       let payloadImported = try importHardenedArtifact(
         manifest.payload,
         role: "payload",
@@ -246,9 +426,10 @@
         destinationDirectoryFD: packageDirFD,
         permissions: S_IRUSR
       )
+      retainedHandles.append(payloadImported.verifiedFileHandle)
       let repairImported: HardenedImportedArtifact?
       if let repairManifest = manifest.repairManifest {
-        repairImported = try importHardenedArtifact(
+        let imported = try importHardenedArtifact(
           repairManifest,
           role: "repair-manifest",
           directDescriptor: directArtifacts?.repairManifest,
@@ -257,6 +438,8 @@
           destinationDirectoryFD: packageDirFD,
           permissions: S_IRUSR
         )
+        retainedHandles.append(imported.verifiedFileHandle)
+        repairImported = imported
       } else {
         repairImported = nil
       }
@@ -271,9 +454,10 @@
         destinationDirectoryFD: packageDirFD,
         permissions: S_IRUSR | S_IXUSR
       )
+      retainedHandles.append(restoreImageImported.verifiedFileHandle)
       let recoveryImported: HardenedImportedArtifact?
       if let artifact = manifest.recoveryTemplate {
-        recoveryImported = try importHardenedArtifact(
+        let imported = try importHardenedArtifact(
           artifact,
           role: "recovery-template",
           directDescriptor: nil,
@@ -282,6 +466,8 @@
           destinationDirectoryFD: packageDirFD,
           permissions: S_IRUSR
         )
+        retainedHandles.append(imported.verifiedFileHandle)
+        recoveryImported = imported
       } else {
         recoveryImported = nil
       }
@@ -292,14 +478,17 @@
         payload: VerifiedImportedArtifact(payloadImported),
         repairManifest: repairImported.map(VerifiedImportedArtifact.init)
       )
-      // Close the verified handles after recording verified metadata; all
-      // artifacts now live inside our root-owned 0700 private package dir.
-      try? engineImported.verifiedFileHandle.close()
-      try? metadataImported.verifiedFileHandle.close()
-      try? payloadImported.verifiedFileHandle.close()
-      try? repairImported?.verifiedFileHandle.close()
-      try? restoreImageImported.verifiedFileHandle.close()
-      try? recoveryImported?.verifiedFileHandle.close()
+      // Retain the exact verified O_RDONLY descriptors and (st_dev, st_ino)
+      // identities on the package so downstream consumers verify continuity
+      // and consume the exact hardened objects rather than reopening by path.
+      let verifiedHandles = VerifiedImportedArtifactHandles(
+        engine: VerifiedImportedArtifactHandle(engineImported),
+        metadata: VerifiedImportedArtifactHandle(metadataImported),
+        payload: VerifiedImportedArtifactHandle(payloadImported),
+        restoreImage: VerifiedImportedArtifactHandle(restoreImageImported),
+        repairManifest: repairImported.map(VerifiedImportedArtifactHandle.init),
+        recoveryTemplate: recoveryImported.map(VerifiedImportedArtifactHandle.init)
+      )
 
       let parsedRequest = HelperExecutionRequest(
         format: request.format,
@@ -345,6 +534,7 @@
         deviceIdentifier: request.deviceIdentifier,
         storeIdentifier: request.storeIdentifier,
         verifiedArtifacts: verifiedArtifacts,
+        verifiedArtifactHandles: verifiedHandles,
         parsedRequest: parsedRequest,
         parsedIdentity: parsedIdentity
       )
@@ -397,6 +587,17 @@
         return .unsafeDestinationDirectory
       case .invalidFileName, .invalidExpectedIdentity:
         return .invalidManifest
+      case .nonRegularSource(let errorRole):
+        return .nonRegularSource(errorRole)
+      case .hardlinkedSource(let errorRole):
+        return .hardlinkedSource(errorRole)
+      case .flagSanitizationFailed(let errorRole),
+        .xattrSanitizationFailed(let errorRole),
+        .aclSanitizationFailed(let errorRole),
+        .permissionEnforcementFailed(let errorRole):
+        return .sanitizationFailed(errorRole)
+      case .cloneFailed(let errorRole, let code):
+        return .cloneFailed(role: errorRole, errno: code)
       case .sizeMismatch(let errorRole):
         return .sizeMismatch(errorRole)
       case .digestMismatch(let errorRole):

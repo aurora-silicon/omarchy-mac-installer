@@ -65,6 +65,25 @@
       XCTAssertThrowsError(try TypedHelperProgressCodec.encode(partialLineEvent)) { error in
         XCTAssertEqual(error as? TypedHelperProgressCodecError, .invalidField("journal_lines"))
       }
+
+      // Reject malformed nested error payloads (unsupported nested schema or empty code).
+      let badNestedSchema = Data(
+        """
+        {"advisory":true,"error":{"category":"payload_import","code":"bad","disk_unchanged":true,"schema_version":2,"summary":"x"},"event_sequence":2,"kind":"error_notice","schema_version":1}
+        """.utf8
+      )
+      XCTAssertThrowsError(try TypedHelperProgressCodec.decodeEvent(badNestedSchema)) { error in
+        XCTAssertEqual(error as? TypedHelperProgressCodecError, .unsupportedSchema(2))
+      }
+
+      // Nested error summary gets re-sanitized on decode (stripping ANSI/newlines).
+      let dirtyNestedSummary = Data(
+        """
+        {"advisory":true,"error":{"category":"payload_import","code":"bad","disk_unchanged":true,"schema_version":1,"summary":"Line1\\nLine2"},"event_sequence":2,"kind":"error_notice","schema_version":1}
+        """.utf8
+      )
+      let sanitizedDecoded = try TypedHelperProgressCodec.decodeEvent(dirtyNestedSummary)
+      XCTAssertEqual(sanitizedDecoded.error?.summary, "Line1")
     }
 
     func testEngineXPCErrorBridgeRoundTripsPhase3ErrorsViaSecureCoding() throws {
@@ -74,12 +93,28 @@
           .catalogAuthentication, "catalog_rollback", true
         ),
         (
+          HelperCatalogAuthError.unsupportedOperation("repair-installed-system"),
+          .catalogAuthentication, "unsupported_operation", true
+        ),
+        (
           HardenedPayloadImportError.hardlinkedSource("payload"),
           .payloadImport, "hardlinked_source", true
         ),
         (
           HardenedPayloadImportError.insufficientDiskSpace("payload"),
           .insufficientDiskSpace, "enospc_payload", true
+        ),
+        (
+          EngineHandoffImportError.hardlinkedSource("payload"),
+          .payloadImport, "hardlinked_source", true
+        ),
+        (
+          EngineHandoffImportError.nonRegularSource("payload"),
+          .payloadImport, "non_regular_source", true
+        ),
+        (
+          EngineHandoffImportError.sanitizationFailed("payload"),
+          .payloadImport, "sanitization_failed", true
         ),
         (
           EngineHandoffImportError.insufficientDiskSpace("payload"),
@@ -146,10 +181,28 @@
       let tailer = EngineJournalTailer(
         journalURL: journalURL,
         expectedOwner: geteuid(),
-        pollInterval: .milliseconds(20),
+        pollInterval: .milliseconds(15),
         sink: bridge
       )
       await tailer.start()
+
+      // Verify `startsWithSequenceOne` parity with LiveInstallJournalModel:
+      // accepts integer 1 (even after blank lines), rejects boolean `true` and float `1.0`.
+      XCTAssertTrue(
+        TypedHelperProgressJournalBridge.startsWithSequenceOne(
+          Data("\n{\"sequence\":1,\"type\":\"inspection\"}\n".utf8)
+        )
+      )
+      XCTAssertFalse(
+        TypedHelperProgressJournalBridge.startsWithSequenceOne(
+          Data("{\"sequence\":true,\"type\":\"inspection\"}\n".utf8)
+        )
+      )
+      XCTAssertFalse(
+        TypedHelperProgressJournalBridge.startsWithSequenceOne(
+          Data("{\"sequence\":1.0,\"type\":\"inspection\"}\n".utf8)
+        )
+      )
 
       let fourLines = """
         {"sequence":1,"type":"inspection"}
@@ -159,7 +212,8 @@
 
         """
       try atomicWrite0600(Data(fourLines.utf8), to: journalURL)
-      try await Task.sleep(for: .milliseconds(80))
+      let observedFirst = await waitUntil(timeout: .seconds(3)) { typedSink.events.count >= 1 }
+      XCTAssertTrue(observedFirst, "Expected tailer to deliver initial 4-line journal")
 
       // Atomic os.replace publishing the 3-line rolled-back journal.
       let threeLines = """
@@ -169,7 +223,8 @@
 
         """
       try atomicWrite0600(Data(threeLines.utf8), to: journalURL)
-      try await Task.sleep(for: .milliseconds(80))
+      let observedReset = await waitUntil(timeout: .seconds(3)) { typedSink.events.count >= 2 }
+      XCTAssertTrue(observedReset, "Expected tailer to deliver 3-line rolled-back journal")
       await tailer.stop()
 
       let events = typedSink.events
@@ -178,6 +233,131 @@
       XCTAssertEqual(events[1].journalLines, Data(threeLines.utf8))
       XCTAssertEqual(rawSink.chunks.count, 2)
       XCTAssertEqual(rawSink.chunks[1], Data(threeLines.utf8))
+    }
+
+    func testReconnectReplayMaintainsMonotonicSequencesSignalsOverflowResyncAndCleansUpOnEndRun()
+      throws
+    {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-typed-b6-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+      try FileManager.default.createDirectory(
+        at: root,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let bindingDigest = SHA256Digest(hashing: Data("b6-binding".utf8)).rawValue
+      let journalURL = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: root,
+          bindingDigest: bindingDigest
+        )
+      )
+      try FileManager.default.createDirectory(
+        at: journalURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      try atomicWrite0600(Data("{\"sequence\":1,\"type\":\"inspection\"}\n".utf8), to: journalURL)
+
+      // 1. Hub attach with live events arriving concurrently during snapshot read
+      //    and overflowing the bounded pending queue (cap = 2):
+      //    - inline replay reserves monotonic start sequence from the hub,
+      //    - drained events are re-stamped strictly > replay sequence,
+      //    - overflow emits explicit `.resyncRequired` instead of silent drop,
+      //    - `endRun` removes ALL reconnected subscribers.
+      let hub = TypedHelperProgressHub(maximumPendingDeliveries: 2)
+      let submitterSink = RecordingTypedSink()
+      let (runID, submitterSubID) = hub.beginRun(
+        bindingDigest: bindingDigest,
+        submitterTypedSink: submitterSink,
+        submitterJournalSink: nil
+      )
+      hub.emitHelperPhase("importing_artifacts")
+      hub.emitHelperPhase("executing_engine")
+
+      let reconnectedSink = RecordingTypedSink()
+      let (attachReply, reconnectedSubID) = try hub.attach(
+        bindingDigest: bindingDigest,
+        workingDirectory: root,
+        expectedOwner: geteuid(),
+        typedSink: reconnectedSink,
+        journalSink: nil,
+        embedReplayInReply: true,
+        beforeSnapshotReadHook: {
+          // Emit 4 live phases while attach is reading disk (> cap 2 -> overflow!).
+          hub.emitHelperPhase("phase_a")
+          hub.emitHelperPhase("phase_b")
+          hub.emitHelperPhase("phase_c")
+          hub.emitHelperPhase("phase_d")
+        }
+      )
+      XCTAssertNotNil(reconnectedSubID)
+      XCTAssertEqual(hub.activeSubscriberCount, 2)
+      let replayStart = try XCTUnwrap(attachReply.replayStartEventSequence)
+      XCTAssertGreaterThan(replayStart, 2)
+
+      // Subsequent live phase emitted after attach completes.
+      hub.emitHelperPhase("completed")
+
+      // Deliver through client relay to verify end-to-end replay -> drain -> live monotonicity.
+      let relayReceived = RecordingTypedSink()
+      let relay = TypedEngineProgressClientRelay(
+        typedHandler: { relayReceived.didEmitTypedProgress($0) },
+        deferLiveDelivery: true
+      )
+      for liveEvent in reconnectedSink.events {
+        relay.helperDidEmitTypedProgress(try TypedHelperProgressCodec.encode(liveEvent))
+      }
+      relay.deliverInlineReplayAndRelease(reply: attachReply)
+
+      let finalEvents = relayReceived.events
+      XCTAssertEqual(finalEvents.first?.kind, .reconnectedReplay)
+      XCTAssertEqual(finalEvents.first?.eventSequence, replayStart)
+      XCTAssertTrue(finalEvents.contains(where: { $0.kind == .resyncRequired }))
+      XCTAssertEqual(finalEvents.last?.helperPhase, "completed")
+      // Every delivered eventSequence must be strictly monotonically increasing.
+      for index in 1..<finalEvents.count {
+        XCTAssertGreaterThan(
+          finalEvents[index].eventSequence,
+          finalEvents[index - 1].eventSequence,
+          "Sequence regression at index \(index): \(finalEvents.map(\.eventSequence))"
+        )
+      }
+
+      // Ending the run removes BOTH submitter and reconnected subscribers.
+      hub.endRun(runID: runID, submitterSubscriberID: submitterSubID)
+      XCTAssertEqual(hub.activeSubscriberCount, 0)
+
+      // 2. Client relay buffer overflow (cap = 2) emits explicit `.resyncRequired`.
+      let clientOverflowEvents = RecordingTypedSink()
+      let smallRelay = TypedEngineProgressClientRelay(
+        typedHandler: { clientOverflowEvents.didEmitTypedProgress($0) },
+        deferLiveDelivery: true,
+        maximumBufferedDeliveries: 2
+      )
+      for seq: UInt64 in 10...14 {
+        let ev = TypedHelperProgressEvent(
+          eventSequence: seq,
+          bindingDigest: bindingDigest,
+          kind: .helperPhase,
+          helperPhase: "live_\(seq)",
+          advisory: true
+        )
+        smallRelay.helperDidEmitTypedProgress(try TypedHelperProgressCodec.encode(ev))
+      }
+      let emptyReply = TypedHelperAttachReply(
+        bindingDigest: bindingDigest,
+        isActive: true,
+        hasDurableJournal: false,
+        journalOffsetBytes: 0,
+        currentHelperPhase: "executing_engine",
+        advisory: true
+      )
+      smallRelay.deliverInlineReplayAndRelease(reply: emptyReply)
+      XCTAssertTrue(clientOverflowEvents.events.contains(where: { $0.kind == .resyncRequired }))
     }
 
     func testLoopbackXPCAuthenticatedDirectFDSubmitHasZeroAppCopyAndEnforcesRollback() async throws
@@ -439,6 +619,12 @@
       let kinds = reconnectedEvents.events.map(\.kind)
       XCTAssertTrue(kinds.contains(.reconnectedReplay))
       XCTAssertTrue(reconnectedEvents.events.compactMap(\.helperPhase).contains("completed"))
+      for index in 1..<reconnectedEvents.events.count {
+        XCTAssertGreaterThan(
+          reconnectedEvents.events[index].eventSequence,
+          reconnectedEvents.events[index - 1].eventSequence
+        )
+      }
       XCTAssertEqual(
         reconnectedRaw.text,
         String(decoding: fixture.executionTranscript, as: UTF8.self)
@@ -553,6 +739,18 @@
       guard Darwin.rename(temp.path, url.path) == 0 else {
         throw CocoaError(.fileWriteUnknown)
       }
+    }
+
+    private func waitUntil(
+      timeout: Duration,
+      condition: @escaping @Sendable () -> Bool
+    ) async -> Bool {
+      let deadline = ContinuousClock.now + timeout
+      while ContinuousClock.now < deadline {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+      }
+      return condition()
     }
 
     private struct LoopbackFixture {

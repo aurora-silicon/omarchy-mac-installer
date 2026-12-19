@@ -1143,11 +1143,20 @@
           userInfo: [:]
         )
       }
+      let isTypedHandoffImportError: Bool
+      if let importError = error as? EngineHandoffImportError {
+        switch importError {
+        case .insufficientDiskSpace, .hardlinkedSource, .nonRegularSource,
+          .sanitizationFailed, .cloneFailed:
+          isTypedHandoffImportError = true
+        default:
+          isTypedHandoffImportError = false
+        }
+      } else {
+        isTypedHandoffImportError = false
+      }
       if error is HelperCatalogAuthError || error is HardenedPayloadImportError
-        || {
-          if case .insufficientDiskSpace = error as? EngineHandoffImportError { return true }
-          return false
-        }()
+        || isTypedHandoffImportError
       {
         let payload = TypedHelperErrorPayload.from(error)
         if let encoded = try? TypedHelperProgressCodec.encodeError(payload) {

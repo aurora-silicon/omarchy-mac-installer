@@ -851,7 +851,18 @@
           let authenticator =
             try catalogAuthenticator
             ?? HelperCatalogAuthenticator.productionDefault(workingDirectory: workingDirectory)
-          try authenticator.precheckEnvelope(catalogEnvelope)
+          try authenticator.verifyEnvelopeSignature(catalogEnvelope)
+          let precheckControl = try importer.parseControlPackage(
+            from: controlDirectory,
+            directArtifacts: directArtifacts
+          )
+          try authenticator.precheckSubmission(
+            envelope: catalogEnvelope,
+            request: precheckControl.parsedRequest,
+            identity: precheckControl.parsedIdentity,
+            declaredArtifacts: precheckControl.declaredArtifacts,
+            operation: operation
+          )
           effectiveAuthenticator = authenticator
         } else if requireCatalogAuthentication {
           throw HelperCatalogAuthError.missingCatalogEnvelope
@@ -874,7 +885,10 @@
           }
           return try importer.prepare(from: controlDirectory, in: workingDirectory)
         }
-        defer { try? FileManager.default.removeItem(at: package.packageURL) }
+        defer {
+          package.verifiedArtifactHandles?.closeAll()
+          try? FileManager.default.removeItem(at: package.packageURL)
+        }
         currentBindingDigest = package.bindingDigest
         progressHub.setActiveBindingDigest(package.bindingDigest)
 

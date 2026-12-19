@@ -180,6 +180,8 @@
           ("unsupported_device", "Device \(device) is not admitted by the signed catalog.")
         case .hardwareCapabilityCeilingViolation(let field):
           ("capability_ceiling_violation", "Catalog hardware profile violated ceiling (\(field)).")
+        case .unsupportedOperation(let op):
+          ("unsupported_operation", "Operation \(op) is not supported by the live helper.")
         case .operationMismatch:
           ("operation_mismatch", "Authorized catalog operation does not match request.")
         case .engineVersionMismatch:
@@ -310,6 +312,34 @@
           diskUnchanged: true,
           summary: "Imported \(role) size did not match handoff manifest."
         )
+      case .hardlinkedSource(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "hardlinked_source",
+          diskUnchanged: true,
+          summary: "Rejected hardlinked source artifact for \(role)."
+        )
+      case .nonRegularSource(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "non_regular_source",
+          diskUnchanged: true,
+          summary: "Rejected non-regular source artifact for \(role)."
+        )
+      case .sanitizationFailed(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "sanitization_failed",
+          diskUnchanged: true,
+          summary: "Failed to sanitize metadata or permissions on imported \(role)."
+        )
+      case .cloneFailed(let role, let code):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "clone_failed_\(code)",
+          diskUnchanged: true,
+          summary: "Failed to clone artifact \(role) into private helper storage."
+        )
       case .bindingMismatch:
         return TypedHelperErrorPayload(
           category: .invalidRequest,
@@ -413,6 +443,7 @@
       case journalAppend = "journal_append"
       case journalReset = "journal_reset"
       case reconnectedReplay = "reconnected_replay"
+      case resyncRequired = "resync_required"
       case errorNotice = "error_notice"
     }
 
@@ -479,6 +510,10 @@
     /// durable journal fits within `maximumInlineReplayBytes`, ensuring
     /// deterministic replay delivery over XPC even when `isActive == false`.
     public let replayedJournalLines: Data?
+    /// First monotonic `eventSequence` reserved by the helper hub for the
+    /// inline replay chunks so client-emitted replay events stay strictly
+    /// monotonic with subsequent live helper events.
+    public let replayStartEventSequence: UInt64?
     public let advisory: Bool
 
     public init(
@@ -489,6 +524,7 @@
       journalOffsetBytes: UInt64,
       currentHelperPhase: String?,
       replayedJournalLines: Data? = nil,
+      replayStartEventSequence: UInt64? = nil,
       advisory: Bool = true
     ) {
       self.schemaVersion = schemaVersion
@@ -498,6 +534,7 @@
       self.journalOffsetBytes = journalOffsetBytes
       self.currentHelperPhase = currentHelperPhase
       self.replayedJournalLines = replayedJournalLines
+      self.replayStartEventSequence = replayStartEventSequence
       self.advisory = advisory
     }
 
@@ -509,6 +546,7 @@
       case journalOffsetBytes = "journal_offset_bytes"
       case currentHelperPhase = "current_helper_phase"
       case replayedJournalLines = "replayed_journal_lines"
+      case replayStartEventSequence = "replay_start_event_sequence"
       case advisory
     }
   }
@@ -556,6 +594,20 @@
         throw TypedHelperProgressCodecError.nonAdvisoryEvent
       }
       try validate(event)
+      if let nestedError = event.error {
+        let sanitizedError = try validateNestedError(nestedError)
+        return TypedHelperProgressEvent(
+          schemaVersion: event.schemaVersion,
+          eventSequence: event.eventSequence,
+          bindingDigest: event.bindingDigest,
+          kind: event.kind,
+          helperPhase: event.helperPhase,
+          journalLines: event.journalLines,
+          journalOffsetBytes: event.journalOffsetBytes,
+          error: sanitizedError,
+          advisory: event.advisory
+        )
+      }
       return event
     }
 
@@ -611,6 +663,11 @@
           throw TypedHelperProgressCodecError.invalidField("replayed_journal_lines")
         }
       }
+      if let replayStart = reply.replayStartEventSequence {
+        guard replayStart > 0 else {
+          throw TypedHelperProgressCodecError.invalidField("replay_start_event_sequence")
+        }
+      }
       let encoder = JSONEncoder()
       encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
       let encoded = try encoder.encode(reply)
@@ -646,7 +703,34 @@
           throw TypedHelperProgressCodecError.invalidField("replayed_journal_lines")
         }
       }
+      if let replayStart = reply.replayStartEventSequence {
+        guard replayStart > 0 else {
+          throw TypedHelperProgressCodecError.invalidField("replay_start_event_sequence")
+        }
+      }
       return reply
+    }
+
+    private static func validateNestedError(
+      _ raw: TypedHelperErrorPayload
+    ) throws -> TypedHelperErrorPayload {
+      guard raw.schemaVersion == TypedHelperErrorPayload.currentSchemaVersion else {
+        throw TypedHelperProgressCodecError.unsupportedSchema(raw.schemaVersion)
+      }
+      guard !raw.code.isEmpty,
+        raw.code.count <= TypedHelperErrorPayload.maximumCodeCharacters
+      else {
+        throw TypedHelperProgressCodecError.invalidField("error.code")
+      }
+      return TypedHelperErrorPayload(
+        schemaVersion: raw.schemaVersion,
+        category: raw.category,
+        code: raw.code,
+        diskUnchanged: raw.diskUnchanged,
+        exitStatus: raw.exitStatus,
+        engineReasonRawValue: raw.engineReasonRawValue,
+        summary: raw.summary
+      )
     }
 
     private static func validate(_ event: TypedHelperProgressEvent) throws {
@@ -675,6 +759,9 @@
         guard lines.last == 0x0A else {
           throw TypedHelperProgressCodecError.invalidField("journal_lines")
         }
+      }
+      if let nestedError = event.error {
+        _ = try validateNestedError(nestedError)
       }
     }
   }
@@ -710,34 +797,46 @@
   /// typed `schemaVersion: 1` advisory progress events.
   ///
   /// When `deferLiveDelivery` is true (used during `attachProgress`), live XPC
-  /// callbacks are buffered until `deliverInlineReplayAndRelease(reply:)` emits
-  /// the inline durable journal snapshot first, guaranteeing strict ordering
-  /// with zero duplicate or dropped lines.
+  /// callbacks are buffered in arrival order until
+  /// `deliverInlineReplayAndRelease(reply:)` finishes emitting the inline
+  /// durable journal snapshot AND draining every buffered live callback before
+  /// flipping to direct delivery. Bounded buffer overflow surfaces an explicit
+  /// `.resyncRequired` event instead of silently dropping updates.
   public final class TypedEngineProgressClientRelay: NSObject,
     ClosedEngineTypedProgressClient, @unchecked Sendable
   {
+    private enum BufferedCallback {
+      case raw(Data)
+      case typed(TypedHelperProgressEvent)
+    }
+
     private let lock = NSLock()
     private let journalHandler: (@Sendable (Data) -> Void)?
     private let typedHandler: (@Sendable (TypedHelperProgressEvent) -> Void)?
+    private let maximumBufferedDeliveries: Int
     private var deferringLiveDelivery: Bool
-    private var bufferedJournalChunks = [Data]()
-    private var bufferedTypedEvents = [TypedHelperProgressEvent]()
+    private var bufferedCallbacks = [BufferedCallback]()
+    private var overflowed = false
 
     public init(
       journalHandler: (@Sendable (Data) -> Void)? = nil,
       typedHandler: (@Sendable (TypedHelperProgressEvent) -> Void)? = nil,
-      deferLiveDelivery: Bool = false
+      deferLiveDelivery: Bool = false,
+      maximumBufferedDeliveries: Int = 256
     ) {
       self.journalHandler = journalHandler
       self.typedHandler = typedHandler
       self.deferringLiveDelivery = deferLiveDelivery
+      self.maximumBufferedDeliveries = max(1, maximumBufferedDeliveries)
     }
 
     public func engineJournalDidAppend(_ completeLines: Data) {
       let deliverNow = lock.withLock { () -> Bool in
         if deferringLiveDelivery {
-          if bufferedJournalChunks.count < 256 {
-            bufferedJournalChunks.append(completeLines)
+          if bufferedCallbacks.count < maximumBufferedDeliveries {
+            bufferedCallbacks.append(.raw(completeLines))
+          } else {
+            overflowed = true
           }
           return false
         }
@@ -754,8 +853,10 @@
       }
       let deliverNow = lock.withLock { () -> Bool in
         if deferringLiveDelivery {
-          if bufferedTypedEvents.count < 256 {
-            bufferedTypedEvents.append(event)
+          if bufferedCallbacks.count < maximumBufferedDeliveries {
+            bufferedCallbacks.append(.typed(event))
+          } else {
+            overflowed = true
           }
           return false
         }
@@ -766,16 +867,18 @@
       }
     }
 
-    /// Emits any inline durable journal replay embedded in `reply`, then
-    /// flushes buffered live notifications and switches to direct delivery.
+    /// Emits any inline durable journal replay embedded in `reply`, then drains
+    /// all buffered live notifications in FIFO order under serialization and
+    /// switches to direct delivery only once the buffer is empty.
     func deliverInlineReplayAndRelease(reply: TypedHelperAttachReply) {
+      var lastEmittedSequence: UInt64 = 0
       if let replayed = reply.replayedJournalLines, !replayed.isEmpty {
         let chunks = TypedHelperProgressHub.splitLineBounded(
           replayed,
           maxBytes: TypedHelperProgressHub.maximumReplayChunkBytes
         )
         var runningOffset: UInt64 = 0
-        var replaySequence: UInt64 = 1
+        var replaySequence = reply.replayStartEventSequence ?? 1
         for chunk in chunks {
           runningOffset += UInt64(chunk.count)
           let event = TypedHelperProgressEvent(
@@ -787,32 +890,75 @@
             journalOffsetBytes: runningOffset,
             advisory: true
           )
-          replaySequence += 1
+          lastEmittedSequence = replaySequence
+          replaySequence &+= 1
+          if replaySequence == 0 { replaySequence = 1 }
           journalHandler?(chunk)
           typedHandler?(event)
         }
       }
 
-      let (pendingRaw, pendingEvents) = lock.withLock {
-        () -> ([Data], [TypedHelperProgressEvent]) in
-        deferringLiveDelivery = false
-        let raw = bufferedJournalChunks
-        let events = bufferedTypedEvents
-        bufferedJournalChunks.removeAll()
-        bufferedTypedEvents.removeAll()
-        return (raw, events)
-      }
-      for chunk in pendingRaw {
-        journalHandler?(chunk)
-      }
-      for event in pendingEvents {
-        if event.kind == .journalAppend,
-          let offset = event.journalOffsetBytes,
-          offset <= reply.journalOffsetBytes
-        {
-          continue
+      while true {
+        let step = lock.withLock { () -> (callbacks: [BufferedCallback], emitResync: Bool)? in
+          if bufferedCallbacks.isEmpty && !overflowed {
+            deferringLiveDelivery = false
+            return nil
+          }
+          let drained = bufferedCallbacks
+          let needsResync = overflowed
+          bufferedCallbacks.removeAll()
+          overflowed = false
+          return (drained, needsResync)
         }
-        typedHandler?(event)
+        guard let step else { break }
+
+        for item in step.callbacks {
+          switch item {
+          case .raw(let chunk):
+            journalHandler?(chunk)
+          case .typed(let event):
+            if event.kind == .journalAppend,
+              let offset = event.journalOffsetBytes,
+              offset <= reply.journalOffsetBytes
+            {
+              continue
+            }
+            let orderedEvent: TypedHelperProgressEvent
+            if event.eventSequence <= lastEmittedSequence {
+              lastEmittedSequence &+= 1
+              if lastEmittedSequence == 0 { lastEmittedSequence = 1 }
+              orderedEvent = TypedHelperProgressEvent(
+                schemaVersion: event.schemaVersion,
+                eventSequence: lastEmittedSequence,
+                bindingDigest: event.bindingDigest,
+                kind: event.kind,
+                helperPhase: event.helperPhase,
+                journalLines: event.journalLines,
+                journalOffsetBytes: event.journalOffsetBytes,
+                error: event.error,
+                advisory: event.advisory
+              )
+            } else {
+              lastEmittedSequence = event.eventSequence
+              orderedEvent = event
+            }
+            typedHandler?(orderedEvent)
+          }
+        }
+
+        if step.emitResync {
+          lastEmittedSequence &+= 1
+          if lastEmittedSequence == 0 { lastEmittedSequence = 1 }
+          let resync = TypedHelperProgressEvent(
+            eventSequence: lastEmittedSequence,
+            bindingDigest: reply.bindingDigest,
+            kind: .resyncRequired,
+            helperPhase: reply.currentHelperPhase,
+            journalOffsetBytes: reply.journalOffsetBytes,
+            advisory: true
+          )
+          typedHandler?(resync)
+        }
       }
     }
   }
@@ -845,6 +991,8 @@
       let journalSink: (any EngineJournalProgressSink)?
       var isReplaying: Bool
       var deliveredJournalOffsetBytes: UInt64
+      var lastEmittedSequence: UInt64
+      var overflowed: Bool
       var pendingDeliveries: [PendingDelivery]
     }
 
@@ -856,12 +1004,21 @@
     }
 
     private let lock = NSLock()
+    private let maximumPendingDeliveries: Int
     private var activeRunID: UUID?
     private var activeBindingDigest: String?
     private var currentHelperPhase: String?
     private var activeJournalOffsetBytes: UInt64 = 0
     private var nextEventSequence: UInt64 = 1
     private var subscribers = [UUID: Subscriber]()
+
+    init(maximumPendingDeliveries: Int = 128) {
+      self.maximumPendingDeliveries = max(1, maximumPendingDeliveries)
+    }
+
+    var activeSubscriberCount: Int {
+      lock.withLock { subscribers.count }
+    }
 
     func beginRun(
       bindingDigest: String?,
@@ -884,6 +1041,8 @@
             journalSink: submitterJournalSink,
             isReplaying: false,
             deliveredJournalOffsetBytes: 0,
+            lastEmittedSequence: 0,
+            overflowed: false,
             pendingDeliveries: []
           )
           subscriberID = id
@@ -904,6 +1063,15 @@
           subscribers.removeValue(forKey: submitterSubscriberID)
         }
         if activeRunID == runID {
+          let endedBinding = activeBindingDigest
+          if let endedBinding {
+            let staleIDs = subscribers.values.compactMap { sub -> UUID? in
+              sub.bindingFilter == endedBinding ? sub.id : nil
+            }
+            for staleID in staleIDs {
+              subscribers.removeValue(forKey: staleID)
+            }
+          }
           activeRunID = nil
           activeBindingDigest = nil
           currentHelperPhase = nil
@@ -996,7 +1164,7 @@
               continue
             }
             if sub.isReplaying {
-              if sub.pendingDeliveries.count < 128 {
+              if sub.pendingDeliveries.count < maximumPendingDeliveries {
                 sub.pendingDeliveries.append(
                   .journalChunk(
                     chunk: chunk,
@@ -1006,8 +1174,10 @@
                     event: event
                   )
                 )
-                subscribers[id] = sub
+              } else {
+                sub.overflowed = true
               }
+              subscribers[id] = sub
               continue
             }
             guard
@@ -1022,6 +1192,7 @@
               continue
             }
             sub.deliveredJournalOffsetBytes = sliced.newDeliveredOffset
+            sub.lastEmittedSequence = max(sub.lastEmittedSequence, event.eventSequence)
             subscribers[id] = sub
             let subscriberEvent: TypedHelperProgressEvent
             if sliced.data.count == chunk.count {
@@ -1065,15 +1236,17 @@
     ///
     /// When `embedReplayInReply` is true and the durable journal fits within
     /// `TypedHelperAttachReply.maximumInlineReplayBytes`, the snapshot rides
-    /// directly inside the returned `TypedHelperAttachReply` so XPC clients
-    /// receive deterministic replay even when `isActive == false`.
+    /// directly inside the returned `TypedHelperAttachReply` with reserved
+    /// monotonic `replayStartEventSequence` so XPC clients receive strictly
+    /// ordered, monotonic replay even when `isActive == false`.
     func attach(
       bindingDigest: String,
       workingDirectory: URL,
       expectedOwner: uid_t,
       typedSink: (any TypedHelperProgressSink)?,
       journalSink: (any EngineJournalProgressSink)?,
-      embedReplayInReply: Bool = false
+      embedReplayInReply: Bool = false,
+      beforeSnapshotReadHook: (() -> Void)? = nil
     ) throws -> (reply: TypedHelperAttachReply, subscriberID: UUID?) {
       guard SHA256Digest(rawValue: bindingDigest) != nil else {
         throw ClosedEngineHelperError.invalidOperation
@@ -1095,10 +1268,14 @@
           journalSink: journalSink,
           isReplaying: true,
           deliveredJournalOffsetBytes: 0,
+          lastEmittedSequence: 0,
+          overflowed: false,
           pendingDeliveries: []
         )
         return (true, currentHelperPhase, id)
       }
+
+      beforeSnapshotReadHook?()
 
       let snapshot = Self.readDurableJournalSnapshot(
         bindingDigest: bindingDigest,
@@ -1117,12 +1294,24 @@
         inlineReplay = nil
       }
 
-      if inlineReplay == nil, let snapshot, !snapshot.isEmpty {
+      var replayStartSequence: UInt64?
+      var replayLastSequence: UInt64 = 0
+      if let inlineReplay {
+        let chunks = Self.splitLineBounded(inlineReplay, maxBytes: Self.maximumReplayChunkBytes)
+        if !chunks.isEmpty {
+          let (startSeq, endSeq) = lock.withLock {
+            allocateSequenceRangeLocked(count: UInt64(chunks.count))
+          }
+          replayStartSequence = startSeq
+          replayLastSequence = endSeq
+        }
+      } else if let snapshot, !snapshot.isEmpty {
         let chunks = Self.splitLineBounded(snapshot, maxBytes: Self.maximumReplayChunkBytes)
         var runningOffset: UInt64 = 0
         for chunk in chunks {
           runningOffset += UInt64(chunk.count)
           let sequence = lock.withLock { allocateSequenceLocked() }
+          replayLastSequence = sequence
           let replayEvent = TypedHelperProgressEvent(
             eventSequence: sequence,
             bindingDigest: bindingDigest,
@@ -1138,73 +1327,42 @@
       }
 
       if let subscriberID {
-        let drained = lock.withLock { () -> [ResolvedDelivery] in
-          guard var sub = subscribers[subscriberID] else {
-            return []
+        lock.withLock {
+          if var sub = subscribers[subscriberID] {
+            sub.deliveredJournalOffsetBytes = snapshotOffset
+            sub.lastEmittedSequence = replayLastSequence
+            subscribers[subscriberID] = sub
           }
-          sub.isReplaying = false
-          sub.deliveredJournalOffsetBytes = snapshotOffset
-          var resolved = [ResolvedDelivery]()
-          for item in sub.pendingDeliveries {
-            switch item {
-            case .typedEvent(let event):
-              if let sink = sub.typedSink {
-                resolved.append(
-                  ResolvedDelivery(
-                    typedSink: sink,
-                    typedEvent: event,
-                    rawSink: nil,
-                    rawChunk: nil
-                  )
-                )
-              }
-            case .journalChunk(let chunk, let startOffset, let endOffset, let isReset, let event):
-              guard
-                let sliced = Self.sliceForSubscriber(
-                  chunk: chunk,
-                  startOffset: startOffset,
-                  endOffset: endOffset,
-                  isReset: isReset,
-                  deliveredOffset: sub.deliveredJournalOffsetBytes
-                )
-              else {
-                continue
-              }
-              sub.deliveredJournalOffsetBytes = sliced.newDeliveredOffset
-              let subscriberEvent: TypedHelperProgressEvent
-              if sliced.data.count == chunk.count {
-                subscriberEvent = event
-              } else {
-                subscriberEvent = TypedHelperProgressEvent(
-                  eventSequence: event.eventSequence,
-                  bindingDigest: event.bindingDigest,
-                  kind: event.kind,
-                  helperPhase: event.helperPhase,
-                  journalLines: sliced.data,
-                  journalOffsetBytes: endOffset,
-                  advisory: true
-                )
-              }
-              resolved.append(
-                ResolvedDelivery(
-                  typedSink: sub.typedSink,
-                  typedEvent: sub.typedSink == nil ? nil : subscriberEvent,
-                  rawSink: sub.journalSink,
-                  rawChunk: sub.journalSink == nil ? nil : sliced.data
-                )
-              )
-            }
-          }
-          sub.pendingDeliveries.removeAll()
-          subscribers[subscriberID] = sub
-          return resolved
         }
-        for delivery in drained {
-          if let rawSink = delivery.rawSink, let rawChunk = delivery.rawChunk {
-            rawSink.journalDidAppend(rawChunk)
+        // Keep `isReplaying == true` throughout draining so live producers
+        // cannot overtake buffered deliveries; flip to false only inside the
+        // lock once `pendingDeliveries` is empty and no overflow remains.
+        while true {
+          let batch = lock.withLock { () -> [ResolvedDelivery]? in
+            guard var sub = subscribers[subscriberID] else {
+              return nil
+            }
+            if sub.pendingDeliveries.isEmpty && !sub.overflowed {
+              sub.isReplaying = false
+              subscribers[subscriberID] = sub
+              return nil
+            }
+            let drained = drainPendingLocked(
+              &sub,
+              bindingDigest: bindingDigest,
+              fallbackPhase: phase
+            )
+            subscribers[subscriberID] = sub
+            return drained
           }
-          if let typedSink = delivery.typedSink, let typedEvent = delivery.typedEvent {
-            typedSink.didEmitTypedProgress(typedEvent)
+          guard let batch else { break }
+          for delivery in batch {
+            if let rawSink = delivery.rawSink, let rawChunk = delivery.rawChunk {
+              rawSink.journalDidAppend(rawChunk)
+            }
+            if let typedSink = delivery.typedSink, let typedEvent = delivery.typedEvent {
+              typedSink.didEmitTypedProgress(typedEvent)
+            }
           }
         }
       }
@@ -1216,12 +1374,122 @@
         journalOffsetBytes: snapshotOffset,
         currentHelperPhase: phase,
         replayedJournalLines: inlineReplay,
+        replayStartEventSequence: replayStartSequence,
         advisory: true
       )
       return (reply, subscriberID)
     }
 
     // MARK: Private lock helpers
+
+    private func drainPendingLocked(
+      _ sub: inout Subscriber,
+      bindingDigest: String,
+      fallbackPhase: String?
+    ) -> [ResolvedDelivery] {
+      var resolved = [ResolvedDelivery]()
+      let items = sub.pendingDeliveries
+      sub.pendingDeliveries.removeAll()
+      let hadOverflow = sub.overflowed
+      sub.overflowed = false
+
+      for item in items {
+        switch item {
+        case .typedEvent(let event):
+          guard let sink = sub.typedSink else { continue }
+          let orderedEvent = monotonicEventLocked(event, for: &sub)
+          resolved.append(
+            ResolvedDelivery(
+              typedSink: sink,
+              typedEvent: orderedEvent,
+              rawSink: nil,
+              rawChunk: nil
+            )
+          )
+        case .journalChunk(let chunk, let startOffset, let endOffset, let isReset, let event):
+          guard
+            let sliced = Self.sliceForSubscriber(
+              chunk: chunk,
+              startOffset: startOffset,
+              endOffset: endOffset,
+              isReset: isReset,
+              deliveredOffset: sub.deliveredJournalOffsetBytes
+            )
+          else {
+            continue
+          }
+          sub.deliveredJournalOffsetBytes = sliced.newDeliveredOffset
+          let baseEvent: TypedHelperProgressEvent
+          if sliced.data.count == chunk.count {
+            baseEvent = event
+          } else {
+            baseEvent = TypedHelperProgressEvent(
+              eventSequence: event.eventSequence,
+              bindingDigest: event.bindingDigest,
+              kind: event.kind,
+              helperPhase: event.helperPhase,
+              journalLines: sliced.data,
+              journalOffsetBytes: endOffset,
+              advisory: true
+            )
+          }
+          let orderedEvent = monotonicEventLocked(baseEvent, for: &sub)
+          resolved.append(
+            ResolvedDelivery(
+              typedSink: sub.typedSink,
+              typedEvent: sub.typedSink == nil ? nil : orderedEvent,
+              rawSink: sub.journalSink,
+              rawChunk: sub.journalSink == nil ? nil : sliced.data
+            )
+          )
+        }
+      }
+
+      if hadOverflow, let sink = sub.typedSink {
+        let sequence = allocateSequenceLocked()
+        sub.lastEmittedSequence = max(sub.lastEmittedSequence, sequence)
+        let resyncEvent = TypedHelperProgressEvent(
+          eventSequence: sequence,
+          bindingDigest: bindingDigest,
+          kind: .resyncRequired,
+          helperPhase: currentHelperPhase ?? fallbackPhase,
+          journalOffsetBytes: sub.deliveredJournalOffsetBytes,
+          advisory: true
+        )
+        resolved.append(
+          ResolvedDelivery(
+            typedSink: sink,
+            typedEvent: resyncEvent,
+            rawSink: nil,
+            rawChunk: nil
+          )
+        )
+      }
+      return resolved
+    }
+
+    private func monotonicEventLocked(
+      _ event: TypedHelperProgressEvent,
+      for sub: inout Subscriber
+    ) -> TypedHelperProgressEvent {
+      if event.eventSequence > sub.lastEmittedSequence {
+        sub.lastEmittedSequence = event.eventSequence
+        return event
+      }
+      let freshSequence = allocateSequenceLocked()
+      sub.lastEmittedSequence = max(sub.lastEmittedSequence, freshSequence)
+      return TypedHelperProgressEvent(
+        schemaVersion: event.schemaVersion,
+        eventSequence: freshSequence,
+        bindingDigest: event.bindingDigest,
+        kind: event.kind,
+        helperPhase: event.helperPhase,
+        journalLines: event.journalLines,
+        journalOffsetBytes: event.journalOffsetBytes,
+        error: event.error,
+        advisory: event.advisory
+      )
+    }
 
     private static func sliceForSubscriber(
       chunk: Data,
@@ -1253,6 +1521,17 @@
       return current
     }
 
+    private func allocateSequenceRangeLocked(count: UInt64) -> (start: UInt64, end: UInt64) {
+      let start = allocateSequenceLocked()
+      var end = start
+      if count > 1 {
+        for _ in 1..<count {
+          end = allocateSequenceLocked()
+        }
+      }
+      return (start, end)
+    }
+
     private func collectTypedTargetsLocked(
       for event: TypedHelperProgressEvent,
       bindingDigest: String?
@@ -1263,13 +1542,17 @@
           continue
         }
         if sub.isReplaying {
-          if sub.pendingDeliveries.count < 128 {
+          if sub.pendingDeliveries.count < maximumPendingDeliveries {
             sub.pendingDeliveries.append(.typedEvent(event))
-            subscribers[id] = sub
+          } else {
+            sub.overflowed = true
           }
+          subscribers[id] = sub
           continue
         }
         if let sink = sub.typedSink {
+          sub.lastEmittedSequence = max(sub.lastEmittedSequence, event.eventSequence)
+          subscribers[id] = sub
           targets.append(sink)
         }
       }
@@ -1413,19 +1696,30 @@
     }
 
     static func startsWithSequenceOne(_ chunk: Data) -> Bool {
-      let firstLine: Data
-      if let newline = chunk.firstIndex(of: 0x0A) {
-        firstLine = Data(chunk[chunk.startIndex..<newline])
-      } else {
-        firstLine = chunk
-      }
-      guard !firstLine.isEmpty,
+      guard let firstLine = firstNonEmptyLine(in: chunk),
         let object = try? JSONSerialization.jsonObject(with: firstLine) as? [String: Any],
-        let sequence = object["sequence"] as? Int
+        let number = object["sequence"] as? NSNumber,
+        CFGetTypeID(number) != CFBooleanGetTypeID(),
+        !CFNumberIsFloatType(number)
       else {
         return false
       }
-      return sequence == 1
+      return number.int64Value == 1
+    }
+
+    private static func firstNonEmptyLine(in data: Data) -> Data? {
+      var start = data.startIndex
+      while start < data.endIndex {
+        if let newline = data[start...].firstIndex(of: 0x0A) {
+          if newline > start {
+            return Data(data[start..<newline])
+          }
+          start = data.index(after: newline)
+        } else {
+          return Data(data[start...])
+        }
+      }
+      return nil
     }
   }
 #endif

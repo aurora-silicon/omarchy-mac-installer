@@ -73,22 +73,27 @@
   ///
   /// XNU verifies descriptor readability during `fclonefileat`, while this
   /// importer explicitly enforces every additional trust-boundary invariant:
-  /// - Source descriptor must be a regular file (`S_IFREG`), non-hardlinked
-  ///   (`st_nlink == 1`), not group/other writable (`st_mode & 0o022 == 0`), and
-  ///   exact expected byte length.
+  /// - Source descriptor must be opened strictly read-only (`O_RDONLY`),
+  ///   point to a regular file (`S_IFREG`), be non-hardlinked (`st_nlink == 1`),
+  ///   not be group/other writable (`st_mode & 0o022 == 0`), and match exact
+  ///   expected byte length.
   /// - Clones via a trusted `O_DIRECTORY | O_NOFOLLOW` destination directory FD
   ///   to an unpredictable single-component temporary name.
   /// - Reopens the clone descriptor-relative (`openat(..., O_RDONLY | O_NOFOLLOW)`),
   ///   verifies a distinct private destination `(st_dev, st_ino)`, regular file,
   ///   expected owner, and `st_nlink == 1`.
-  /// - Strips and verifies BSD flags (`fchflags(fd, 0)`), extended attributes
+  /// - Strips and verifies BSD flags (`fchflags(fd, 0)`, tolerating only
+  ///   kernel-managed `UF_COMPRESSED`), extended attributes
   ///   (`flistxattr`/`fremovexattr`, explicitly clearing `com.apple.ResourceFork`
-  ///   and `com.apple.quarantine`), and extended ACLs (`acl_set_fd_np` +
-  ///   `acl_get_fd_np`), alongside `fchmod(fd, permissions)`.
+  ///   and `com.apple.quarantine` while tolerating only SIP-protected
+  ///   `com.apple.provenance`), and extended ACLs (`acl_set_fd_np` +
+  ///   `acl_get_fd_np`), alongside `fchmod(fd, permissions)` verified against
+  ///   `0o7777`.
   /// - Verifies exact byte length and SHA-256 directly on the private clone
   ///   without copying bytes again, atomically publishes it under `fileName` via
   ///   `renameatx_np(..., RENAME_EXCL)` + `fsync(destDirFD)`, and returns the
-  ///   exact verified descriptor.
+  ///   exact verified read-only descriptor and `(deviceID, inode)` for downstream
+  ///   consumption.
   public struct HardenedPayloadImporter: Sendable {
     public static let streamingChunkBytes = 1_048_576
     public static let cloneHashChunkBytes = 4 * 1_048_576
@@ -713,9 +718,7 @@
       expectedSizeBytes: UInt64
     ) throws -> stat {
       let accessMode = fcntl(fd, F_GETFL)
-      guard accessMode >= 0,
-        (accessMode & O_ACCMODE) == O_RDONLY || (accessMode & O_ACCMODE) == O_RDWR
-      else {
+      guard accessMode >= 0, (accessMode & O_ACCMODE) == O_RDONLY else {
         throw HardenedPayloadImportError.unsafeSourceFile(role)
       }
       var status = stat()

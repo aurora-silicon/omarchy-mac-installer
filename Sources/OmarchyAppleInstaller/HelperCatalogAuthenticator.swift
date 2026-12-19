@@ -2,6 +2,136 @@
   import CryptoKit
   import Darwin
   import Foundation
+  import Security
+
+  /// Helper-owned build profile derived strictly from the helper's own signed
+  /// Info.plist (or, when executing inside `<App>.app/Contents/Library/LaunchServices/`,
+  /// from an enclosing app bundle whose code signature satisfies the helper's
+  /// root-configured `OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT`).
+  ///
+  /// Public `.standard` helpers strictly refuse sealed catalogs (`allowsSealedCatalog == false`);
+  /// developer, offline, and private-test helpers allow sealed catalogs verified
+  /// against the helper's trust root and isolated in the `"sealed"` rollback store.
+  public enum HelperBuildProfile: Equatable, Sendable {
+    case standard
+    case developer
+    case offline
+    case privatePlain
+    case privateLimine
+
+    public var allowsSealedCatalog: Bool {
+      self != .standard
+    }
+
+    public func installerVersionPolicy(bundle: Bundle = .main) -> InstallerVersionPolicy {
+      guard self == .standard else { return .skipWhenUnknown }
+      return InstallerVersionPolicy.current(bundle: bundle)
+    }
+
+    public static func resolve(infoDictionary: [String: Any]) -> Self {
+      if infoDictionary["OmarchyPrivatePlainTest"] as? Bool == true {
+        return .privatePlain
+      }
+      if infoDictionary["OmarchyPrivateLimineTest"] as? Bool == true {
+        return .privateLimine
+      }
+      if infoDictionary["OmarchyDeveloperBuild"] as? Bool == true {
+        return .developer
+      }
+      if infoDictionary["OmarchyOfflineBundle"] as? Bool == true
+        || infoDictionary["OmarchyAllowSealedCatalog"] as? Bool == true
+      {
+        return .offline
+      }
+      return .standard
+    }
+
+    public static func resolveForHelper(
+      helperInfoDictionary: [String: Any] = Bundle.main.infoDictionary ?? [:],
+      executableURL: URL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath(),
+      clientRequirement: String? = ProcessInfo.processInfo.environment[
+        InstallerProductIdentity.clientRequirementEnvironmentVariable
+      ],
+      verifyEnclosingBundle: ((URL, String) -> Bool)? = nil
+    ) -> Self {
+      let direct = resolve(infoDictionary: helperInfoDictionary)
+      if direct != .standard {
+        return direct
+      }
+      guard let clientRequirement, !clientRequirement.isEmpty else {
+        return .standard
+      }
+      let verifyBundle = verifyEnclosingBundle ?? Self.defaultVerifyEnclosingBundle
+      // Only inspect an enclosing app bundle when executing from inside
+      // `<App>.app/Contents/Library/LaunchServices/<helper>` (developer/offline
+      // package builds). Standalone `/Library/PrivilegedHelperTools/` binaries
+      // never inherit profile flags from an external path.
+      let launchServicesDir = executableURL.deletingLastPathComponent()
+      let libraryDir = launchServicesDir.deletingLastPathComponent()
+      let contentsDir = libraryDir.deletingLastPathComponent()
+      let appBundleURL = contentsDir.deletingLastPathComponent()
+      guard launchServicesDir.lastPathComponent == "LaunchServices",
+        libraryDir.lastPathComponent == "Library",
+        contentsDir.lastPathComponent == "Contents",
+        appBundleURL.pathExtension == "app",
+        verifyBundle(appBundleURL, clientRequirement),
+        let appInfo = readBoundedInfoPlist(at: contentsDir.appendingPathComponent("Info.plist"))
+      else {
+        return .standard
+      }
+      return resolve(infoDictionary: appInfo)
+    }
+
+    private static func defaultVerifyEnclosingBundle(
+      _ appBundleURL: URL,
+      requirement: String
+    ) -> Bool {
+      var staticCode: SecStaticCode?
+      guard SecStaticCodeCreateWithPath(appBundleURL as CFURL, [], &staticCode) == errSecSuccess,
+        let code = staticCode
+      else {
+        return false
+      }
+      var parsedRequirement: SecRequirement?
+      guard
+        SecRequirementCreateWithString(requirement as CFString, [], &parsedRequirement)
+          == errSecSuccess,
+        let secRequirement = parsedRequirement
+      else {
+        return false
+      }
+      let flags = SecCSFlags(
+        rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate
+      )
+      return SecStaticCodeCheckValidity(code, flags, secRequirement) == errSecSuccess
+    }
+
+    private static func readBoundedInfoPlist(at url: URL) -> [String: Any]? {
+      let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+      guard fd >= 0 else { return nil }
+      defer { Darwin.close(fd) }
+      var status = stat()
+      guard fstat(fd, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_size > 0,
+        status.st_size <= 65_536
+      else {
+        return nil
+      }
+      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+      guard let data = try? handle.read(upToCount: Int(status.st_size) + 1),
+        data.count == Int(status.st_size),
+        let plist = try? PropertyListSerialization.propertyList(
+          from: data,
+          options: [],
+          format: nil
+        ) as? [String: Any]
+      else {
+        return nil
+      }
+      return plist
+    }
+  }
 
   public enum HelperInstallerVersionPolicy: String, Codable, Equatable, Sendable {
     case failClosed = "fail_closed"
@@ -403,6 +533,7 @@
     case installerVersionUnavailable
     case unsupportedDevice(String)
     case hardwareCapabilityCeilingViolation(String)
+    case unsupportedOperation(String)
     case operationMismatch
     case engineVersionMismatch
     case artifactDigestMismatch(String)
@@ -497,15 +628,26 @@
     }
 
     public static func productionDefault(
-      workingDirectory: URL
+      workingDirectory: URL,
+      helperInfoDictionary: [String: Any] = Bundle.main.infoDictionary ?? [:],
+      executableURL: URL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath(),
+      clientRequirement: String? = ProcessInfo.processInfo.environment[
+        InstallerProductIdentity.clientRequirementEnvironmentVariable
+      ]
     ) throws -> HelperCatalogAuthenticator {
-      HelperCatalogAuthenticator(
+      let profile = HelperBuildProfile.resolveForHelper(
+        helperInfoDictionary: helperInfoDictionary,
+        executableURL: executableURL,
+        clientRequirement: clientRequirement
+      )
+      return HelperCatalogAuthenticator(
         trustRoot: try compiledProductionTrustRoot(),
         workingDirectory: workingDirectory,
         expectedOwner: geteuid(),
         helperInstallerVersion: InstallerVersion.current(),
-        installerVersionPolicy: InstallerVersionPolicy.current(),
-        allowSealedCatalog: false,
+        installerVersionPolicy: profile.installerVersionPolicy(),
+        allowSealedCatalog: profile.allowsSealedCatalog,
+        allowRepairOperation: false,
         now: Date.init,
         liveGeometryObserver: LiveMacGeometryObserver()
       )
@@ -517,6 +659,7 @@
     private let helperInstallerVersion: InstallerVersion?
     private let installerVersionPolicy: InstallerVersionPolicy
     private let allowSealedCatalog: Bool
+    private let allowRepairOperation: Bool
     private let now: @Sendable () -> Date
     private let liveGeometryObserver: any LiveGeometryObserving
 
@@ -527,6 +670,7 @@
       helperInstallerVersion: InstallerVersion? = InstallerVersion.current(),
       installerVersionPolicy: InstallerVersionPolicy = InstallerVersionPolicy.current(),
       allowSealedCatalog: Bool = false,
+      allowRepairOperation: Bool = false,
       now: @escaping @Sendable () -> Date = Date.init,
       liveGeometryObserver: any LiveGeometryObserving = LiveMacGeometryObserver()
     ) {
@@ -536,6 +680,7 @@
       self.helperInstallerVersion = helperInstallerVersion
       self.installerVersionPolicy = installerVersionPolicy
       self.allowSealedCatalog = allowSealedCatalog
+      self.allowRepairOperation = allowRepairOperation
       self.now = now
       self.liveGeometryObserver = liveGeometryObserver
     }
@@ -673,14 +818,48 @@
       return (validatedCatalog, effectivePolicy, parsedAppVersion)
     }
 
-    public func authenticate(
+    /// Pre-import fail-closed check verifying signature, schema, expiry,
+    /// channel consistency, sealed-catalog policy, read-only root acceptance
+    /// store rollback/reuse floors, device admission, effective per-board
+    /// installer minimums, compiled hardware ceiling, authorized operation,
+    /// declared artifact digests/sizes/filenames, and complete candidate
+    /// binding BEFORE cloning or streaming multi-gigabyte payloads.
+    /// Does not mutate the root acceptance store.
+    public func precheckSubmission(
       envelope: HelperCatalogEnvelope,
       request: HelperExecutionRequest,
       identity: HelperExecutionIdentity,
-      verifiedArtifacts: VerifiedImportedArtifacts,
-      operation: EngineHandoffOperation,
-      metadataURL: URL? = nil
-    ) throws -> AuthenticatedHelperSubmission {
+      declaredArtifacts: VerifiedImportedArtifacts,
+      operation: EngineHandoffOperation
+    ) throws {
+      try verifyEnvelopeSignature(envelope)
+      _ = try validateCatalogAndBindings(
+        envelope: envelope,
+        request: request,
+        identity: identity,
+        artifacts: declaredArtifacts,
+        operation: operation
+      )
+    }
+
+    private struct ValidatedCatalogAndBindings {
+      let validatedCatalog: ValidatedSupportCatalog
+      let rootStore: AcceptedCatalogIdentityStore
+      let storeChannelKey: String
+      let pinnedInstaller: PinnedInstallerRecord
+      let resolvedHardwareProfile: ResolvedBoardHardwareProfile?
+      let allowsCustomBootArguments: Bool
+      let reconstructedPlanDigest: String
+      let reconstructedBindingDigest: String
+    }
+
+    private func validateCatalogAndBindings(
+      envelope: HelperCatalogEnvelope,
+      request: HelperExecutionRequest,
+      identity: HelperExecutionIdentity,
+      artifacts: VerifiedImportedArtifacts,
+      operation: EngineHandoffOperation
+    ) throws -> ValidatedCatalogAndBindings {
       // 1. Independently verify the Ed25519 signature, schema, expiry, channel
       //    consistency, forbidden privilege keys, and preamble compatibility.
       let (validatedCatalog, effectivePolicy, parsedAppVersion) =
@@ -766,13 +945,13 @@
       }
 
       // 6. Validate authorized operation, required steps, engine version, and
-      //    every verified private artifact against the authenticated catalog.
+      //    every artifact against the authenticated catalog.
       try validateOperationAndArtifacts(
         operation: operation,
         request: request,
         identity: identity,
         pinnedInstaller: pinnedInstaller,
-        verifiedArtifacts: verifiedArtifacts
+        verifiedArtifacts: artifacts
       )
 
       // 7. Independently reconstruct complete candidate binding (`plan_digest`
@@ -840,21 +1019,54 @@
         throw HelperCatalogAuthError.bindingDigestMismatch
       }
 
+      return ValidatedCatalogAndBindings(
+        validatedCatalog: validatedCatalog,
+        rootStore: rootStore,
+        storeChannelKey: storeChannelKey,
+        pinnedInstaller: pinnedInstaller,
+        resolvedHardwareProfile: resolvedHardwareProfile,
+        allowsCustomBootArguments: allowsCustomBootArguments,
+        reconstructedPlanDigest: reconstructedPlanDigest,
+        reconstructedBindingDigest: reconstructedBindingDigest
+      )
+    }
+
+    public func authenticate(
+      envelope: HelperCatalogEnvelope,
+      request: HelperExecutionRequest,
+      identity: HelperExecutionIdentity,
+      verifiedArtifacts: VerifiedImportedArtifacts,
+      operation: EngineHandoffOperation,
+      metadataURL: URL? = nil
+    ) throws -> AuthenticatedHelperSubmission {
+      let validated = try validateCatalogAndBindings(
+        envelope: envelope,
+        request: request,
+        identity: identity,
+        artifacts: verifiedArtifacts,
+        operation: operation
+      )
+
       // 8. Validate freshly observed live geometry. Post-mutation resume
       //    (device+store check only) is permitted ONLY when a root-owned
-      //    committed mutation journal already exists on disk for
-      //    `reconstructedBindingDigest`, so an unprivileged caller cannot
-      //    supply `retryRecoveryAuthorization` on a fresh disk to bypass
+      //    committed mutation journal (decoded strictly with
+      //    `EngineTranscriptDecoder` and recording a committed `checkpoint` or
+      //    `completion` for this exact `(planDigest, device, store)`) already
+      //    exists on disk for `reconstructedBindingDigest`. A 4-line
+      //    uncommitted `apfs_preparation_started` event journal never bypasses
       //    full pre-mutation layout/extent verification.
       let isCommittedResume = Self.hasCommittedMutationJournal(
         workingDirectory: workingDirectory,
-        bindingDigest: reconstructedBindingDigest,
+        bindingDigest: validated.reconstructedBindingDigest,
+        expectedPlanDigest: validated.reconstructedPlanDigest,
+        expectedDeviceIdentifier: validated.pinnedInstaller.deviceIdentifier,
+        expectedStoreIdentifier: request.storeIdentifier,
         expectedOwner: expectedOwner
       )
       try validateLiveGeometry(
         request: request,
         metadataURL: metadataURL,
-        resolvedHardwareProfile: resolvedHardwareProfile,
+        resolvedHardwareProfile: validated.resolvedHardwareProfile,
         isCommittedResume: isCommittedResume
       )
 
@@ -862,7 +1074,9 @@
       //    store only after complete authentication succeeds.
       let transition: AcceptedCatalogStoreTransition
       do {
-        transition = try rootStore.storeReturningTransition(validatedCatalog.acceptedIdentity)
+        transition = try validated.rootStore.storeReturningTransition(
+          validated.validatedCatalog.acceptedIdentity
+        )
       } catch SupportCatalogSequenceError.rollback(let stored, let candidate) {
         throw HelperCatalogAuthError.catalogRollback(stored: stored, candidate: candidate)
       } catch SupportCatalogSequenceError.sequenceReuse(let sequence) {
@@ -872,15 +1086,15 @@
       }
 
       return AuthenticatedHelperSubmission(
-        catalogIdentity: validatedCatalog.acceptedIdentity,
-        catalogSchemaVersion: validatedCatalog.schemaVersion,
-        pinnedInstaller: pinnedInstaller,
-        resolvedHardwareProfile: resolvedHardwareProfile,
-        allowsCustomBootArguments: allowsCustomBootArguments,
-        reconstructedPlanDigest: reconstructedPlanDigest,
-        reconstructedBindingDigest: reconstructedBindingDigest,
+        catalogIdentity: validated.validatedCatalog.acceptedIdentity,
+        catalogSchemaVersion: validated.validatedCatalog.schemaVersion,
+        pinnedInstaller: validated.pinnedInstaller,
+        resolvedHardwareProfile: validated.resolvedHardwareProfile,
+        allowsCustomBootArguments: validated.allowsCustomBootArguments,
+        reconstructedPlanDigest: validated.reconstructedPlanDigest,
+        reconstructedBindingDigest: validated.reconstructedBindingDigest,
         rootStoreTransition: transition,
-        storeChannelKey: storeChannelKey
+        storeChannelKey: validated.storeChannelKey
       )
     }
 
@@ -1107,6 +1321,9 @@
       }
       let expectedSteps: [String]
       if pinnedInstaller.operation == "repair-installed-system" {
+        guard allowRepairOperation else {
+          throw HelperCatalogAuthError.unsupportedOperation("repair-installed-system")
+        }
         guard request.candidateKind == "repair",
           pinnedInstaller.repairManifestDigest != nil,
           verifiedArtifacts.repairManifest != nil,
@@ -1325,13 +1542,21 @@
 
     /// True ONLY when a root-owned persistent journal for `bindingDigest`
     /// already exists inside `workingDirectory/execution-journals` (traversed
-    /// descriptor-relative with `O_NOFOLLOW`, owner, and `0700`/`0600` checks)
-    /// and records at least one mutation stage (`event`, `checkpoint`, or
-    /// `completion`), distinguishing a legitimate post-mutation resume from a
-    /// fresh pre-mutation install.
+    /// descriptor-relative with `O_NOFOLLOW`, owner, `0700`/`0600`, and
+    /// `st_nlink == 1` checks), decodes strictly via `EngineTranscriptDecoder`
+    /// for `(expectedDeviceIdentifier, expectedStoreIdentifier, expectedPlanDigest)`,
+    /// and records at least one committed mutation `checkpoint` or `completion`
+    /// for `expectedPlanDigest`.
+    ///
+    /// A 4-line uncommitted `apfs_preparation_started` `event` journal has no
+    /// `checkpoint` or `completion` and therefore returns `false`, preserving
+    /// mandatory full live geometry verification until APFS mutation commits.
     static func hasCommittedMutationJournal(
       workingDirectory: URL,
       bindingDigest: String,
+      expectedPlanDigest: String,
+      expectedDeviceIdentifier: String,
+      expectedStoreIdentifier: String,
       expectedOwner: uid_t
     ) -> Bool {
       guard
@@ -1400,15 +1625,39 @@
       else {
         return false
       }
-      for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
-        if let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
-          let type = object["type"] as? String,
-          type == "event" || type == "checkpoint" || type == "completion"
-        {
-          return true
+      guard let envelopes = try? EngineTranscriptDecoder().decode(data) else {
+        return false
+      }
+      var matchedInspection = false
+      var matchedInventory = false
+      var matchedPlan = false
+      var hasCommittedStage = false
+      for envelope in envelopes {
+        switch envelope.message {
+        case .inspection(let inspection):
+          matchedInspection = inspection.deviceIdentifier == expectedDeviceIdentifier
+        case .inventory(let inventory):
+          matchedInventory = inventory.systemStoreIdentifier == expectedStoreIdentifier
+        case .plan(let plan):
+          matchedPlan =
+            plan.planDigest == expectedPlanDigest
+            && plan.deviceIdentifier == expectedDeviceIdentifier
+            && plan.storeIdentifier == expectedStoreIdentifier
+        case .event:
+          // Pre-mutation events (including 4-line uncommitted
+          // `apfs_preparation_started`) do NOT prove committed disk mutation.
+          break
+        case .checkpoint(let checkpoint):
+          if checkpoint.planDigest == expectedPlanDigest {
+            hasCommittedStage = true
+          }
+        case .completion(let completion):
+          if completion.planDigest == expectedPlanDigest {
+            hasCommittedStage = true
+          }
         }
       }
-      return false
+      return matchedInspection && matchedInventory && matchedPlan && hasCommittedStage
     }
   }
 #endif

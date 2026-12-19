@@ -128,6 +128,90 @@
       }
     }
 
+    func testPreImportCatalogPrecheckRejectsUnsupportedDeviceBeforeCloningPayload() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+
+      final class CloneCallCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() { lock.withLock { count += 1 } }
+        var value: Int { lock.withLock { count } }
+      }
+      let cloneCalls = CloneCallCounter()
+      let countingPayloadImporter = HardenedPayloadImporter(
+        cloneFile: { srcFD, dirFD, name, flags in
+          cloneCalls.increment()
+          return HardenedPayloadImporter.defaultCloneFile(
+            srcFD: srcFD,
+            destDirFD: dirFD,
+            name: name,
+            flags: flags
+          )
+        }
+      )
+
+      // Sign a valid Schema-5 catalog that admits ONLY `apple,j414s` (NOT `apple,j314s`).
+      let privateKey = Curve25519.Signing.PrivateKey()
+      let publicKey = privateKey.publicKey.rawRepresentation
+      let trustRoot = try AppOwnedTrustRoot(
+        rawRepresentation: publicKey,
+        expectedFingerprint: SHA256Digest(hashing: publicKey).rawValue
+      )
+      let now = Date(timeIntervalSince1970: 1_788_000_000)
+      let issued = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3_600))
+      let dummyDigest = "sha256:" + String(repeating: "a", count: 64)
+      let catalogJSON = """
+        {"schemaVersion":5,"channel":"stable","sequence":1,"issuedAt":"\(issued)","installer":{"minimumVersion":"2.5.0","latestVersion":"2.6.0","downloadURL":"https://downloads.example.com/Omarchy.zip"},"models":[{"deviceIdentifier":"apple,j414s","status":"enabled","asahiInstallerTag":"v0.9.0","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.0-omarchy.2","engineDigest":"\(dummyDigest)","metadataDigest":"\(dummyDigest)","payloadDigest":"\(dummyDigest)","evidenceRevision":"ev-1","engineArtifact":{"sourceURL":"https://downloads.example.com/e.tar.gz","fileName":"engine.tar.gz","sizeBytes":8},"metadataArtifact":{"sourceURL":"https://downloads.example.com/m.json","fileName":"installer-data.json","sizeBytes":8},"payloadArtifact":{"sourceURL":"https://downloads.example.com/p.img","fileName":"omarchy.img.zst","sizeBytes":9}}]}
+        """
+      let catalogPayload = Data(catalogJSON.utf8)
+      let catalogSignature = try privateKey.signature(for: catalogPayload)
+      let envelope = HelperCatalogEnvelope(
+        catalogPayload: catalogPayload,
+        catalogSignature: catalogSignature,
+        expectedChannel: "stable",
+        isSealedCatalog: false,
+        installerVersion: "2.6.0",
+        installerVersionPolicy: .failClosed
+      )
+      let authenticator = HelperCatalogAuthenticator(
+        trustRoot: trustRoot,
+        workingDirectory: fixture.destination,
+        expectedOwner: geteuid(),
+        helperInstallerVersion: InstallerVersion(major: 2, minor: 6, patch: 0),
+        installerVersionPolicy: .failClosed,
+        now: { now }
+      )
+      let executor = RecordingHandoffExecutor(result: fixture.transcript)
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: executor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        removalDisks: UnusedRemovalDisks(),
+        removalAdminValidator: { _ in },
+        catalogAuthenticator: authenticator,
+        requireCatalogAuthentication: true,
+        importer: EngineHandoffPackageImporter(payloadImporter: countingPayloadImporter)
+      )
+
+      do {
+        _ = try await server.submit(
+          packageDirectory: source,
+          authorization: try machineOwnerAuthorization(),
+          catalogEnvelope: envelope
+        )
+        XCTFail("Expected unsupportedDevice rejection before multi-GB artifact import")
+      } catch let error as HelperCatalogAuthError {
+        XCTAssertEqual(error, .unsupportedDevice("apple,j314s"))
+      }
+      // Proof of B5(a): ZERO clone/import calls happened before failing closed.
+      XCTAssertEqual(cloneCalls.value, 0)
+      let execCalls = await executor.executionCount
+      XCTAssertEqual(execCalls, 0)
+    }
+
     func testSubmitHoldsKeepAwakeThroughoutExecutionAndReleasesOnSuccessAndFailure() async throws {
       for shouldFail in [false, true] {
         let fixture = try makeFixture()

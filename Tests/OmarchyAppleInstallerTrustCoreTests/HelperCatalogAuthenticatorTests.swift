@@ -427,9 +427,9 @@
         XCTAssertEqual(error as? HelperCatalogAuthError, .liveLayoutDigestMismatch)
       }
 
-      // 3b. Once a root-owned committed journal exists for this bindingDigest,
-      //     retryRecoveryAuthorization verifies live device+store even after
-      //     the disk layout changed.
+      // 3b. A valid 4-line UNCOMMITTED `apfs_preparation_started` event journal
+      //     (decoded strictly by EngineTranscriptDecoder) MUST NOT bypass full
+      //     live geometry verification!
       let journalURL = try XCTUnwrap(
         EngineJournalLocator.journalURL(
           workingDirectory: fixture.workingDirectory,
@@ -441,13 +441,52 @@
         withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700]
       )
-      let committedJournal = Data(
-        """
-        {"schema_version":1,"sequence":1,"type":"inspection"}
-        {"schema_version":1,"sequence":4,"type":"checkpoint","payload":{"stage":"awaiting_recovery"}}
-
-        """.utf8
+      let baseLines = [
+        #"{"schema_version":1,"sequence":1,"type":"inspection","payload":{"device_identifier":"apple,j314s","support":"supported"}}"#,
+        #"{"schema_version":1,"sequence":2,"type":"inventory","payload":{"layout_digest":"\#(fixture.request.layoutDigest)","system_store_identifier":"disk0","candidates":[{"kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":107374182400,"minimum_install_bytes":67501226240,"minimum_container_bytes":0}]}}"#,
+        #"{"schema_version":1,"sequence":3,"type":"plan","payload":{"plan_digest":"\#(fixture.request.planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\#(fixture.request.layoutDigest)","candidate_kind":"free","source_identifier":"disk0s3","offset_bytes":447750000000,"length_bytes":107374182400,"engine_version":"\#(fixture.request.engineVersion)","engine_digest":"\#(fixture.verifiedArtifacts.engine.digest)","metadata_digest":"\#(fixture.verifiedArtifacts.metadata.digest)","payload_digest":"\#(fixture.verifiedArtifacts.payload.digest)","required_human_steps":["enterOneTrueRecovery","authenticateMachineOwner"]}}"#,
+        #"{"schema_version":1,"sequence":4,"type":"event","payload":{"plan_digest":"\#(fixture.request.planDigest)","name":"apfs_preparation_started"}}"#,
+      ]
+      let uncommittedJournal = Data((baseLines.joined(separator: "\n") + "\n").utf8)
+      try uncommittedJournal.write(to: journalURL, options: .withoutOverwriting)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600],
+        ofItemAtPath: journalURL.path
       )
+
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator(geometryObserver: drifted).authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .liveLayoutDigestMismatch)
+      }
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator(geometryObserver: drifted).authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .retryRecoveryAuthorization
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .liveLayoutDigestMismatch)
+      }
+
+      // 3c. Once a committed mutation checkpoint (`apfs-target-prepared`) is
+      //     recorded in the root-owned journal for this exact planDigest,
+      //     retryRecoveryAuthorization verifies live device+store even after
+      //     the disk layout changed.
+      let checkpointLine =
+        #"{"schema_version":1,"sequence":5,"type":"checkpoint","payload":{"plan_digest":"\#(fixture.request.planDigest)","identifier":"apfs-target-prepared","phase":"apfs_preparation","evidence_digest":"sha256:\#(String(repeating: "e", count: 64))"}}"#
+      let committedJournal = Data(
+        ((baseLines + [checkpointLine]).joined(separator: "\n") + "\n").utf8
+      )
+      try FileManager.default.removeItem(at: journalURL)
       try committedJournal.write(to: journalURL, options: .withoutOverwriting)
       try FileManager.default.setAttributes(
         [.posixPermissions: 0o600],
@@ -626,18 +665,42 @@
       }
     }
 
-    func testSchema3RepairOperationBindsRepairManifestAndRejectsStrayManifestOnInstall() throws {
+    func testSchema3RepairOperationIsRejectedByLiveHelperDefaultAndBindsManifestWhenOptedIn() throws
+    {
       let repairFixture = try makeFixture(sequence: 40, channel: nil, repair: true)
       defer { try? FileManager.default.removeItem(at: repairFixture.root) }
 
-      let repairResult = try repairFixture.makeAuthenticator(allowSealedCatalog: true)
-        .authenticate(
+      // Default live helper (`allowRepairOperation: false`) must fail closed on
+      // `repair-installed-system` because LiveMacGeometryObserver only emits
+      // free/resize/replace candidates (no mock-only live repair illusion).
+      XCTAssertThrowsError(
+        try repairFixture.makeAuthenticator(allowSealedCatalog: true).authenticate(
           envelope: repairFixture.envelope,
           request: repairFixture.request,
           identity: repairFixture.identity,
           verifiedArtifacts: repairFixture.verifiedArtifacts,
           operation: .install
         )
+      ) { error in
+        XCTAssertEqual(
+          error as? HelperCatalogAuthError,
+          .unsupportedOperation("repair-installed-system")
+        )
+      }
+
+      // When explicitly opted in with a repair-capable observer, repair manifest
+      // binding is enforced end-to-end and tampering fails closed.
+      let repairResult = try repairFixture.makeAuthenticator(
+        allowSealedCatalog: true,
+        allowRepairOperation: true
+      )
+      .authenticate(
+        envelope: repairFixture.envelope,
+        request: repairFixture.request,
+        identity: repairFixture.identity,
+        verifiedArtifacts: repairFixture.verifiedArtifacts,
+        operation: .install
+      )
       XCTAssertEqual(repairResult.pinnedInstaller.operation, "repair-installed-system")
       XCTAssertEqual(
         repairResult.pinnedInstaller.repairManifestDigest,
@@ -657,7 +720,10 @@
         )
       )
       XCTAssertThrowsError(
-        try repairFixture.makeAuthenticator(allowSealedCatalog: true).authenticate(
+        try repairFixture.makeAuthenticator(
+          allowSealedCatalog: true,
+          allowRepairOperation: true
+        ).authenticate(
           envelope: repairFixture.envelope,
           request: repairFixture.request,
           identity: repairFixture.identity,
@@ -667,6 +733,184 @@
       ) { error in
         XCTAssertEqual(error as? HelperCatalogAuthError, .artifactDigestMismatch("repair-manifest"))
       }
+    }
+
+    func testHelperBuildProfileDerivationForStandardDeveloperOfflineAndEnclosingBundle() throws {
+      // Direct helper Info.plist profile resolution.
+      XCTAssertEqual(HelperBuildProfile.resolve(infoDictionary: [:]), .standard)
+      XCTAssertFalse(HelperBuildProfile.standard.allowsSealedCatalog)
+      XCTAssertEqual(
+        HelperBuildProfile.resolve(infoDictionary: ["OmarchyDeveloperBuild": true]),
+        .developer
+      )
+      XCTAssertTrue(HelperBuildProfile.developer.allowsSealedCatalog)
+      XCTAssertEqual(
+        HelperBuildProfile.resolve(infoDictionary: ["OmarchyOfflineBundle": true]),
+        .offline
+      )
+      XCTAssertEqual(
+        HelperBuildProfile.resolve(infoDictionary: ["OmarchyAllowSealedCatalog": true]),
+        .offline
+      )
+      XCTAssertEqual(
+        HelperBuildProfile.resolve(infoDictionary: ["OmarchyPrivatePlainTest": true]),
+        .privatePlain
+      )
+      XCTAssertEqual(
+        HelperBuildProfile.resolve(infoDictionary: ["OmarchyPrivateLimineTest": true]),
+        .privateLimine
+      )
+
+      // Enclosing signed developer .app bundle resolution.
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-helper-profile-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+      let appBundle = root.appendingPathComponent("Test.app", isDirectory: true)
+      let contentsDir = appBundle.appendingPathComponent("Contents", isDirectory: true)
+      let launchServicesDir = contentsDir.appendingPathComponent(
+        "Library/LaunchServices",
+        isDirectory: true
+      )
+      try FileManager.default.createDirectory(
+        at: launchServicesDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let helperBinary = launchServicesDir.appendingPathComponent("com.example.helper")
+      try Data("helper".utf8).write(to: helperBinary)
+      let infoPlist = contentsDir.appendingPathComponent("Info.plist")
+      let plistData = try PropertyListSerialization.data(
+        fromPropertyList: ["OmarchyDeveloperBuild": true],
+        format: .xml,
+        options: 0
+      )
+      try plistData.write(to: infoPlist)
+
+      // Verified enclosing bundle resolves to `.developer` (allowsSealedCatalog == true).
+      let verifiedProfile = HelperBuildProfile.resolveForHelper(
+        helperInfoDictionary: [:],
+        executableURL: helperBinary,
+        clientRequirement: #"identifier "com.example.app""#,
+        verifyEnclosingBundle: { url, _ in url.standardizedFileURL == appBundle.standardizedFileURL
+        }
+      )
+      XCTAssertEqual(verifiedProfile, .developer)
+      XCTAssertTrue(verifiedProfile.allowsSealedCatalog)
+
+      // Unverified enclosing bundle MUST fail closed to `.standard` (allowsSealedCatalog == false).
+      let unverifiedProfile = HelperBuildProfile.resolveForHelper(
+        helperInfoDictionary: [:],
+        executableURL: helperBinary,
+        clientRequirement: #"identifier "com.example.app""#,
+        verifyEnclosingBundle: { _, _ in false }
+      )
+      XCTAssertEqual(unverifiedProfile, .standard)
+      XCTAssertFalse(unverifiedProfile.allowsSealedCatalog)
+
+      // Standalone PrivilegedHelperTools path ignores enclosing path and stays `.standard`.
+      let standaloneProfile = HelperBuildProfile.resolveForHelper(
+        helperInfoDictionary: [:],
+        executableURL: URL(fileURLWithPath: "/Library/PrivilegedHelperTools/com.example.helper"),
+        clientRequirement: #"identifier "com.example.app""#,
+        verifyEnclosingBundle: { _, _ in true }
+      )
+      XCTAssertEqual(standaloneProfile, .standard)
+      XCTAssertFalse(standaloneProfile.allowsSealedCatalog)
+
+      // End-to-end sealed catalog behavior: `.standard` rejects, `.developer` admits.
+      let sealedFixture = try makeFixture(sequence: 10, channel: nil)
+      defer { try? FileManager.default.removeItem(at: sealedFixture.root) }
+      XCTAssertThrowsError(
+        try sealedFixture.makeAuthenticator(
+          allowSealedCatalog: HelperBuildProfile.standard.allowsSealedCatalog
+        ).authenticate(
+          envelope: sealedFixture.envelope,
+          request: sealedFixture.request,
+          identity: sealedFixture.identity,
+          verifiedArtifacts: sealedFixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .sealedCatalogNotAllowed)
+      }
+      let developerAccepted = try sealedFixture.makeAuthenticator(
+        allowSealedCatalog: HelperBuildProfile.developer.allowsSealedCatalog
+      ).authenticate(
+        envelope: sealedFixture.envelope,
+        request: sealedFixture.request,
+        identity: sealedFixture.identity,
+        verifiedArtifacts: sealedFixture.verifiedArtifacts,
+        operation: .install
+      )
+      XCTAssertEqual(developerAccepted.storeChannelKey, "sealed")
+    }
+
+    func testKnownAnswerVectorsForPlanDigestAndBindingDigest() throws {
+      // Independent SHA-256 known-answer vectors computed outside Swift from
+      // canonical length-prefixed UTF-8 strings (`<len>:<field>|...`).
+      let expectedPlanDigest =
+        "e306c318ae5dc924020a4f0cef218e1112bb0e23225aa4789f42836de9cc3e4d"
+      let expectedBindingDigest =
+        "sha256:8ce81019ecbfb34191463e0750bd681d3abda3ebe490551f0e346f18f3ae4590"
+      let expectedRepairPlanDigest =
+        "68aa360433057402e33f9c2bcd319976cbf07326fb92ad26a078d5de3e3d57aa"
+
+      let planDigest = HelperCatalogAuthenticator.reconstructPlanDigest(
+        deviceIdentifier: "apple,j314s",
+        storeIdentifier: "disk0",
+        layoutDigest: "sha256:" + String(repeating: "1", count: 64),
+        candidateKind: "free",
+        sourceIdentifier: "disk0s3",
+        offsetBytes: 447_750_000_000,
+        lengthBytes: 107_374_182_400,
+        engineVersion: "v0.9.0-omarchy.29",
+        engineDigest: "sha256:" + String(repeating: "2", count: 64),
+        metadataDigest: "sha256:" + String(repeating: "3", count: 64),
+        payloadDigest: "sha256:" + String(repeating: "4", count: 64),
+        repairManifestDigest: nil,
+        requiredHumanSteps: ["enterOneTrueRecovery", "authenticateMachineOwner"]
+      )
+      XCTAssertEqual(planDigest, expectedPlanDigest)
+
+      let catalogIdentity = try AcceptedCatalogIdentity(
+        sequence: 42,
+        payloadDigest: "sha256:" + String(repeating: "6", count: 64)
+      )
+      let bindingDigest = HelperCatalogAuthenticator.reconstructBindingDigest(
+        trustRootFingerprint: "sha256:" + String(repeating: "5", count: 64),
+        catalogIdentity: catalogIdentity,
+        planDigest: expectedPlanDigest,
+        deviceIdentifier: "apple,j314s",
+        storeIdentifier: "disk0",
+        layoutDigest: "sha256:" + String(repeating: "1", count: 64),
+        candidateKind: "free",
+        sourceIdentifier: "disk0s3",
+        offsetBytes: 447_750_000_000,
+        lengthBytes: 107_374_182_400,
+        engineDigest: "sha256:" + String(repeating: "2", count: 64),
+        metadataDigest: "sha256:" + String(repeating: "3", count: 64),
+        payloadDigest: "sha256:" + String(repeating: "4", count: 64)
+      )
+      XCTAssertEqual(bindingDigest, expectedBindingDigest)
+
+      let repairPlanDigest = HelperCatalogAuthenticator.reconstructPlanDigest(
+        deviceIdentifier: "apple,j314s",
+        storeIdentifier: "disk0",
+        layoutDigest: "sha256:" + String(repeating: "1", count: 64),
+        candidateKind: "repair",
+        sourceIdentifier: "disk0s3",
+        offsetBytes: 447_750_000_000,
+        lengthBytes: 107_374_182_400,
+        engineVersion: "v0.9.0-omarchy.29",
+        engineDigest: "sha256:" + String(repeating: "2", count: 64),
+        metadataDigest: "sha256:" + String(repeating: "3", count: 64),
+        payloadDigest: "sha256:" + String(repeating: "4", count: 64),
+        repairManifestDigest: "sha256:" + String(repeating: "7", count: 64),
+        requiredHumanSteps: ["authenticateMachineOwner"]
+      )
+      XCTAssertEqual(repairPlanDigest, expectedRepairPlanDigest)
     }
 
     func testSymlinkedRootAcceptanceStoreDirectoryFailsClosed() throws {
@@ -718,6 +962,7 @@
         helperInstallerVersion: InstallerVersion? = InstallerVersion(major: 2, minor: 6, patch: 0),
         installerVersionPolicy: InstallerVersionPolicy = .failClosed,
         allowSealedCatalog: Bool = false,
+        allowRepairOperation: Bool = false,
         geometryObserver: (any LiveGeometryObserving)? = nil
       ) -> HelperCatalogAuthenticator {
         HelperCatalogAuthenticator(
@@ -727,6 +972,7 @@
           helperInstallerVersion: helperInstallerVersion,
           installerVersionPolicy: installerVersionPolicy,
           allowSealedCatalog: allowSealedCatalog,
+          allowRepairOperation: allowRepairOperation,
           now: { [now] in now },
           liveGeometryObserver: geometryObserver ?? StubGeometryObserver(geometry: liveGeometry)
         )
