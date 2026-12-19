@@ -155,6 +155,87 @@ def require_upstream_delta(delta: dict, patch: str, base_patch: str) -> None:
             raise ValueError("unpatched upstream delta digests differ: " + path)
 
 
+def load_runtime_macho_paths(engine_root: Path) -> set[str]:
+    macho_path = engine_root / "runtime-macho.json"
+    document = json.loads(macho_path.read_text(encoding="utf-8"))
+    files = document.get("files")
+    if not isinstance(files, dict) or not files:
+        raise ValueError("invalid runtime Mach-O inventory")
+    return set(files)
+
+
+def validate_exclude_member_paths(
+    paths: object,
+    *,
+    macho_paths: set[str] | frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    if not isinstance(paths, list):
+        raise ValueError("exclude_members must be a list of canonical relative paths")
+    seen: set[str] = set()
+    validated: list[str] = []
+    for raw in paths:
+        if not isinstance(raw, str) or not raw:
+            raise ValueError("invalid exclude_members path")
+        if (
+            raw.startswith("/")
+            or raw.endswith("/")
+            or "\\" in raw
+            or "\x00" in raw
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+        ):
+            raise ValueError(f"invalid exclude_members path: {raw!r}")
+        parts = raw.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise ValueError(f"non-canonical exclude_members path: {raw!r}")
+        if raw in seen:
+            raise ValueError(f"duplicate exclude_members path: {raw}")
+        if macho_paths is not None and raw in macho_paths:
+            raise ValueError(f"exclude_members cannot exclude native Mach-O: {raw}")
+        seen.add(raw)
+        validated.append(raw)
+    return tuple(validated)
+
+
+def require_exclude_members(
+    lock: dict,
+    *,
+    macho_paths: set[str] | frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    build = lock.get("incremental_build", {})
+    if not isinstance(build, dict):
+        raise ValueError("invalid incremental_build lock record")
+    if "exclude_members" not in build:
+        return ()
+    excluded = validate_exclude_member_paths(
+        build["exclude_members"], macho_paths=macho_paths
+    )
+    overlay_names: set[str] = set()
+    for item in lock.get("downstream_overlay", {}).get("files", []):
+        destination = item.get("destination", "")
+        if isinstance(destination, str) and destination:
+            overlay_names.add(destination)
+            if destination.startswith("src/"):
+                overlay_names.add(destination.removeprefix("src/"))
+    delta_names: set[str] = set()
+    for item in build.get("upstream_delta", {}).get("files", []):
+        path = item.get("path", "")
+        if isinstance(path, str) and path:
+            delta_names.add(path.removeprefix("src/"))
+    excluded_set = set(excluded)
+    overlay_conflict = sorted(excluded_set & overlay_names)
+    if overlay_conflict:
+        raise ValueError(
+            "exclude_members overlaps downstream_overlay: "
+            + ", ".join(overlay_conflict)
+        )
+    delta_conflict = sorted(excluded_set & delta_names)
+    if delta_conflict:
+        raise ValueError(
+            "exclude_members overlaps upstream_delta: " + ", ".join(delta_conflict)
+        )
+    return excluded
+
+
 def verify_upstream(engine_root: Path, lock: dict, checkout: Path) -> None:
     upstream = lock["upstream_installer"]
     expected_head = upstream["commit"]
@@ -253,6 +334,7 @@ def verify(engine_root: Path, checkout: Path) -> None:
         (engine_root / overlay["patch"]["path"]).read_text(encoding="utf-8"),
         (engine_root / base_patch["path"]).read_text(encoding="utf-8"),
     )
+    require_exclude_members(lock, macho_paths=load_runtime_macho_paths(engine_root))
 
 
 def main() -> None:

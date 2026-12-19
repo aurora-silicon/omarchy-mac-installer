@@ -66,12 +66,12 @@ codesign --verify --deep --strict "$APP"
 xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation Tests/BundleLookupCheck.m -o "$OUT/bundle-lookup-check"
 "$OUT/bundle-lookup-check" "$(cd "$APP" && pwd)"
 if [[ "$MODE" == "recovery" ]]; then
-  PYTHONPATH=../Engine/overlay/src python3 - "$APP" "$OUT/omarchy-recovery-app.json" <<'PY'
-import json
-from pathlib import Path
-import sys
-from omarchy_recovery import app_inventory
-Path(sys.argv[2]).write_text(json.dumps(app_inventory(Path(sys.argv[1])), sort_keys=True, indent=2) + "\n")
-PY
+  abs_app=$(cd -- "$APP" && pwd -P)
+  abs_out="$(cd -- "$OUT" && pwd -P)/omarchy-recovery-app.json"
+  if [[ -x "../.build/release/RecoveryAccountQualification" ]]; then
+    "../.build/release/RecoveryAccountQualification" --app-inventory "$abs_app" "$abs_out"
+  else
+    xcrun swift run --package-path .. RecoveryAccountQualification --app-inventory "$abs_app" "$abs_out"
+  fi
 fi
 printf 'Built %s\n' "$APP"
