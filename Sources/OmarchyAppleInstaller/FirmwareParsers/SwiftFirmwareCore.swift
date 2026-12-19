@@ -199,7 +199,7 @@
           if octetsRead == 1 && strictDERLength && nextByte == 0x80 {
             throw SwiftFirmwareCoreError.invalidASN1("non-minimal high-tag-number DER tag")
           }
-          if tagNumber > (UInt64.max >> 7) || octetsRead > 9 {
+          if tagNumber > (UInt64.max >> 7) || octetsRead > 10 {
             throw SwiftFirmwareCoreError.invalidASN1("DER tag number overflow")
           }
           tagNumber = (tagNumber << 7) | UInt64(nextByte & 0x7F)
@@ -2030,15 +2030,17 @@
           )
         }
         // Fail closed on non-empty outputDirectory to prevent stale/mixed artifacts!
-        let existingFD = openat(
-          parentFD, targetName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard existingFD >= 0 else {
-          throw SwiftFirmwareCoreError.ioFailed(
-            "cannot open existing output directory \(outputDirectory.path) (errno \(errno))"
-          )
-        }
-        let isEmpty = try Self.directoryIsEmpty(dirFD: existingFD)
-        close(existingFD)
+        let isEmpty: Bool = try {
+          let existingFD = openat(
+            parentFD, targetName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+          guard existingFD >= 0 else {
+            throw SwiftFirmwareCoreError.ioFailed(
+              "cannot open existing output directory \(outputDirectory.path) (errno \(errno))"
+            )
+          }
+          defer { close(existingFD) }
+          return try Self.directoryIsEmpty(dirFD: existingFD)
+        }()
         guard isEmpty else {
           throw SwiftFirmwareCoreError.ioFailed(
             "output directory is not empty (refusing to mix with stale artifacts): \(outputDirectory.path)"
@@ -2359,12 +2361,31 @@
       "etc": "private/etc",
     ]
 
+    static func validateSingleBasename(_ name: String) throws {
+      guard !name.isEmpty,
+        name != ".",
+        name != "..",
+        !name.contains("/"),
+        !name.contains("\\"),
+        !name.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F })
+      else {
+        throw SwiftFirmwareCoreError.invalidArchivePath(
+          "invalid single filename component: \(name)")
+      }
+      if SwiftArchivePathValidator.isForbiddenRootKeyBasename(name) {
+        throw SwiftFirmwareCoreError.invalidArchivePath(
+          "forbidden device-private root key filename: \(name)"
+        )
+      }
+    }
+
     static func readRegularFile(
       at url: URL,
       maxBytes: Int = defaultMaxFileBytes,
       reader: any SwiftFirmwareFileReading = defaultReader
     ) throws -> Data {
-      try reader.readRegularFile(at: url, maxBytes: maxBytes)
+      try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(url.path)
+      return try reader.readRegularFile(at: url, maxBytes: maxBytes)
     }
 
     static func readRegularFileAt(
@@ -2374,7 +2395,9 @@
       maxBytes: Int = defaultMaxFileBytes,
       reader: any SwiftFirmwareFileReading = defaultReader
     ) throws -> Data {
-      try reader.readRegularFile(
+      try validateSingleBasename(name)
+      try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(logicalPath)
+      return try reader.readRegularFile(
         inDirectoryFD: dirFD,
         name: name,
         logicalPath: logicalPath,
@@ -2386,6 +2409,7 @@
       at url: URL,
       maxBytes: Int = defaultMaxFileBytes
     ) throws -> Data {
+      try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(url.path)
       let (parentFD, leafName) = try openParentAndLeaf(for: url, createMissingParents: false)
       defer { close(parentFD) }
       return try readRegularFileAtDirect(
@@ -2402,6 +2426,8 @@
       logicalPath: String,
       maxBytes: Int = defaultMaxFileBytes
     ) throws -> Data {
+      try validateSingleBasename(name)
+      try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(logicalPath)
       let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
       guard fd >= 0 else {
         throw SwiftFirmwareCoreError.ioFailed("cannot openat \(logicalPath) (errno \(errno))")
@@ -2556,6 +2582,7 @@
     }
 
     static func openConfinedDirectory(at url: URL) throws -> Int32 {
+      try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(url.path)
       let parts = try validatedAbsoluteComponents(of: url)
       guard
         let dirFD = try openDirectoryChain(
@@ -2576,6 +2603,7 @@
     /// `fstatat(..., AT_SYMLINK_NOFOLLOW)`. Returns `nil` only when an ancestor or leaf is absent
     /// (`ENOENT`), while still throwing on symlink ancestors or non-directory ancestors.
     static func statConfinedLeaf(at url: URL) throws -> stat? {
+      try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(url.path)
       let parts = try validatedAbsoluteComponents(of: url)
       guard let leafName = parts.last, !leafName.isEmpty else {
         throw SwiftFirmwareCoreError.invalidArchivePath("missing leaf component in \(url.path)")
@@ -2640,6 +2668,8 @@
     }
 
     static func openConfinedSubdir(dirFD: Int32, name: String, label: String) throws -> Int32 {
+      try validateSingleBasename(name)
+      try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(label)
       let fd = openat(dirFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
       guard fd >= 0 else {
         throw SwiftFirmwareCoreError.ioFailed("cannot openat subdir \(label) (errno \(errno))")
@@ -2692,6 +2722,7 @@
       maxEntries: Int = 50_000,
       maxDepth: Int = 32
     ) throws {
+      try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(root.path)
       let (parentFD, leafName) = try openParentAndLeaf(for: root, createMissingParents: false)
       defer { close(parentFD) }
 
@@ -2721,6 +2752,10 @@
         }
         let entries = try listDirectoryEntries(dirFD: dirFD, label: pathLabel)
         for name in entries {
+          // Never inspect, fstatat, or recurse into reserved device-private MSRk-* entries.
+          if SwiftArchivePathValidator.isForbiddenRootKeyBasename(name) {
+            continue
+          }
           visited += 1
           guard visited <= maxEntries else {
             throw SwiftFirmwareCoreError.outputLimitExceeded(maxEntries)

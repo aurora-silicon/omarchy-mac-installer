@@ -302,8 +302,9 @@
       XCTAssertEqual(
         try ASN1DERDecoder.decodeBitString(in: seq, element: kids[10]), Data([0x0A]))
 
-      // P2: Numeric base-128 high-tag DER encoder round-trip across boundary tag numbers
-      for tagNum: UInt64 in [0, 30, 31, 127, 128, 0x3FFF, 0x1234_5678] {
+      // P2: Numeric base-128 high-tag DER encoder round-trip across boundary tag numbers (including 10-septet UInt64!)
+      for tagNum: UInt64 in [0, 30, 31, 127, 128, 0x3FFF, 0x1234_5678, UInt64(1) << 63, UInt64.max]
+      {
         let encoded = ASN1DEREncoder.encode(
           tagClass: .private,
           isConstructed: true,
@@ -339,7 +340,10 @@
         Data([0x04, 0x82, 0x00, 0x80] + [UInt8](repeating: 0, count: 128)),  // leading zero length
         Data([0xDF, 0x80, 0x20, 0x00]),  // non-minimal leading 0x80 in high tag
         Data([0xDF, 0x1E, 0x00]),  // high-tag form for tag < 31
-        Data([0xDF, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x01, 0x00]),  // overflow
+        // 10-septet UInt64 overflow (2^64)
+        Data([0xDF, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00]),
+        // 11-septet overflow
+        Data([0xDF, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x01, 0x00]),
       ]
       for bad in malformedCases {
         XCTAssertThrowsError(try ASN1DERDecoder.decodeElement(in: bad, at: 0))
@@ -571,44 +575,93 @@
         try SwiftBoundedFileReader.openConfinedDirectory(at: URL(fileURLWithPath: "/tmp"))
       )
 
-      // Injected failure AFTER staging all 5 files leaves ZERO leftover .staging-* dirs or partial outputs (F2)!
+      // Injected failure AFTER staging all 5 files (including optional ASMedia) leaves ZERO
+      // leftover .staging-* dirs or partial outputs (F2 + P2)!
+      var b2WithAsmedia = b2
+      try b2WithAsmedia.addFile(
+        name: SwiftASMediaExtractor.firmwareName,
+        file: SwiftFirmwareFile(
+          name: SwiftASMediaExtractor.firmwareName,
+          data: Data(repeating: 0xAA, count: 64)
+        )
+      )
+      let expectedInjectedError = SwiftFirmwareCoreError.ioFailed("injected post-staging failure")
       let postStageAbsentOut = tmp.appendingPathComponent("post-stage-absent", isDirectory: true)
+      var absentHookInvoked = false
       XCTAssertThrowsError(
-        try b2.writeOutputContract(
+        try b2WithAsmedia.writeOutputContract(
           to: postStageAbsentOut,
           fallbackEntries: [
             SwiftFallbackArchiveEntry(path: "firmware/b.txt", data: Data("b".utf8))
           ],
           beforePublish: { stagingFD in
-            // Verify staging dir is populated right before simulated failure.
+            absentHookInvoked = true
+            // Verify staging dir is populated (including optional ASMedia) right before simulated failure.
             var vst = stat()
             XCTAssertEqual(fstatat(stagingFD, "vendorfw", &vst, AT_SYMLINK_NOFOLLOW), 0)
-            throw SwiftFirmwareCoreError.ioFailed("injected post-staging failure")
+            XCTAssertEqual(fstatat(stagingFD, "asahi", &vst, AT_SYMLINK_NOFOLLOW), 0)
+            XCTAssertEqual(
+              fstatat(
+                stagingFD, "vendorfw/u-boot/asmedia/asm2214a-apple.bin", &vst, AT_SYMLINK_NOFOLLOW),
+              0
+            )
+            throw expectedInjectedError
           }
         )
-      )
+      ) { error in
+        XCTAssertEqual(error as? SwiftFirmwareCoreError, expectedInjectedError)
+      }
+      XCTAssertTrue(absentHookInvoked)
       XCTAssertFalse(FileManager.default.fileExists(atPath: postStageAbsentOut.path))
 
       // Same injected post-staging failure on an existing empty dir leaves it completely empty!
       let postStageEmptyOut = tmp.appendingPathComponent("post-stage-empty", isDirectory: true)
       try FileManager.default.createDirectory(
         at: postStageEmptyOut, withIntermediateDirectories: true)
+      var emptyHookInvoked = false
       XCTAssertThrowsError(
-        try b2.writeOutputContract(
+        try b2WithAsmedia.writeOutputContract(
           to: postStageEmptyOut,
           fallbackEntries: [
             SwiftFallbackArchiveEntry(path: "firmware/b.txt", data: Data("b".utf8))
           ],
-          beforePublish: { _ in
-            throw SwiftFirmwareCoreError.ioFailed("injected post-staging failure")
+          beforePublish: { stagingFD in
+            emptyHookInvoked = true
+            var vst = stat()
+            XCTAssertEqual(
+              fstatat(
+                stagingFD, "vendorfw/u-boot/asmedia/asm2214a-apple.bin", &vst, AT_SYMLINK_NOFOLLOW),
+              0
+            )
+            throw expectedInjectedError
           }
         )
-      )
+      ) { error in
+        XCTAssertEqual(error as? SwiftFirmwareCoreError, expectedInjectedError)
+      }
+      XCTAssertTrue(emptyHookInvoked)
       XCTAssertEqual(
         try FileManager.default.contentsOfDirectory(atPath: postStageEmptyOut.path), [])
 
       let parentContents = try FileManager.default.contentsOfDirectory(atPath: tmp.path)
       XCTAssertFalse(parentContents.contains(where: { $0.contains(".staging-") }))
+
+      // P2: Public SwiftConfinedFileReader.readRegularFile(inDirectoryFD:name:) rejects non-single basenames & MSRk-*
+      let tmpFD = try SwiftBoundedFileReader.openConfinedDirectory(at: tmp)
+      defer { close(tmpFD) }
+      let directReader = SwiftConfinedFileReader()
+      for badLeaf in ["", ".", "..", "sub/file", "sub\\file", "bad\nname", "MSRk-0001"] {
+        XCTAssertThrowsError(
+          try directReader.readRegularFile(
+            inDirectoryFD: tmpFD,
+            name: badLeaf,
+            logicalPath: "\(tmp.path)/\(badLeaf)"
+          )
+        )
+      }
+      let directMSRk = tmp.appendingPathComponent("MSRk-direct")
+      try Data("forbidden".utf8).write(to: directMSRk)
+      XCTAssertThrowsError(try directReader.readRegularFile(at: directMSRk))
 
       // Vendorfw manifest path validator rejects whitespace, control characters, and MSRk-* (P2 & F3/S3)
       var b3 = SwiftFirmwareArchiveBuilder()
@@ -692,6 +745,23 @@
       byteBomb += "</array></dict>"
       XCTAssertThrowsError(
         try SwiftMultitouchFirmwareParser.parsePlistXML(Data(byteBomb.utf8))
+      ) { error in
+        guard case .multitouchError(let msg) = error as? SwiftPeripheralParserError else {
+          XCTFail("Expected multitouchError, got \(error)")
+          return
+        }
+        XCTAssertTrue(msg.contains("byte budget"))
+      }
+
+      // F9: Attribute-amplification XML IDREF bomb (tiny leaf text, huge 64 KiB attribute x 2,000 refs)!
+      var attrBomb =
+        "<dict><key>a</key><string ID=\"a0\" bloat=\"\(chunk64K)\">x</string><key>refs</key><array>"
+      for _ in 0..<2000 {
+        attrBomb += "<string IDREF=\"a0\"/>"
+      }
+      attrBomb += "</array></dict>"
+      XCTAssertThrowsError(
+        try SwiftMultitouchFirmwareParser.parsePlistXML(Data(attrBomb.utf8))
       ) { error in
         guard case .multitouchError(let msg) = error as? SwiftPeripheralParserError else {
           XCTFail("Expected multitouchError, got \(error)")
@@ -914,10 +984,13 @@
         fsclRes.outputs.manifestLines.contains(where: { $0.contains("apple/mesacal-j700.bin") }))
 
       // 4. Runtime ZERO MSRk-* open audit via RecordingFileReader with MSRk decoys planted in
-      //    EVERY recursively traversed directory (wifi, bluetooth, fud_firmware, factory)! (F3/S3!)
+      //    EVERY recursively traversed directory (wifi, bluetooth, fud_firmware, factory, plus MSRk-* subdir)! (F3/S3!)
+      let msrkSubdir = fixture.recFw.appendingPathComponent("wifi/MSRk-nested", isDirectory: true)
+      try FileManager.default.createDirectory(at: msrkSubdir, withIntermediateDirectories: true)
       for decoyPath in [
         fixture.recFw.appendingPathComponent("wifi/MSRk-0001"),
         fixture.recFw.appendingPathComponent("wifi/C-4388__s-C2/MSRk-0002"),
+        msrkSubdir.appendingPathComponent("secret.bin"),
         fixture.recFw.appendingPathComponent("bluetooth/MSRk-0003"),
         fixture.fudDir.appendingPathComponent("MSRk-0004"),
         fixture.fudDir.appendingPathComponent("j700/MSRk-0005"),
@@ -947,6 +1020,54 @@
         neoFallbackMembers.contains(where: {
           ($0["name"] as? String ?? "").lowercased().contains("msrk")
         })
+      )
+
+      // 4b. Explicit reserved-name kernelcachePath & neoISCContainerPath (and direct collectors)
+      //     MUST fail closed BEFORE any file-reader dispatch -> ZERO recorded reads! (F3/S3!)
+      let reservedKernel = tmp.appendingPathComponent("MSRk-kernelcache")
+      let reservedISC = tmp.appendingPathComponent("MSRk-isc.bin")
+      try Data("FORBIDDEN_KERNEL".utf8).write(to: reservedKernel)
+      try Data("FORBIDDEN_ISC".utf8).write(to: reservedISC)
+
+      recorder.reset()
+      XCTAssertThrowsError(
+        try NativeSwiftOfflineFirmwareParser(fileReader: recorder).parse(
+          input: SwiftOfflineFirmwareInputDescriptor(
+            deviceClass: "j314sap",
+            recoveryFirmwareDirectory: fixture.recFw,
+            kernelcachePath: reservedKernel,
+            wlanAcquisition: .verifiedEmpty
+          ),
+          outputDirectory: tmp.appendingPathComponent("msrk-kernel-out", isDirectory: true)
+        )
+      )
+      XCTAssertTrue(
+        recorder.openedPaths.isEmpty,
+        "Explicit MSRk-* kernelcachePath must never dispatch reader; got \(recorder.openedPaths)"
+      )
+
+      recorder.reset()
+      XCTAssertThrowsError(
+        try NativeSwiftOfflineFirmwareParser(fileReader: recorder).parse(
+          input: fixture.descriptor(required: [], iscOverride: reservedISC),
+          outputDirectory: tmp.appendingPathComponent("msrk-isc-out", isDirectory: true)
+        )
+      )
+      XCTAssertTrue(
+        recorder.openedPaths.isEmpty,
+        "Explicit MSRk-* neoISCContainerPath must never dispatch reader; got \(recorder.openedPaths)"
+      )
+
+      recorder.reset()
+      XCTAssertThrowsError(
+        try SwiftKernelFirmwareParser.collect(from: reservedKernel, reader: recorder))
+      XCTAssertThrowsError(
+        try SwiftMesaFirmwareParser.collect(
+          iscContainerFile: reservedISC, factoryDirectory: fixture.factoryDir, reader: recorder)
+      )
+      XCTAssertTrue(
+        recorder.openedPaths.isEmpty,
+        "Direct collectors must never dispatch reader on MSRk-* paths; got \(recorder.openedPaths)"
       )
 
       // 5. Non-Neo with explicit empty factoryDataDirectory (containing only MSRk decoy)
@@ -2304,8 +2425,10 @@
           ]
         )
 
-        // Required-vs-optional Neo peripheral failure & warning parity vs Python (S2 #5)!
-        let parser = NativeSwiftOfflineFirmwareParser()
+        // Required-vs-optional Neo peripheral orchestration parity against REAL
+        // omarchy_asahi._collect_neo_radios and _collect_neo_touch_id! (S2 #5)
+        let auditRecorder = RecordingFileReader()
+        let parser = NativeSwiftOfflineFirmwareParser(fileReader: auditRecorder)
         let brokenPolicyRoot = try makeTempDirectory("neo-broken-policy")
         _ = try populateSyntheticNeoRadioRoot(at: brokenPolicyRoot)
         try Data("BROKEN VERSION\n".utf8).write(
@@ -2313,38 +2436,55 @@
             "\(SwiftMT7932FirmwareParser.izubaSubpath)/\(SwiftMT7932PolicyCompiler.powerName)"
           )
         )
+        let optPolicyOut = tmp.appendingPathComponent("neo-opt-policy", isDirectory: true)
         let resOptPolicy = try parser.parse(
           input: fixture.descriptor(required: [], radioRootOverride: brokenPolicyRoot),
-          outputDirectory: tmp.appendingPathComponent("neo-opt-policy", isDirectory: true)
+          outputDirectory: optPolicyOut
         )
         XCTAssertEqual(resOptPolicy.warnings.map(\.code), [.neoWiFiPolicyOptionalUnavailable])
-        XCTAssertTrue(
-          resOptPolicy.outputs.manifestLines.contains(where: {
-            $0.contains("mediatek/j700-mt7932-bdaddr.bin")
-          })
-        )
         XCTAssertThrowsError(
           try parser.parse(
             input: fixture.descriptor(required: [.radio], radioRootOverride: brokenPolicyRoot),
             outputDirectory: tmp.appendingPathComponent("neo-req-policy", isDirectory: true)
           )
-        )
+        ) { error in
+          guard case .neoRadioFirmwareFailed = error as? NativeSwiftOfflineFirmwareError else {
+            XCTFail("Expected neoRadioFirmwareFailed, got \(error)")
+            return
+          }
+        }
 
         let emptyISC = try makeTempDirectory("neo-empty-isc").appendingPathComponent("isc.bin")
         try Data(count: 4096).write(to: emptyISC)
+        auditRecorder.reset()
+        let optTouchOut = tmp.appendingPathComponent("neo-opt-touch", isDirectory: true)
         let resOptTouch = try parser.parse(
           input: fixture.descriptor(required: [], iscOverride: emptyISC),
-          outputDirectory: tmp.appendingPathComponent("neo-opt-touch", isDirectory: true)
+          outputDirectory: optTouchOut
         )
         XCTAssertEqual(resOptTouch.warnings.map(\.code), [.neoTouchIDOptionalUnavailable])
+        XCTAssertFalse(
+          resOptTouch.outputs.manifestLines.contains(where: {
+            $0.contains("apple/mesacal-j700.bin")
+          })
+        )
+        XCTAssertEqual(
+          auditRecorder.openedPaths.filter { $0 == emptyISC.path }.count, 1,
+          "Swift Touch ID collector should attempt one ISC read when spi2 is present"
+        )
         XCTAssertThrowsError(
           try parser.parse(
             input: fixture.descriptor(required: [.touchID], iscOverride: emptyISC),
             outputDirectory: tmp.appendingPathComponent("neo-req-touch", isDirectory: true)
           )
-        )
+        ) { error in
+          guard case .neoTouchIDFailed = error as? NativeSwiftOfflineFirmwareError else {
+            XCTFail("Expected neoTouchIDFailed, got \(error)")
+            return
+          }
+        }
 
-        // Neo without built-in spi2 sensor skips Touch ID cleanly even when required
+        // Neo without built-in spi2 sensor skips Touch ID cleanly even when required (0 ISC reads!)
         let noSpi2 = try PropertyListSerialization.data(
           fromPropertyList: [
             [
@@ -2355,66 +2495,254 @@
           format: .xml,
           options: 0
         )
+        let armIOPath = tmp.appendingPathComponent("with-spi2.plist")
+        try fixture.armIOPlist.write(to: armIOPath)
         let noSpi2Path = tmp.appendingPathComponent("no-spi2.plist")
         try noSpi2.write(to: noSpi2Path)
+        auditRecorder.reset()
+        let noSpi2Out = tmp.appendingPathComponent("neo-no-spi2", isDirectory: true)
         let resNoSpi2 = try parser.parse(
           input: fixture.descriptor(
             required: [.touchID], iscOverride: emptyISC, armIOOverride: noSpi2),
-          outputDirectory: tmp.appendingPathComponent("neo-no-spi2", isDirectory: true)
+          outputDirectory: noSpi2Out
         )
         XCTAssertTrue(resNoSpi2.warnings.isEmpty)
+        XCTAssertFalse(
+          resNoSpi2.outputs.manifestLines.contains(where: {
+            $0.contains("apple/mesacal-j700.bin")
+          })
+        )
+        XCTAssertEqual(
+          auditRecorder.openedPaths.filter { $0 == emptyISC.path }.count, 0,
+          "Swift Touch ID collector must never read ISC when spi2 is absent"
+        )
 
-        // Cross-check Python omarchy_mt7932 + omarchy_mesa failure & spi2-skip parity directly!
+        // Direct differential parity against real omarchy_asahi._collect_neo_radios & _collect_neo_touch_id!
         let pyNeoParityScript = """
-          import json, plistlib, sys, types
+          import hashlib, json, logging, plistlib, sys, types
           from pathlib import Path
-          import omarchy_mt7932, omarchy_mt7932_policy, omarchy_mesa
+          import omarchy_asahi, omarchy_mt7932, omarchy_mt7932_policy, omarchy_mesa
 
-          broken_root = sys.argv[1]
-          chosen = plistlib.loads(Path(sys.argv[2]).read_bytes())
+          valid_root = sys.argv[1]
+          broken_root = sys.argv[2]
+          chosen = plistlib.loads(Path(sys.argv[3]).read_bytes())
           if isinstance(chosen, list):
               chosen = chosen[0]
-          empty_isc = sys.argv[3]
-          factory_dir = sys.argv[4]
-          no_spi2_plist = Path(sys.argv[5]).read_bytes()
+          valid_isc = sys.argv[4]
+          empty_isc = sys.argv[5]
+          factory_dir = sys.argv[6]
+          with_spi2_plist = Path(sys.argv[7]).read_bytes()
+          no_spi2_plist = Path(sys.argv[8]).read_bytes()
 
-          base_ok = "mediatek/j700-mt7932-bdaddr.bin" in omarchy_mt7932.collect(broken_root, chosen=chosen, policy=False)
-          policy_failed = False
-          try:
-              omarchy_mt7932_policy.derive(
+          class FakePkg:
+              def __init__(self):
+                  self.files = {}
+              def add_file(self, name, fw):
+                  self.files[name] = hashlib.sha256(fw.data).hexdigest()
+
+          class FakeDutil:
+              disk_parts = {"disk0": {"Partitions": [{"Content": "Apple_APFS_ISC", "DeviceIdentifier": "disk0s1"}]}}
+              def find_system_disk(self):
+                  return "disk0"
+
+          class WarningCapture(logging.Handler):
+              def __init__(self):
+                  super().__init__(logging.WARNING)
+                  self.messages = []
+              def emit(self, record):
+                  self.messages.append(record.getMessage())
+
+          installer = types.SimpleNamespace(
+              sysinfo=types.SimpleNamespace(device_class="j700ap"),
+              dutil=FakeDutil(),
+          )
+
+          def run_with_warnings(fn):
+              handler = WarningCapture()
+              root_logger = logging.getLogger()
+              root_logger.addHandler(handler)
+              exc_type = None
+              try:
+                  fn()
+              except Exception as err:
+                  exc_type = type(err).__name__
+              finally:
+                  root_logger.removeHandler(handler)
+              return exc_type, handler.messages
+
+          # 1. Optional policy failure -> keeps 11 base files + warning
+          pkg_opt_pol = FakePkg()
+          exc_opt_pol, warn_opt_pol = run_with_warnings(lambda: omarchy_asahi._collect_neo_radios(
+              installer, pkg_opt_pol,
+              collect=lambda: omarchy_mt7932.collect(broken_root, chosen=chosen, policy=False),
+              policy=lambda: omarchy_mt7932_policy.derive(
                   omarchy_mt7932_policy.read_tables(broken_root + "/" + omarchy_mt7932.IZUBA),
                   pins=None, input_pins=None, inventory_pin=None,
-              )
-          except Exception:
-              policy_failed = True
-          mesa_failed = False
-          try:
-              omarchy_mesa.collect(empty_isc, factory=factory_dir)
-          except Exception:
-              mesa_failed = True
-          has_spi2 = omarchy_mesa.has_builtin_sensor(
-              run=lambda *args, **kwargs: types.SimpleNamespace(stdout=no_spi2_plist)
-          )
+              ),
+              required=False,
+          ))
+
+          # 2. Required policy failure -> raises AsahiAdapterError, 0 files
+          pkg_req_pol = FakePkg()
+          exc_req_pol, warn_req_pol = run_with_warnings(lambda: omarchy_asahi._collect_neo_radios(
+              installer, pkg_req_pol,
+              collect=lambda: omarchy_mt7932.collect(broken_root, chosen=chosen, policy=False),
+              policy=lambda: omarchy_mt7932_policy.derive(
+                  omarchy_mt7932_policy.read_tables(broken_root + "/" + omarchy_mt7932.IZUBA),
+                  pins=None, input_pins=None, inventory_pin=None,
+              ),
+              required=True,
+          ))
+
+          # 3. Optional Touch ID failure -> warning, 0 files, 1 collect call
+          pkg_opt_tid = FakePkg()
+          opt_tid_calls = []
+          exc_opt_tid, warn_opt_tid = run_with_warnings(lambda: omarchy_asahi._collect_neo_touch_id(
+              installer, pkg_opt_tid,
+              collect=lambda _dev, **kw: (opt_tid_calls.append(_dev), omarchy_mesa.collect(empty_isc, factory=factory_dir, **kw))[1],
+              sensor_present=lambda: omarchy_mesa.has_builtin_sensor(run=lambda *a, **k: types.SimpleNamespace(stdout=with_spi2_plist)),
+              required=False,
+          ))
+
+          # 4. Required Touch ID failure -> raises AsahiAdapterError, 1 collect call
+          pkg_req_tid = FakePkg()
+          req_tid_calls = []
+          exc_req_tid, warn_req_tid = run_with_warnings(lambda: omarchy_asahi._collect_neo_touch_id(
+              installer, pkg_req_tid,
+              collect=lambda _dev, **kw: (req_tid_calls.append(_dev), omarchy_mesa.collect(empty_isc, factory=factory_dir, **kw))[1],
+              sensor_present=lambda: omarchy_mesa.has_builtin_sensor(run=lambda *a, **k: types.SimpleNamespace(stdout=with_spi2_plist)),
+              required=True,
+          ))
+
+          # 5. Missing SPI2 even when required -> 0 warnings, 0 files, 0 collect calls
+          pkg_no_spi2 = FakePkg()
+          no_spi2_calls = []
+          exc_no_spi2, warn_no_spi2 = run_with_warnings(lambda: omarchy_asahi._collect_neo_touch_id(
+              installer, pkg_no_spi2,
+              collect=lambda _dev, **kw: (no_spi2_calls.append(_dev), omarchy_mesa.collect(empty_isc, factory=factory_dir, **kw))[1],
+              sensor_present=lambda: omarchy_mesa.has_builtin_sensor(run=lambda *a, **k: types.SimpleNamespace(stdout=no_spi2_plist)),
+              required=True,
+          ))
+
+          # 6. Valid Neo (required=True) -> 15 radio files + 1 Touch ID file, 0 root_key calls
+          pkg_valid_radio = FakePkg()
+          exc_valid_radio, warn_valid_radio = run_with_warnings(lambda: omarchy_asahi._collect_neo_radios(
+              installer, pkg_valid_radio,
+              collect=lambda: omarchy_mt7932.collect(valid_root, chosen=chosen, policy=False),
+              policy=lambda: omarchy_mt7932_policy.derive(
+                  omarchy_mt7932_policy.read_tables(valid_root + "/" + omarchy_mt7932.IZUBA),
+                  pins=None, input_pins=None, inventory_pin=None,
+              ),
+              required=True,
+          ))
+          pkg_valid_tid = FakePkg()
+          valid_tid_calls = []
+          root_key_calls = []
+          exc_valid_tid, warn_valid_tid = run_with_warnings(lambda: omarchy_asahi._collect_neo_touch_id(
+              installer, pkg_valid_tid,
+              collect=lambda _dev, **kw: (valid_tid_calls.append(_dev), omarchy_mesa.collect(valid_isc, factory=factory_dir, **kw))[1],
+              sensor_present=lambda: omarchy_mesa.has_builtin_sensor(run=lambda *a, **k: types.SimpleNamespace(stdout=with_spi2_plist)),
+              factory_root_key=lambda: root_key_calls.append(1),
+              required=True,
+          ))
+
           print(json.dumps({
-              "base_ok": base_ok,
-              "policy_failed": policy_failed,
-              "mesa_failed": mesa_failed,
-              "has_spi2": has_spi2,
+              "opt_pol": {"exc": exc_opt_pol, "warnings": len(warn_opt_pol), "files": pkg_opt_pol.files},
+              "req_pol": {"exc": exc_req_pol, "warnings": len(warn_req_pol), "files": pkg_req_pol.files},
+              "opt_tid": {"exc": exc_opt_tid, "warnings": len(warn_opt_tid), "files": pkg_opt_tid.files, "calls": len(opt_tid_calls)},
+              "req_tid": {"exc": exc_req_tid, "warnings": len(warn_req_tid), "files": pkg_req_tid.files, "calls": len(req_tid_calls)},
+              "no_spi2": {"exc": exc_no_spi2, "warnings": len(warn_no_spi2), "files": pkg_no_spi2.files, "calls": len(no_spi2_calls)},
+              "valid_radio": {"exc": exc_valid_radio, "warnings": len(warn_valid_radio), "files": pkg_valid_radio.files},
+              "valid_tid": {"exc": exc_valid_tid, "warnings": len(warn_valid_tid), "files": pkg_valid_tid.files, "calls": len(valid_tid_calls), "root_key_calls": len(root_key_calls)},
           }))
           """
         let pyNeoRules = try XCTUnwrap(
           try runPythonJSON(
             code: pyNeoParityScript,
             arguments: [
-              brokenPolicyRoot.path, chosenPlistPath.path, emptyISC.path,
-              fixture.factoryDir.path, noSpi2Path.path,
-            ]
-          ) as? [String: Bool]
+              fixture.radioRoot.path, brokenPolicyRoot.path, chosenPlistPath.path,
+              fixture.iscFile.path, emptyISC.path, fixture.factoryDir.path,
+              armIOPath.path, noSpi2Path.path,
+            ],
+            pythonPaths: [engine28]
+          ) as? [String: [String: Any]]
         )
-        XCTAssertEqual(pyNeoRules["base_ok"], true)
-        XCTAssertEqual(pyNeoRules["policy_failed"], true)
-        XCTAssertEqual(pyNeoRules["mesa_failed"], true)
-        XCTAssertEqual(pyNeoRules["has_spi2"], false)
+
+        func manifestHashMap(for manifestLines: [String], prefix: String) -> [String: String] {
+          var all: [String: String] = [:]
+          for line in manifestLines {
+            let parts = line.split(separator: " ")
+            if parts.count == 4, parts[0] == "FILE", parts[2] == "SHA256" {
+              all[String(parts[1])] = String(parts[3])
+            } else if parts.count == 3, parts[0] == "LINK", let targetHash = all[String(parts[2])] {
+              all[String(parts[1])] = targetHash
+            }
+          }
+          return all.filter { $0.key.hasPrefix(prefix) }
+        }
+
+        // 1. Optional policy failure parity: exact 11 base radio files + warning, zero policy files
+        let pyOptPol = try XCTUnwrap(pyNeoRules["opt_pol"])
+        XCTAssertTrue(pyOptPol["exc"] is NSNull)
+        XCTAssertEqual(pyOptPol["warnings"] as? Int, 1)
+        let pyOptPolFiles = try XCTUnwrap(pyOptPol["files"] as? [String: String])
+        XCTAssertEqual(pyOptPolFiles.count, 11)
+        XCTAssertEqual(
+          manifestHashMap(for: resOptPolicy.outputs.manifestLines, prefix: "mediatek/"),
+          pyOptPolFiles
+        )
+
+        // 2. Required policy failure parity: AsahiAdapterError, 0 files
+        let pyReqPol = try XCTUnwrap(pyNeoRules["req_pol"])
+        XCTAssertEqual(pyReqPol["exc"] as? String, "AsahiAdapterError")
+        XCTAssertEqual((pyReqPol["files"] as? [String: String])?.count, 0)
+
+        // 3. Optional Touch ID failure parity: 1 warning, 0 files, 1 collect call
+        let pyOptTid = try XCTUnwrap(pyNeoRules["opt_tid"])
+        XCTAssertTrue(pyOptTid["exc"] is NSNull)
+        XCTAssertEqual(pyOptTid["warnings"] as? Int, 1)
+        XCTAssertEqual((pyOptTid["files"] as? [String: String])?.count, 0)
+        XCTAssertEqual(pyOptTid["calls"] as? Int, 1)
+
+        // 4. Required Touch ID failure parity: AsahiAdapterError, 1 collect call
+        let pyReqTid = try XCTUnwrap(pyNeoRules["req_tid"])
+        XCTAssertEqual(pyReqTid["exc"] as? String, "AsahiAdapterError")
+        XCTAssertEqual((pyReqTid["files"] as? [String: String])?.count, 0)
+        XCTAssertEqual(pyReqTid["calls"] as? Int, 1)
+
+        // 5. Missing SPI2 skip parity: 0 warnings, 0 files, 0 collect calls
+        let pyNoSpi2 = try XCTUnwrap(pyNeoRules["no_spi2"])
+        XCTAssertTrue(pyNoSpi2["exc"] is NSNull)
+        XCTAssertEqual(pyNoSpi2["warnings"] as? Int, 0)
+        XCTAssertEqual((pyNoSpi2["files"] as? [String: String])?.count, 0)
+        XCTAssertEqual(pyNoSpi2["calls"] as? Int, 0)
+
+        // 6. Valid Neo parity: exact 11 base + 8 policy = 19 radio files + 1 Touch ID file, 0 root_key calls!
+        let pyValidRadio = try XCTUnwrap(pyNeoRules["valid_radio"])
+        XCTAssertTrue(pyValidRadio["exc"] is NSNull)
+        XCTAssertEqual(pyValidRadio["warnings"] as? Int, 0)
+        let pyValidRadioFiles = try XCTUnwrap(pyValidRadio["files"] as? [String: String])
+        XCTAssertEqual(pyValidRadioFiles.count, 19)
+        let validNeoOut = tmp.appendingPathComponent("neo-valid-orchestration", isDirectory: true)
+        let resValidNeo = try parser.parse(
+          input: fixture.descriptor(required: [.radio, .touchID]),
+          outputDirectory: validNeoOut
+        )
+        XCTAssertTrue(resValidNeo.warnings.isEmpty)
+        XCTAssertEqual(
+          manifestHashMap(for: resValidNeo.outputs.manifestLines, prefix: "mediatek/"),
+          pyValidRadioFiles
+        )
+        let pyValidTid = try XCTUnwrap(pyNeoRules["valid_tid"])
+        XCTAssertTrue(pyValidTid["exc"] is NSNull)
+        XCTAssertEqual(pyValidTid["warnings"] as? Int, 0)
+        XCTAssertEqual(pyValidTid["calls"] as? Int, 1)
+        XCTAssertEqual(pyValidTid["root_key_calls"] as? Int, 0)
+        let pyValidTidFiles = try XCTUnwrap(pyValidTid["files"] as? [String: String])
+        XCTAssertEqual(
+          manifestHashMap(for: resValidNeo.outputs.manifestLines, prefix: "apple/mesacal-"),
+          pyValidTidFiles
+        )
 
         // Unconditional symlink rejection on input tree
         let symlinkedFactory = try makeTempDirectory("neo-symlink-factory")

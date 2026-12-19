@@ -553,7 +553,7 @@
         )
       }
 
-      // Unconditionally enforce symlink-free invariant on every filesystem input.
+      // Unconditionally enforce MSRk-* exclusion and symlink-free invariant on every filesystem input.
       let requiredDirs: [URL] = [input.recoveryFirmwareDirectory]
       let optionalPaths: [URL?] = [
         input.installedSystemWiFiDirectory,
@@ -566,19 +566,21 @@
       ]
       for url in requiredDirs {
         do {
+          try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(url.path)
           try SwiftBoundedFileReader.ensureNoSymlinks(in: url)
         } catch {
           throw NativeSwiftOfflineFirmwareError.invalidInputDescriptor(
-            "symlink-free check failed for \(url.path): \(error)"
+            "input path check failed for \(url.path): \(error)"
           )
         }
       }
       for case let url? in optionalPaths {
         do {
+          try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(url.path)
           try SwiftBoundedFileReader.ensureNoSymlinks(in: url)
         } catch {
           throw NativeSwiftOfflineFirmwareError.invalidInputDescriptor(
-            "symlink-free check failed for \(url.path): \(error)"
+            "input path check failed for \(url.path): \(error)"
           )
         }
       }

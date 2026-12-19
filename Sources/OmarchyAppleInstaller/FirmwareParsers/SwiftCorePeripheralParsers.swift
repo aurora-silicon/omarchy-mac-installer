@@ -1728,16 +1728,25 @@
           )
         }
 
-        let copy = XMLElement(name: element.name ?? "")
+        // Strip XML attributes on reconstructed nodes (only original nodes carry ID/IDREF) AND
+        // charge element name + attribute UTF-8 bytes into subtreeBytes so IDREF attribute
+        // amplification bombs are both stripped and deterministically rejected before copying.
+        let elementName = element.name ?? ""
+        let copy = XMLElement(name: elementName)
+        var ownMetaBytes = elementName.utf8.count
         if let attrs = element.attributes {
           for attr in attrs {
-            if let attrCopy = attr.copy() as? XMLNode {
-              copy.addAttribute(attrCopy)
-            }
+            ownMetaBytes += (attr.name?.utf8.count ?? 0) + (attr.stringValue?.utf8.count ?? 0)
           }
         }
+        guard ownMetaBytes <= maxExpandedPayloadBytes - totalExpandedBytes else {
+          throw SwiftPeripheralParserError.multitouchError(
+            "multitouch XML metadata exceeds byte budget (\(maxExpandedPayloadBytes))"
+          )
+        }
+        totalExpandedBytes += ownMetaBytes
         var subtreeNodes = 1
-        var subtreeBytes = 0
+        var subtreeBytes = ownMetaBytes
         let childElements = element.children?.compactMap { $0 as? XMLElement } ?? []
         if childElements.isEmpty {
           let text = element.stringValue ?? ""
@@ -1748,7 +1757,7 @@
             )
           }
           totalExpandedBytes += textBytes
-          subtreeBytes = textBytes
+          subtreeBytes += textBytes
           copy.stringValue = text
         } else {
           for child in childElements {
