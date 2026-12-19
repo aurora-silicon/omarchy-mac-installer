@@ -398,7 +398,7 @@
       let stream = try Self.makeBXDIFF50PBZXStream(
         chunks: [
           (declaredUncompressed: 65_536, plain: chunk1, xzCompress: true),
-          (declaredUncompressed: 16 * 1_024 * 1_024, plain: chunk2, xzCompress: true),
+          (declaredUncompressed: UInt64(16 * 1_024 * 1_024), plain: chunk2, xzCompress: true),
         ],
         totalUncompressedSize: UInt64(fullPlain.count),
         sha1: Data(Insecure.SHA1.hash(data: fullPlain))
@@ -586,7 +586,9 @@
       let largeCompressedXZ = try Self.encodeXZ(randomData)
       XCTAssertGreaterThan(largeCompressedXZ.count, AppleDecmpfsWriter.chunkSize * 2)
       let boundaryStream = try Self.makeBXDIFF50PBZXStream(
-        chunks: [(declaredUncompressed: 16 * 1_024 * 1_024, plain: randomData, xzCompress: true)],
+        chunks: [
+          (declaredUncompressed: UInt64(16 * 1_024 * 1_024), plain: randomData, xzCompress: true)
+        ],
         totalUncompressedSize: UInt64(randomData.count),
         sha1: Data(Insecure.SHA1.hash(data: randomData))
       )
@@ -611,7 +613,9 @@
       // whole chunk in memory: peak buffered decoded bytes stays <= 128 KiB.
       let fourMiB = Data(repeating: 0x7E, count: 4 * 1_024 * 1_024)
       let fourMiBStream = try Self.makeBXDIFF50PBZXStream(
-        chunks: [(declaredUncompressed: 16 * 1_024 * 1_024, plain: fourMiB, xzCompress: true)],
+        chunks: [
+          (declaredUncompressed: UInt64(16 * 1_024 * 1_024), plain: fourMiB, xzCompress: true)
+        ],
         totalUncompressedSize: UInt64(fourMiB.count),
         sha1: Data(Insecure.SHA1.hash(data: fourMiB))
       )
@@ -2931,7 +2935,7 @@
           let otaPatch = try Self.makeBXDIFF50PBZXStream(
             chunks: [
               (declaredUncompressed: UInt64(first.count), plain: first, xzCompress: true),
-              (declaredUncompressed: 16 * 1_024 * 1_024, plain: second, xzCompress: true),
+              (declaredUncompressed: UInt64(16 * 1_024 * 1_024), plain: second, xzCompress: true),
             ],
             totalUncompressedSize: UInt64(baseDMGPayload.count),
             sha1: Data(Insecure.SHA1.hash(data: baseDMGPayload))
