@@ -525,8 +525,10 @@
   }
 
   /// Decrypts Apple AEA restore images and verifies Stage 1 / firmware ranges.
-  /// Defaults to `InProcessRestoreImageDecryptor`, which invokes
-  /// `RestoreImageCore` directly in-process with no subprocess spawn.
+  /// Defaults to `InProcessRestoreImageDecryptor`, which links
+  /// `RestoreImageCore` directly into `OmarchyAppleInstallerTrustCore` (no
+  /// `omarchy-restore-image` helper executable spawn; `RestoreImageCore` still
+  /// invokes Apple's `/usr/bin/aea` and `/usr/bin/hdiutil` under its lease).
   public protocol StubImageDecrypting: Sendable {
     func decryptAEAImage(input: URL, expectedSHA256: String, output: URL) async throws
     func extractFirmwareRanges(
@@ -611,13 +613,16 @@
 
     /// Runs a command merging stdout and stderr into one bounded pipe so
     /// messages emitted on either stream (such as `diskutil apfs addVolume`'s
-    /// `"Mounting APFS Volume"`) are reliably captured.
+    /// `"Mounting APFS Volume"`) are reliably captured under a single shared
+    /// deadline covering both process exit and pipe drain.
     static func runMergedOutput(
       executable: String,
       arguments: [String],
       timeout: TimeInterval,
       outputLimit: Int
     ) throws -> (exitStatus: Int32, combinedOutput: String) {
+      let clampedTimeout = max(0.01, timeout)
+      let deadline = DispatchTime.now() + .nanoseconds(Int(clampedTimeout * 1_000_000_000))
       let process = Process()
       process.executableURL = URL(fileURLWithPath: executable)
       process.arguments = arguments
@@ -627,23 +632,27 @@
       process.standardError = mergedPipe
       process.standardInput = FileHandle.nullDevice
 
-      let bufferBox = MergedOutputBox(limit: outputLimit)
-      let reader = mergedPipe.fileHandleForReading
-      reader.readabilityHandler = { handle in
-        let chunk = handle.availableData
-        if chunk.isEmpty {
-          handle.readabilityHandler = nil
-          return
-        }
-        bufferBox.append(chunk)
+      let collector = BoundedMergedPipeCollector(limit: max(0, outputLimit))
+      do {
+        try collector.start(reading: mergedPipe.fileHandleForReading)
+      } catch {
+        try? mergedPipe.fileHandleForReading.close()
+        try? mergedPipe.fileHandleForWriting.close()
+        throw AppleStubBuilderError.diskutilFailed(
+          command: "\(executable) \(arguments.joined(separator: " "))",
+          detail: "pipe setup failed: \(error.localizedDescription)"
+        )
       }
+      // Collector owns its duplicated non-blocking read descriptor.
+      try? mergedPipe.fileHandleForReading.close()
 
       let exited = DispatchSemaphore(value: 0)
       process.terminationHandler = { _ in exited.signal() }
       do {
         try process.run()
       } catch {
-        reader.readabilityHandler = nil
+        try? mergedPipe.fileHandleForWriting.close()
+        collector.cancel()
         throw AppleStubBuilderError.diskutilFailed(
           command: "\(executable) \(arguments.joined(separator: " "))",
           detail: "launch failed: \(error.localizedDescription)"
@@ -651,8 +660,7 @@
       }
       try? mergedPipe.fileHandleForWriting.close()
 
-      let ns = Int(max(0.01, timeout) * 1_000_000_000)
-      if exited.wait(timeout: .now() + .nanoseconds(ns)) == .timedOut {
+      if exited.wait(timeout: deadline) == .timedOut {
         let pid = process.processIdentifier
         process.terminate()
         var reaped = exited.wait(timeout: .now() + .milliseconds(500)) == .success
@@ -660,7 +668,7 @@
           _ = Darwin.kill(pid, SIGKILL)
           reaped = exited.wait(timeout: .now() + .seconds(2)) == .success
         }
-        reader.readabilityHandler = nil
+        collector.cancel()
         if reaped {
           process.waitUntilExit()
         } else {
@@ -668,38 +676,106 @@
         }
         throw AppleStubBuilderError.diskutilFailed(
           command: "\(executable) \(arguments.joined(separator: " "))",
-          detail: "timed out after \(Int(timeout))s"
+          detail: "timed out after \(Int(clampedTimeout.rounded(.up)))s"
         )
       }
       process.waitUntilExit()
-      reader.readabilityHandler = nil
-      if let trailing = try? reader.readToEnd(), !trailing.isEmpty {
-        bufferBox.append(trailing)
-      }
-      try? reader.close()
-      let output = String(decoding: bufferBox.snapshot(), as: UTF8.self)
+      let drainDeadline = min(deadline, DispatchTime.now() + .seconds(2))
+      let captured = collector.finish(timeout: drainDeadline)
+      let output = String(decoding: captured, as: UTF8.self)
       let status: Int32 = process.terminationReason == .exit ? process.terminationStatus : -1
       return (status, output)
     }
   }
 
-  private final class MergedOutputBox: @unchecked Sendable {
-    private let lock = NSLock()
+  /// Non-blocking `DispatchSource` pipe reader modeled on
+  /// `BoundedProcessTailCollector`: retains at most `limit` bytes while
+  /// continuing to drain excess output so chatty children never deadlock,
+  /// and cancels cleanly at a caller-supplied deadline if a descendant holds
+  /// the write end open.
+  private final class BoundedMergedPipeCollector: @unchecked Sendable {
+    private enum SetupError: Error {
+      case descriptorUnavailable
+    }
+
+    private static let maximumBytesPerCallback = 64 * 1_024
+
     private let limit: Int
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.omarchy.stub.merged-pipe-collector")
+    private let drained = DispatchSemaphore(value: 0)
+    private var source: DispatchSourceRead?
     private var data = Data()
 
-    init(limit: Int) { self.limit = limit }
+    init(limit: Int) {
+      self.limit = limit
+    }
 
-    func append(_ chunk: Data) {
+    deinit {
+      source?.cancel()
+    }
+
+    func start(reading handle: FileHandle) throws {
+      let descriptor = dup(handle.fileDescriptor)
+      guard descriptor >= 0 else { throw SetupError.descriptorUnavailable }
+      let flags = fcntl(descriptor, F_GETFL)
+      guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0,
+        flags >= 0,
+        fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0
+      else {
+        while Darwin.close(descriptor) < 0 && errno == EINTR {}
+        throw SetupError.descriptorUnavailable
+      }
+      let readSource = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
+      readSource.setEventHandler { [weak self, weak readSource] in
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        var consumed = 0
+        while consumed < Self.maximumBytesPerCallback, readSource?.isCancelled == false {
+          let count = chunk.withUnsafeMutableBytes { raw in
+            Darwin.read(descriptor, raw.baseAddress, raw.count)
+          }
+          if count > 0 {
+            consumed += count
+            self?.append(chunk, count: count)
+          } else if count < 0 && errno == EINTR {
+            continue
+          } else if count < 0 && errno == EAGAIN {
+            return
+          } else {
+            readSource?.cancel()
+            return
+          }
+        }
+      }
+      readSource.setCancelHandler { [drained] in
+        while Darwin.close(descriptor) < 0 && errno == EINTR {}
+        drained.signal()
+      }
+      lock.withLock { self.source = readSource }
+      readSource.resume()
+    }
+
+    func finish(timeout: DispatchTime) -> Data {
+      if let active = lock.withLock({ self.source }) {
+        if drained.wait(timeout: timeout) == .timedOut {
+          active.cancel()
+          drained.wait()
+        }
+        lock.withLock { self.source = nil }
+      }
+      return lock.withLock { data }
+    }
+
+    func cancel() {
+      _ = finish(timeout: .now())
+    }
+
+    private func append(_ chunk: [UInt8], count: Int) {
       lock.withLock {
         let remaining = limit - data.count
         guard remaining > 0 else { return }
-        data.append(chunk.prefix(remaining))
+        data.append(contentsOf: chunk[0..<min(count, remaining)])
       }
-    }
-
-    func snapshot() -> Data {
-      lock.withLock { data }
     }
   }
 
@@ -795,7 +871,10 @@
       mountPoint: URL,
       readOnly: Bool
     ) throws -> StubAttachedDiskImage {
-      var args = ["attach", "-quiet"]
+      // Omit `-quiet` (which suppresses stdout per hdiutil(1)) and request
+      // structured `-plist` output so `system-entities` yields the exact
+      // attached `dev-entry` for diagnostics and post-attach verification.
+      var args = ["attach", "-plist"]
       if readOnly {
         args.append("-readonly")
       }
@@ -806,8 +885,10 @@
           arguments: args,
           timeout: 300
         )
-        let text = String(decoding: output, as: UTF8.self)
-        let deviceNode = Self.parseAttachedDeviceNode(from: text)
+        let deviceNode = Self.parseAttachedDeviceNode(
+          fromPlistData: output,
+          expectedMountPoint: mountPoint
+        )
         return StubAttachedDiskImage(mountPoint: mountPoint, deviceNode: deviceNode)
       } catch {
         throw AppleStubBuilderError.ramdiskOperationFailed(
@@ -853,16 +934,66 @@
       )
     }
 
-    private static func parseAttachedDeviceNode(from text: String) -> String? {
+    /// Parses `hdiutil attach -plist` output (`system-entities`), preferring
+    /// the exact `dev-entry` whose `mount-point` matches `expectedMountPoint`
+    /// and falling back to the attached whole-disk/partition `dev-entry` so
+    /// diagnostics preserve device identity even on unexpected mount targets.
+    static func parseAttachedDeviceNode(
+      fromPlistData plistData: Data,
+      expectedMountPoint: URL
+    ) -> String? {
       guard
-        let range = text.range(
-          of: #"/dev/disk[0-9]+(?:s[0-9]+)?"#,
-          options: .regularExpression
-        )
+        let root = try? PropertyListSerialization.propertyList(
+          from: plistData,
+          options: [],
+          format: nil
+        ) as? [String: Any],
+        let entities = root["system-entities"] as? [[String: Any]]
       else {
         return nil
       }
-      return String(text[range])
+
+      func canonicalDevEntry(_ raw: Any?) -> String? {
+        guard let value = raw as? String else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard
+          trimmed.range(
+            of: #"^/dev/disk[0-9]+(?:s[0-9]+)*$"#,
+            options: .regularExpression
+          ) != nil
+        else {
+          return nil
+        }
+        return trimmed
+      }
+
+      let expectedPaths: Set<String> = [
+        expectedMountPoint.standardizedFileURL.path,
+        expectedMountPoint.resolvingSymlinksInPath().standardizedFileURL.path,
+      ]
+
+      var firstMountedDev: String?
+      var firstAnyDev: String?
+      for entity in entities {
+        guard let dev = canonicalDevEntry(entity["dev-entry"]) else { continue }
+        if firstAnyDev == nil {
+          firstAnyDev = dev
+        }
+        if let rawMP = entity["mount-point"] as? String, !rawMP.isEmpty {
+          if firstMountedDev == nil {
+            firstMountedDev = dev
+          }
+          let mpURL = URL(fileURLWithPath: rawMP, isDirectory: true)
+          let candidatePaths: Set<String> = [
+            mpURL.standardizedFileURL.path,
+            mpURL.resolvingSymlinksInPath().standardizedFileURL.path,
+          ]
+          if !expectedPaths.isDisjoint(with: candidatePaths) {
+            return dev
+          }
+        }
+      }
+      return firstMountedDev ?? firstAnyDev
     }
   }
 
@@ -1941,14 +2072,23 @@
       )
       self.mountedByUs = true
       self.attachedDeviceNode = attached.deviceNode
+      let deviceLabel = attached.deviceNode ?? "unknown"
 
-      guard let afterAttach = try mountController.statDeviceIdentity(at: mountPoint),
+      let afterAttachOpt: StubPathDeviceIdentity?
+      do {
+        afterAttachOpt = try mountController.statDeviceIdentity(at: mountPoint)
+      } catch {
+        self.attachedDeviceID = nil
+        throw AppleStubBuilderError.ramdiskOwnershipViolation(
+          "hdiutil attach succeeded (device: \(deviceLabel)) but post-attach lstat failed: \(error)"
+        )
+      }
+      guard let afterAttach = afterAttachOpt,
         afterAttach.isDirectory,
         !afterAttach.isSymbolicLink,
         afterAttach.deviceID != parentIdentity.deviceID
       else {
         self.attachedDeviceID = nil
-        let deviceLabel = attached.deviceNode ?? "unknown"
         throw AppleStubBuilderError.ramdiskOwnershipViolation(
           "hdiutil attach succeeded (device: \(deviceLabel)) but did not establish distinct st_dev ownership at mountpoint"
         )
@@ -4014,9 +4154,13 @@
           // unique Preboot and verify the selected VG's System/Data exist here.
           let volumes = Self.parseContainerVolumes(from: container)
           let byDevice = Dictionary(uniqueKeysWithValues: volumes.map { ($0.deviceIdentifier, $0) })
-          guard byDevice[sysDev] != nil, byDevice[dataDev] != nil else {
+          guard let sysVol = byDevice[sysDev],
+            let dataVol = byDevice[dataDev],
+            sysVol.roles == ["System"],
+            dataVol.roles == ["Data"]
+          else {
             throw AppleStubBuilderError.sourceOSInvalid(
-              "source container \(cRef) does not contain VG \(matchedVG.uuid) member volumes"
+              "source container \(cRef) does not contain VG \(matchedVG.uuid) System/Data member volumes"
             )
           }
           let preboots = volumes.filter { $0.roles.contains("Preboot") }
@@ -4120,17 +4264,53 @@
           )
         }
         let observedMountPoint = (volInfo["MountPoint"] as? String) ?? vol.mountPoint
+        let inspectionMountPoint: String
+        var temporarilyMountedReadOnly = false
+        defer {
+          if temporarilyMountedReadOnly {
+            _ = try? diskRunner.runDiskutilAction(["unmount", vol.deviceIdentifier])
+          }
+        }
         if let mountPoint = observedMountPoint, !mountPoint.isEmpty {
-          let mpURL = URL(fileURLWithPath: mountPoint, isDirectory: true)
-          let mpFD = try StubFilesystemGuard.openDirectoryFD(at: mpURL, requirePrivate0700: false)
-          defer { StubFilesystemGuard.closeFD(mpFD) }
-          let entries = Set(try StubFilesystemGuard.listDirectoryNames(atFD: mpFD))
-          let unexpected = entries.subtracting(Self.ignoredEmptyVolumeEntries)
-          if !unexpected.isEmpty {
+          inspectionMountPoint = mountPoint
+        } else {
+          // Capacity <= 16 MiB alone cannot prove an unmounted volume has no
+          // user files. Mount read-only to verify empty contents before any
+          // mutating APFS role/volume operation, failing closed if unmountable.
+          do {
+            try diskRunner.runDiskutilAction([
+              "mount", "readOnly", "nobrowse", vol.deviceIdentifier,
+            ])
+          } catch {
             throw AppleStubBuilderError.targetPartitionNotEmpty(
-              "target APFS volume mount contains unexpected files: \(unexpected.sorted().joined(separator: ", "))"
+              "target APFS volume \(vol.deviceIdentifier) is unmounted and could not be mounted read-only to verify empty contents"
             )
           }
+          temporarilyMountedReadOnly = true
+          let mountedInfo = try? fetchVolumeInfoPlist(vol.deviceIdentifier)
+          guard let mountedPath = mountedInfo?["MountPoint"] as? String,
+            !mountedPath.isEmpty,
+            mountedPath.hasPrefix("/")
+          else {
+            throw AppleStubBuilderError.targetPartitionNotEmpty(
+              "target APFS volume \(vol.deviceIdentifier) has no verifiable MountPoint after read-only mount"
+            )
+          }
+          inspectionMountPoint = mountedPath
+        }
+        let mpURL = URL(fileURLWithPath: inspectionMountPoint, isDirectory: true)
+        let mpFD = try StubFilesystemGuard.openDirectoryFD(at: mpURL, requirePrivate0700: false)
+        defer { StubFilesystemGuard.closeFD(mpFD) }
+        let entries = Set(try StubFilesystemGuard.listDirectoryNames(atFD: mpFD))
+        let unexpected = entries.subtracting(Self.ignoredEmptyVolumeEntries)
+        if !unexpected.isEmpty {
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "target APFS volume mount contains unexpected files: \(unexpected.sorted().joined(separator: ", "))"
+          )
+        }
+        if temporarilyMountedReadOnly {
+          try diskRunner.runDiskutilAction(["unmount", vol.deviceIdentifier])
+          temporarilyMountedReadOnly = false
         }
       }
 
@@ -4354,7 +4534,7 @@
         let containers = dict["Containers"] as? [[String: Any]],
         let container = containers.first(where: {
           ($0["ContainerReference"] as? String)?.uppercased() == containerReference.uppercased()
-        }) ?? containers.first
+        })
       else {
         throw AppleStubBuilderError.diskutilFailed(
           command: "diskutil apfs list \(containerReference) -plist",

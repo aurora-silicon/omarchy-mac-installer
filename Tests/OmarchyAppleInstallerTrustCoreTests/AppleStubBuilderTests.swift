@@ -458,6 +458,164 @@
       XCTAssertFalse(FileManager.default.fileExists(atPath: trailURL.path))
     }
 
+    func testDecmpfsBXDIFF50ConcatenatedXZBoundedMemoryAndCompressedBoundary() throws {
+      // 1. Concatenated XZ streams inside a single PBZX chunk (both direct
+      // concatenation and 4-byte zero stream padding per XZ spec §2.2).
+      let partA = Data(repeating: 0x11, count: 40_000)
+      let partB = Data(repeating: 0x22, count: 35_000)
+      let partC = Data(repeating: 0x33, count: 30_000)
+      let partD = Data(repeating: 0x44, count: 25_000)
+      let concatChunk1 = try Self.encodeXZ(partA) + Self.encodeXZ(partB)
+      let concatChunk2 = try Self.encodeXZ(partC) + Data([0, 0, 0, 0]) + Self.encodeXZ(partD)
+      let fullConcat = partA + partB + partC + partD
+
+      var concatStream = Data("BXDIFF50".utf8)
+      concatStream.append(Data(repeating: 0, count: 8))
+      Self.appendLE64(UInt64(fullConcat.count), to: &concatStream)
+      Self.appendLE64(0, to: &concatStream)
+      Self.appendLE64(UInt64(concatChunk1.count + concatChunk2.count), to: &concatStream)
+      concatStream.append(Data(Insecure.SHA1.hash(data: fullConcat)))
+      concatStream.append(Data("pbzx".utf8))
+      Self.appendBE64(0x0100_0000, to: &concatStream)
+      Self.appendBE64(16 * 1_024 * 1_024, to: &concatStream)
+      Self.appendBE64(UInt64(concatChunk1.count), to: &concatStream)
+      concatStream.append(concatChunk1)
+      Self.appendBE64(16 * 1_024 * 1_024, to: &concatStream)
+      Self.appendBE64(UInt64(concatChunk2.count), to: &concatStream)
+      concatStream.append(concatChunk2)
+
+      let concatOut = tempRoot.appendingPathComponent("ota-concat-xz.dmg", isDirectory: false)
+      var concatCursor = 0
+      let concatReceipt = try AppleDecmpfsWriter.writeRecompressedBXDIFF50Stream(to: concatOut) {
+        maxBytes in
+        guard concatCursor < concatStream.count else { return Data() }
+        let take = min(maxBytes, 5_113, concatStream.count - concatCursor)
+        let slice = concatStream.subdata(in: concatCursor..<(concatCursor + take))
+        concatCursor += take
+        return slice
+      }
+      XCTAssertEqual(concatReceipt.uncompressedSize, UInt64(fullConcat.count))
+      XCTAssertEqual(try Data(contentsOf: concatOut), fullConcat)
+
+      // 2. Unaligned trailing zero bytes (2 bytes, not 4-byte aligned) must fail closed.
+      let badPadXZ = try Self.encodeXZ(partA) + Data([0x00, 0x00])
+      var badPadStream = Data("BXDIFF50".utf8)
+      badPadStream.append(Data(repeating: 0, count: 8))
+      Self.appendLE64(UInt64(partA.count), to: &badPadStream)
+      Self.appendLE64(0, to: &badPadStream)
+      Self.appendLE64(UInt64(badPadXZ.count), to: &badPadStream)
+      badPadStream.append(Data(Insecure.SHA1.hash(data: partA)))
+      badPadStream.append(Data("pbzx".utf8))
+      Self.appendBE64(0x0100_0000, to: &badPadStream)
+      Self.appendBE64(16 * 1_024 * 1_024, to: &badPadStream)
+      Self.appendBE64(UInt64(badPadXZ.count), to: &badPadStream)
+      badPadStream.append(badPadXZ)
+      let badPadOut = tempRoot.appendingPathComponent("ota-bad-pad.dmg", isDirectory: false)
+      XCTAssertThrowsError(
+        try AppleDecmpfsWriter.writeRecompressedBXDIFF50(from: badPadStream, to: badPadOut)
+      ) { error in
+        guard case .invalidPBZXStream = error as? AppleDecmpfsError else {
+          XCTFail("Expected invalidPBZXStream for unaligned zero padding, got \(error)")
+          return
+        }
+      }
+
+      // 3. Compressed XZ chunk > 64 KiB spanning multiple compressed read slices.
+      var randomData = Data(count: 160_000)
+      var rngState: UInt64 = 0x1234_5678_9ABC_DEF0
+      randomData.withUnsafeMutableBytes { raw in
+        let bytes = raw.bindMemory(to: UInt8.self)
+        for idx in 0..<bytes.count {
+          rngState = rngState &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+          bytes[idx] = UInt8(truncatingIfNeeded: rngState >> 56)
+        }
+      }
+      let largeCompressedXZ = try Self.encodeXZ(randomData)
+      XCTAssertGreaterThan(largeCompressedXZ.count, AppleDecmpfsWriter.chunkSize * 2)
+      let boundaryStream = try Self.makeBXDIFF50PBZXStream(
+        chunks: [(declaredUncompressed: 16 * 1_024 * 1_024, plain: randomData, xzCompress: true)],
+        totalUncompressedSize: UInt64(randomData.count),
+        sha1: Data(Insecure.SHA1.hash(data: randomData))
+      )
+      let boundaryOut = tempRoot.appendingPathComponent("ota-large-xz.dmg", isDirectory: false)
+      var boundaryCursor = 0
+      var boundaryPeak = 0
+      _ = try AppleDecmpfsWriter.writeRecompressedBXDIFF50Stream(
+        to: boundaryOut,
+        peakBufferedBytesObserver: { boundaryPeak = $0 },
+        readChunk: { maxBytes in
+          guard boundaryCursor < boundaryStream.count else { return Data() }
+          let take = min(maxBytes, 9_973, boundaryStream.count - boundaryCursor)
+          let slice = boundaryStream.subdata(in: boundaryCursor..<(boundaryCursor + take))
+          boundaryCursor += take
+          return slice
+        }
+      )
+      XCTAssertLessThanOrEqual(boundaryPeak, 2 * AppleDecmpfsWriter.chunkSize)
+      XCTAssertEqual(try Data(contentsOf: boundaryOut), randomData)
+
+      // 4. Highly compressible 4 MiB single PBZX chunk must NEVER queue the
+      // whole chunk in memory: peak buffered decoded bytes stays <= 128 KiB.
+      let fourMiB = Data(repeating: 0x7E, count: 4 * 1_024 * 1_024)
+      let fourMiBStream = try Self.makeBXDIFF50PBZXStream(
+        chunks: [(declaredUncompressed: 16 * 1_024 * 1_024, plain: fourMiB, xzCompress: true)],
+        totalUncompressedSize: UInt64(fourMiB.count),
+        sha1: Data(Insecure.SHA1.hash(data: fourMiB))
+      )
+      let fourMiBOut = tempRoot.appendingPathComponent("ota-4mib-bounded.dmg", isDirectory: false)
+      var fourCursor = 0
+      var peakQueued = 0
+      let fourReceipt = try AppleDecmpfsWriter.writeRecompressedBXDIFF50Stream(
+        to: fourMiBOut,
+        peakBufferedBytesObserver: { peakQueued = $0 },
+        readChunk: { maxBytes in
+          guard fourCursor < fourMiBStream.count else { return Data() }
+          let take = min(maxBytes, fourMiBStream.count - fourCursor)
+          let slice = fourMiBStream.subdata(in: fourCursor..<(fourCursor + take))
+          fourCursor += take
+          return slice
+        }
+      )
+      XCTAssertEqual(fourReceipt.uncompressedSize, UInt64(fourMiB.count))
+      XCTAssertGreaterThan(peakQueued, 0)
+      XCTAssertLessThanOrEqual(peakQueued, 2 * AppleDecmpfsWriter.chunkSize)
+      XCTAssertEqual(try Data(contentsOf: fourMiBOut), fourMiB)
+    }
+
+    func testDecmpfsOverflowUncompressedSizeThrowsTypedError() throws {
+      let hugeSize = UInt64.max - 10
+      let dest = tempRoot.appendingPathComponent("huge-overflow.dmg", isDirectory: false)
+      XCTAssertThrowsError(
+        try AppleDecmpfsWriter.writeCompressedStream(
+          uncompressedSize: hugeSize,
+          to: dest
+        ) { _ in Data() }
+      ) { error in
+        XCTAssertEqual(
+          error as? AppleDecmpfsError,
+          .fileTooLargeForResourceForkOffsetTable(hugeSize)
+        )
+      }
+
+      // Also verify BXDIFF50 header with huge uncompressedSize throws cleanly without trapping.
+      var hugeBX = Data("BXDIFF50".utf8)
+      hugeBX.append(Data(repeating: 0, count: 8))
+      Self.appendLE64(hugeSize, to: &hugeBX)
+      Self.appendLE64(0, to: &hugeBX)
+      Self.appendLE64(0, to: &hugeBX)
+      hugeBX.append(Data(repeating: 0, count: 20))
+      hugeBX.append(Data("pbzx".utf8))
+      Self.appendBE64(0x0100_0000, to: &hugeBX)
+      XCTAssertThrowsError(
+        try AppleDecmpfsWriter.writeRecompressedBXDIFF50(from: hugeBX, to: dest)
+      ) { error in
+        XCTAssertEqual(
+          error as? AppleDecmpfsError,
+          .fileTooLargeForResourceForkOffsetTable(hugeSize)
+        )
+      }
+    }
+
     func testCShimsXattrFlagsAndAPFSBootableValidation() throws {
       let fileURL = tempRoot.appendingPathComponent("cshim-test.bin", isDirectory: false)
       try Data("shim".utf8).write(to: fileURL)
@@ -620,10 +778,11 @@
         _ = try await usedFixture.builder.buildStub(usedFixture.request)
         XCTFail("Expected targetPartitionNotEmpty for CapacityInUse > 16 MiB")
       } catch let error as AppleStubBuilderError {
-        guard case .targetPartitionNotEmpty = error else {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
           XCTFail("Expected targetPartitionNotEmpty, got \(error)")
           return
         }
+        XCTAssertTrue(detail.contains("bytes of data"), "Unexpected detail: \(detail)")
       }
       XCTAssertTrue(usedFixture.diskRunner.recordedActions.isEmpty)
 
@@ -636,10 +795,11 @@
         _ = try await dirtyFixture.builder.buildStub(dirtyFixture.request)
         XCTFail("Expected targetPartitionNotEmpty for existing file")
       } catch let error as AppleStubBuilderError {
-        guard case .targetPartitionNotEmpty = error else {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
           XCTFail("Expected targetPartitionNotEmpty, got \(error)")
           return
         }
+        XCTAssertTrue(detail.contains("Documents.txt"), "Unexpected detail: \(detail)")
       }
       XCTAssertTrue(dirtyFixture.diskRunner.recordedActions.isEmpty)
 
@@ -649,10 +809,11 @@
         _ = try await encFixture.builder.buildStub(encFixture.request)
         XCTFail("Expected targetPartitionNotEmpty for encrypted volume")
       } catch let error as AppleStubBuilderError {
-        guard case .targetPartitionNotEmpty = error else {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
           XCTFail("Expected targetPartitionNotEmpty, got \(error)")
           return
         }
+        XCTAssertTrue(detail.contains("encrypted or locked"), "Unexpected detail: \(detail)")
       }
       XCTAssertTrue(encFixture.diskRunner.recordedActions.isEmpty)
 
@@ -678,10 +839,11 @@
         _ = try await lockedFixture.builder.buildStub(lockedFixture.request)
         XCTFail("Expected targetPartitionNotEmpty for locked volume via diskutil info")
       } catch let error as AppleStubBuilderError {
-        guard case .targetPartitionNotEmpty = error else {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
           XCTFail("Expected targetPartitionNotEmpty, got \(error)")
           return
         }
+        XCTAssertTrue(detail.contains("FileVault-protected or locked"), "Unexpected: \(detail)")
       }
       XCTAssertTrue(lockedFixture.diskRunner.recordedActions.isEmpty)
 
@@ -691,12 +853,92 @@
         _ = try await fvFixture.builder.buildStub(fvFixture.request)
         XCTFail("Expected targetPartitionNotEmpty for FileVault volume via diskutil info")
       } catch let error as AppleStubBuilderError {
-        guard case .targetPartitionNotEmpty = error else {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
           XCTFail("Expected targetPartitionNotEmpty, got \(error)")
           return
         }
+        XCTAssertTrue(detail.contains("FileVault-protected or locked"), "Unexpected: \(detail)")
       }
       XCTAssertTrue(fvFixture.diskRunner.recordedActions.isEmpty)
+    }
+
+    func testBuildStubVerifiesUnmountedTargetVolumeReadOnlyBeforeAnyMutation() async throws {
+      // Case 1: Both `apfs list -plist` and `diskutil info -plist` omit `MountPoint`
+      // on a volume holding unexpected files. Must mount read-only, catch the file,
+      // unmount, and NEVER run changeVolumeRole/rename/addVolume.
+      let dirtyUnmounted = try makeStubTestFixture(host: m1ProHost, targetInitiallyMounted: false)
+      try Data("secret".utf8).write(
+        to: dirtyUnmounted.targetInitialMount.appendingPathComponent("Private.txt")
+      )
+      do {
+        _ = try await dirtyUnmounted.builder.buildStub(dirtyUnmounted.request)
+        XCTFail("Expected targetPartitionNotEmpty for dirty unmounted target")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("Private.txt"), "Unexpected detail: \(detail)")
+      }
+      XCTAssertEqual(
+        dirtyUnmounted.diskRunner.recordedActions,
+        [
+          ["mount", "readOnly", "nobrowse", "disk4s1"],
+          ["unmount", "disk4s1"],
+        ]
+      )
+
+      // Case 2: Unmounted target cannot be mounted read-only -> fail closed before role mutation.
+      let unmountable = try makeStubTestFixture(
+        host: m1ProHost,
+        targetInitiallyMounted: false,
+        failTargetReadOnlyMount: true
+      )
+      do {
+        _ = try await unmountable.builder.buildStub(unmountable.request)
+        XCTFail("Expected targetPartitionNotEmpty when read-only mount fails")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty(let detail) = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("read-only"), "Unexpected detail: \(detail)")
+      }
+      XCTAssertEqual(
+        unmountable.diskRunner.recordedActions,
+        [["mount", "readOnly", "nobrowse", "disk4s1"]]
+      )
+
+      // Case 3: Clean unmounted target -> mounts read-only, inspects, unmounts, then succeeds.
+      let cleanUnmounted = try makeStubTestFixture(host: m1ProHost, targetInitiallyMounted: false)
+      let result = try await cleanUnmounted.builder.buildStub(cleanUnmounted.request)
+      XCTAssertEqual(result.volumeGroupUUID, stubVGID)
+      // Clean unmounted target -> mounts read-only, inspects, unmounts on both
+      // initial admission and pre-mutation re-admission, then changes role.
+      XCTAssertEqual(
+        Array(cleanUnmounted.diskRunner.recordedActions.prefix(5)),
+        [
+          ["mount", "readOnly", "nobrowse", "disk4s1"],
+          ["unmount", "disk4s1"],
+          ["mount", "readOnly", "nobrowse", "disk4s1"],
+          ["unmount", "disk4s1"],
+          ["apfs", "changeVolumeRole", "disk4s1", "D"],
+        ]
+      )
+    }
+
+    func testBuildStubRejectsSourceVGMemberWithMismatchedRole() async throws {
+      let fixture = try makeStubTestFixture(host: m1ProHost, corruptSourceDataRole: true)
+      do {
+        _ = try await fixture.builder.buildStub(fixture.request)
+        XCTFail("Expected sourceOSInvalid when source VG Data volume has wrong role")
+      } catch let error as AppleStubBuilderError {
+        guard case .sourceOSInvalid = error else {
+          XCTFail("Expected sourceOSInvalid, got \(error)")
+          return
+        }
+      }
+      XCTAssertTrue(fixture.diskRunner.recordedActions.isEmpty)
     }
 
     func testBuildStubSupportsDualBootMultiMacOSSourceContainer() async throws {
@@ -1357,6 +1599,97 @@
       XCTAssertEqual(mountCtrl.detachCalls[1].force, true)
     }
 
+    func testHdiutilAttachPlistParserAndPostAttachStatFailurePreservesDeviceNode() throws {
+      let mountDir = tempRoot.appendingPathComponent("hdiutil-recovery-mp", isDirectory: true)
+      try FileManager.default.createDirectory(at: mountDir, withIntermediateDirectories: true)
+      let resolvedPath = mountDir.resolvingSymlinksInPath().standardizedFileURL.path
+
+      // 1. Real multi-entity `hdiutil attach -plist` output picks the exact mounted dev-entry.
+      let plistData = try PropertyListSerialization.data(
+        fromPropertyList: [
+          "system-entities": [
+            [
+              "content-hint": "GUID_partition_scheme",
+              "dev-entry": "/dev/disk9",
+            ],
+            [
+              "content-hint": "Apple_APFS",
+              "dev-entry": "/dev/disk9s1",
+            ],
+            [
+              "content-hint": "Apple_APFS_Volume",
+              "dev-entry": "/dev/disk10s1",
+              "mount-point": resolvedPath,
+            ],
+          ]
+        ],
+        format: .xml,
+        options: 0
+      )
+      XCTAssertEqual(
+        LiveStubMountController.parseAttachedDeviceNode(
+          fromPlistData: plistData,
+          expectedMountPoint: mountDir
+        ),
+        "/dev/disk10s1"
+      )
+
+      // 2. Fallback preserves attached device identity even when mountpoint differs.
+      let otherMount = tempRoot.appendingPathComponent("other-mp", isDirectory: true)
+      XCTAssertEqual(
+        LiveStubMountController.parseAttachedDeviceNode(
+          fromPlistData: plistData,
+          expectedMountPoint: otherMount
+        ),
+        "/dev/disk10s1"
+      )
+
+      // 3. Invalid plist returns nil cleanly.
+      XCTAssertNil(
+        LiveStubMountController.parseAttachedDeviceNode(
+          fromPlistData: Data("not-a-plist".utf8),
+          expectedMountPoint: mountDir
+        )
+      )
+
+      // 4. Post-attach statDeviceIdentity error still preserves attached deviceNode.
+      let mountCtrl = MockStubMountController()
+      let parentURL = tempRoot.appendingPathComponent("ramdisk-parent-statfail", isDirectory: true)
+      let mountPoint = parentURL.appendingPathComponent("recovery", isDirectory: true)
+      let imageURL = tempRoot.appendingPathComponent("arm64eBaseSystem.dmg", isDirectory: false)
+      mountCtrl.deviceIdentities[parentURL.standardizedFileURL.path] = StubPathDeviceIdentity(
+        deviceID: 100,
+        isDirectory: true,
+        isSymbolicLink: false
+      )
+      mountCtrl.deviceIdentities[mountPoint.standardizedFileURL.path] = StubPathDeviceIdentity(
+        deviceID: 100,
+        isDirectory: true,
+        isSymbolicLink: false
+      )
+      mountCtrl.onAttach = { _ in
+        mountCtrl.throwOnStatPath = mountPoint.standardizedFileURL.path
+      }
+
+      XCTAssertThrowsError(
+        try StubRecoveryRamdiskSession.withAttachedImage(
+          imageURL: imageURL,
+          mountPoint: mountPoint,
+          mountController: mountCtrl
+        ) { _ in
+          XCTFail("body must not run when post-attach lstat fails")
+        }
+      ) { error in
+        guard case .ramdiskOwnershipViolation(let detail) = error as? AppleStubBuilderError else {
+          XCTFail("Expected ramdiskOwnershipViolation, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("/dev/disk9s1"), "Expected device node in detail: \(detail)")
+        XCTAssertTrue(detail.contains("post-attach lstat failed"), "Unexpected detail: \(detail)")
+      }
+      XCTAssertTrue(mountCtrl.detachCalls.isEmpty)
+    }
+
     // MARK: - 6. In-Process RestoreImageCore Linking Smoke Test
 
     func testInProcessRestoreImageCoreLinkingAndVerifyStage1() async throws {
@@ -1695,6 +2028,56 @@
       XCTAssertTrue(result.combinedOutput.contains("Error: -69842"))
     }
 
+    func testLiveDiskRunnerMergedOutputTimeoutCapAndRetainedWriter() throws {
+      // 1. Output limit drains chatty child without deadlocking and enforces exact cap.
+      let capped = try LiveStubDiskCommandRunner.runMergedOutput(
+        executable: "/bin/sh",
+        arguments: [
+          "-c",
+          "dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'A'; exit 0",
+        ],
+        timeout: 10,
+        outputLimit: 4096
+      )
+      XCTAssertEqual(capped.exitStatus, 0)
+      XCTAssertEqual(capped.combinedOutput.utf8.count, 4096)
+
+      // 2. Hanging process is terminated at deadline and throws .diskutilFailed("timed out").
+      let timeoutStart = Date()
+      XCTAssertThrowsError(
+        try LiveStubDiskCommandRunner.runMergedOutput(
+          executable: "/bin/sh",
+          arguments: ["-c", "sleep 10"],
+          timeout: 0.25,
+          outputLimit: 4096
+        )
+      ) { error in
+        guard case .diskutilFailed(_, let detail) = error as? AppleStubBuilderError else {
+          XCTFail("Expected diskutilFailed timeout, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("timed out"), "Unexpected detail: \(detail)")
+      }
+      XCTAssertLessThan(Date().timeIntervalSince(timeoutStart), 4.0)
+
+      // 3. Descendant retaining the pipe write end after child exits MUST NOT hang
+      // past the shared deadline.
+      let retainedStart = Date()
+      let retained = try LiveStubDiskCommandRunner.runMergedOutput(
+        executable: "/bin/sh",
+        arguments: [
+          "-c",
+          "echo 'Mounting APFS Volume'; (sleep 10) & exit 0",
+        ],
+        timeout: 0.4,
+        outputLimit: 4096
+      )
+      let retainedElapsed = Date().timeIntervalSince(retainedStart)
+      XCTAssertEqual(retained.exitStatus, 0)
+      XCTAssertTrue(retained.combinedOutput.contains("Mounting APFS Volume"))
+      XCTAssertLessThan(retainedElapsed, 3.0)
+    }
+
     func testBuildStubSkipsFinderCustomIconWhenNoLogoProvided() async throws {
       let fixture = try makeStubTestFixture(host: m1ProHost, logoIconData: nil)
       let result = try await fixture.builder.buildStub(fixture.request)
@@ -2014,6 +2397,9 @@
       targetEncrypted: Bool = false,
       targetInfoFileVault: Bool = false,
       targetInfoLocked: Bool = false,
+      targetInitiallyMounted: Bool = true,
+      failTargetReadOnlyMount: Bool = false,
+      corruptSourceDataRole: Bool = false,
       observedTargetUUID: String? = nil,
       overrideSourceAdminPlist: Data? = nil,
       includeSecondSourceMacOSGroup: Bool = false,
@@ -2027,14 +2413,20 @@
       logoIconData: Data? = Data("icns-fake-logo".utf8)
     ) throws -> StubTestFixture {
       let fm = FileManager.default
-      let sourcePreboot = tempRoot.appendingPathComponent("mnt-source-preboot", isDirectory: true)
-      let targetInitial = tempRoot.appendingPathComponent("mnt-target-initial", isDirectory: true)
-      let stubSystem = tempRoot.appendingPathComponent("mnt-stub-system", isDirectory: true)
-      let stubData = tempRoot.appendingPathComponent("mnt-stub-data", isDirectory: true)
-      let stubPreboot = tempRoot.appendingPathComponent("mnt-stub-preboot", isDirectory: true)
-      let stubRecovery = tempRoot.appendingPathComponent("mnt-stub-recovery", isDirectory: true)
-      let receiptDir = tempRoot.appendingPathComponent("esp-receipt", isDirectory: true)
-      let stagingParent = tempRoot.appendingPathComponent("staging-parent", isDirectory: true)
+      let fixtureRoot = tempRoot.appendingPathComponent(
+        "fixture-\(UUID().uuidString)",
+        isDirectory: true
+      )
+      let sourcePreboot = fixtureRoot.appendingPathComponent(
+        "mnt-source-preboot", isDirectory: true)
+      let targetInitial = fixtureRoot.appendingPathComponent(
+        "mnt-target-initial", isDirectory: true)
+      let stubSystem = fixtureRoot.appendingPathComponent("mnt-stub-system", isDirectory: true)
+      let stubData = fixtureRoot.appendingPathComponent("mnt-stub-data", isDirectory: true)
+      let stubPreboot = fixtureRoot.appendingPathComponent("mnt-stub-preboot", isDirectory: true)
+      let stubRecovery = fixtureRoot.appendingPathComponent("mnt-stub-recovery", isDirectory: true)
+      let receiptDir = fixtureRoot.appendingPathComponent("esp-receipt", isDirectory: true)
+      let stagingParent = fixtureRoot.appendingPathComponent("staging-parent", isDirectory: true)
 
       for dir in [
         sourcePreboot, targetInitial, stubSystem, stubData, stubPreboot, stubRecovery, receiptDir,
@@ -2082,6 +2474,9 @@
         targetEncrypted: targetEncrypted,
         targetInfoFileVault: targetInfoFileVault,
         targetInfoLocked: targetInfoLocked,
+        targetInitiallyMounted: targetInitiallyMounted,
+        failTargetReadOnlyMount: failTargetReadOnlyMount,
+        corruptSourceDataRole: corruptSourceDataRole,
         includeSecondSourceMacOSGroup: includeSecondSourceMacOSGroup,
         corruptTargetVGMemberDevice: corruptTargetVGMemberDevice,
         simulateSpuriousAddVolumeMountErrorForRole: simulateSpuriousAddVolumeMountErrorForRole,
@@ -2295,7 +2690,15 @@
         }
       }
 
-      return InMemoryStubIPSWArchive(isOTA: isOTA, files: files)
+      let forbidReadPaths: Set<String> =
+        isOTA
+        ? ["AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg"]
+        : []
+      return InMemoryStubIPSWArchive(
+        isOTA: isOTA,
+        files: files,
+        forbidReadEntryPaths: forbidReadPaths
+      )
     }
 
     private static func makeBXDIFF50PBZXStream(
@@ -2588,10 +2991,12 @@
   private final class InMemoryStubIPSWArchive: StubIPSWArchive, @unchecked Sendable {
     let isOTA: Bool
     let files: [String: Data]
+    let forbidReadEntryPaths: Set<String>
 
-    init(isOTA: Bool, files: [String: Data]) {
+    init(isOTA: Bool, files: [String: Data], forbidReadEntryPaths: Set<String> = []) {
       self.isOTA = isOTA
       self.files = files
+      self.forbidReadEntryPaths = forbidReadEntryPaths
     }
 
     func listEntryPaths() throws -> [String] {
@@ -2613,6 +3018,11 @@
     }
 
     func readEntry(at path: String) throws -> Data {
+      if forbidReadEntryPaths.contains(path) {
+        throw AppleStubBuilderError.ipswArchiveError(
+          "readEntry forbidden for large streaming member: \(path)"
+        )
+      }
       guard let data = files[path] else {
         throw AppleStubBuilderError.ipswArchiveError("missing mock IPSW entry: \(path)")
       }
@@ -2624,7 +3034,9 @@
       chunkSize: Int,
       consumer: (Data) throws -> Void
     ) throws {
-      let data = try readEntry(at: path)
+      guard let data = files[path] else {
+        throw AppleStubBuilderError.ipswArchiveError("missing mock IPSW entry: \(path)")
+      }
       var offset = 0
       while offset < data.count {
         let end = min(offset + chunkSize, data.count)
@@ -2681,6 +3093,7 @@
     var onAttach: ((URL) -> Void)?
     var failNonForceDetach = false
     var failForceDetach = false
+    var throwOnStatPath: String?
 
     func setAPFSVolumeBootable(mountPath: URL, bootable: Bool) throws {
       bootableCalls.append((mountPath.path, bootable))
@@ -2719,7 +3132,11 @@
     }
 
     func statDeviceIdentity(at url: URL) throws -> StubPathDeviceIdentity? {
-      deviceIdentities[url.standardizedFileURL.path]
+      let key = url.standardizedFileURL.path
+      if throwOnStatPath == key {
+        throw AppleStubBuilderError.ramdiskOperationFailed("simulated EIO on lstat")
+      }
+      return deviceIdentities[key]
     }
   }
 
@@ -2733,6 +3150,9 @@
     let targetEncrypted: Bool
     let targetInfoFileVault: Bool
     let targetInfoLocked: Bool
+    let targetInitiallyMounted: Bool
+    let failTargetReadOnlyMount: Bool
+    let corruptSourceDataRole: Bool
     let includeSecondSourceMacOSGroup: Bool
     let corruptTargetVGMemberDevice: Bool
     let simulateSpuriousAddVolumeMountErrorForRole:
@@ -2751,6 +3171,7 @@
     private var targetVolumes: [[String: Any]]
     private var targetVolumeGroups: [[String: Any]] = []
     private var mountedStubData = false
+    private var targetInitialCurrentlyMounted: Bool
 
     init(
       sourceVGID: String,
@@ -2762,6 +3183,9 @@
       targetEncrypted: Bool,
       targetInfoFileVault: Bool = false,
       targetInfoLocked: Bool = false,
+      targetInitiallyMounted: Bool = true,
+      failTargetReadOnlyMount: Bool = false,
+      corruptSourceDataRole: Bool = false,
       includeSecondSourceMacOSGroup: Bool = false,
       corruptTargetVGMemberDevice: Bool = false,
       simulateSpuriousAddVolumeMountErrorForRole: (
@@ -2786,6 +3210,10 @@
       self.targetEncrypted = targetEncrypted
       self.targetInfoFileVault = targetInfoFileVault
       self.targetInfoLocked = targetInfoLocked
+      self.targetInitiallyMounted = targetInitiallyMounted
+      self.targetInitialCurrentlyMounted = targetInitiallyMounted
+      self.failTargetReadOnlyMount = failTargetReadOnlyMount
+      self.corruptSourceDataRole = corruptSourceDataRole
       self.includeSecondSourceMacOSGroup = includeSecondSourceMacOSGroup
       self.corruptTargetVGMemberDevice = corruptTargetVGMemberDevice
       self.simulateSpuriousAddVolumeMountErrorForRole = simulateSpuriousAddVolumeMountErrorForRole
@@ -2855,7 +3283,7 @@
             "DeviceIdentifier": "disk3s5",
             "APFSVolumeUUID": "33333333-5555-4555-8555-000000000005",
             "Name": "Macintosh HD - Data",
-            "Roles": ["Data"],
+            "Roles": corruptSourceDataRole ? ["VM"] : ["Data"],
             "CapacityInUse": NSNumber(value: 40_000_000_000 as UInt64),
           ],
           [
@@ -2955,12 +3383,17 @@
 
       if arguments.count == 3, arguments[0] == "info", arguments[1] == "-plist" {
         if arguments[2] == "disk4s1" {
-          return try encodePlist([
+          var dict: [String: Any] = [
             "DeviceIdentifier": "disk4s1",
-            "MountPoint": mountedStubData ? stubDataMount : targetInitialMount,
             "FileVault": targetInfoFileVault,
             "Locked": targetInfoLocked,
-          ])
+          ]
+          if mountedStubData {
+            dict["MountPoint"] = stubDataMount
+          } else if targetInitialCurrentlyMounted {
+            dict["MountPoint"] = targetInitialMount
+          }
+          return try encodePlist(dict)
         }
         let mountByDev: [String: String] = [
           "disk4s2": stubSystemMount,
@@ -2985,7 +3418,17 @@
     @discardableResult
     func runDiskutilAction(_ arguments: [String]) throws -> String {
       recordedActions.append(arguments)
-      if arguments == ["mount", "disk4s1"] {
+      if arguments == ["mount", "readOnly", "nobrowse", "disk4s1"] {
+        if failTargetReadOnlyMount {
+          throw AppleStubBuilderError.diskutilFailed(
+            command: "diskutil mount readOnly nobrowse disk4s1",
+            detail: "status 1: mount failed"
+          )
+        }
+        targetInitialCurrentlyMounted = true
+      } else if arguments == ["unmount", "disk4s1"] {
+        targetInitialCurrentlyMounted = false
+      } else if arguments == ["mount", "disk4s1"] {
         mountedStubData = true
       } else if arguments == ["apfs", "changeVolumeRole", "disk4s1", "D"] {
         targetVolumes[0]["Roles"] = ["Data"]
