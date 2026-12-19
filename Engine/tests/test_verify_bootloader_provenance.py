@@ -81,11 +81,29 @@ class BootloaderProvenanceTests(unittest.TestCase):
     def test_standalone_verification_succeeds_without_ever_copying_source_lock_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._clone_minimal_repo(root, include_source_lock=False)
+            provenance, _ = self._clone_minimal_repo(root, include_source_lock=False)
             self.assertFalse((root / "Engine/source-lock.json").exists())
             with self.assertRaisesRegex(ValueError, "source-lock.json"):
                 VERIFIER.verify(root, require_source_lock=True)
             VERIFIER.verify(root, require_source_lock=False)
+
+            # Removing any required recipe file (e.g. go-vectors.json) must fail standalone too!
+            dropped = copy.deepcopy(provenance)
+            dropped["restore_image_decoder"]["recipe_files"] = [
+                item
+                for item in dropped["restore_image_decoder"]["recipe_files"]
+                if not item["path"].endswith("go-vectors.json")
+            ]
+            (root / "Engine/bootloader-provenance.json").write_text(json.dumps(dropped))
+            with self.assertRaisesRegex(ValueError, "recipe_files inventory incomplete"):
+                VERIFIER.verify(root, require_source_lock=False)
+
+            # Drifting aura_stage1 commit_prefix from AuraStage1.swift line 1 fails standalone!
+            bad_ref = copy.deepcopy(provenance)
+            bad_ref["aura_stage1"]["upstream_reference"]["commit_prefix"] = "deadbeef"
+            (root / "Engine/bootloader-provenance.json").write_text(json.dumps(bad_ref))
+            with self.assertRaisesRegex(ValueError, "AuraStage1.swift line 1 missing upstream reference"):
+                VERIFIER.verify(root, require_source_lock=False)
 
     def test_unknown_key_duplicate_keys_and_bad_schema_version_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

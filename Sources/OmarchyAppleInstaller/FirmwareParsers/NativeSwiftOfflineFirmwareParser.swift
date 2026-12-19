@@ -862,6 +862,8 @@
         let cleanAlias: String
         do {
           cleanAlias = try SwiftArchivePathValidator.validateMemberPath(aliasPath)
+          try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(cleanAlias)
+          try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(target)
           try SwiftArchivePathValidator.validateConfinedSymlink(
             memberPath: cleanAlias,
             target: target
@@ -887,20 +889,20 @@
       }
 
       // Preserve ONLY allowlisted raw ALS HmCA* factory files (NEVER MSRk-* root keys!).
+      // Emit com.apple.factorydata/ directory entry whenever factoryDataDirectory is explicitly provided.
       if !input.isNeo, let factoryDir = input.factoryDataDirectory {
+        try appendUnique(
+          SwiftFallbackArchiveEntry(directoryPath: "com.apple.factorydata", mode: 0o755))
         let hmcaFiles = SwiftALSFirmwareParser.collectRawHmCA(from: factoryDir, reader: fileReader)
-        if !hmcaFiles.isEmpty {
-          try appendUnique(SwiftFallbackArchiveEntry(directoryPath: "com.apple.factorydata"))
-          for (_, hmca) in hmcaFiles {
-            let fileName = (hmca.name as NSString).lastPathComponent
-            try appendUnique(
-              SwiftFallbackArchiveEntry(
-                path: "com.apple.factorydata/\(fileName)",
-                data: hmca.data,
-                mode: 0o644
-              )
+        for (_, hmca) in hmcaFiles {
+          let fileName = (hmca.name as NSString).lastPathComponent
+          try appendUnique(
+            SwiftFallbackArchiveEntry(
+              path: "com.apple.factorydata/\(fileName)",
+              data: hmca.data,
+              mode: 0o644
             )
-          }
+          )
         }
       }
 
@@ -945,6 +947,10 @@
         }
         for name in children {
           if depth == 0 && skipTopLevel.contains(name) {
+            continue
+          }
+          // Unconditionally exclude device-private Mesa root keys BEFORE stat/open/traversal.
+          if SwiftArchivePathValidator.isForbiddenRootKeyBasename(name) {
             continue
           }
           let childLabel = "\(dirLabel)/\(name)"

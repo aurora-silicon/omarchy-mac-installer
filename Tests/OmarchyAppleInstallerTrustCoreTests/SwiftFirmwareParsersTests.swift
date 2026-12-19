@@ -25,12 +25,11 @@
       _openedPaths.removeAll()
     }
 
-    func readRegularFile(at url: URL, maxBytes: Int, followSymlinks: Bool) throws -> Data {
+    func readRegularFile(at url: URL, maxBytes: Int) throws -> Data {
       record(url.path)
       return try underlying.readRegularFile(
         at: url,
-        maxBytes: maxBytes,
-        followSymlinks: followSymlinks
+        maxBytes: maxBytes
       )
     }
 
@@ -303,6 +302,21 @@
       XCTAssertEqual(
         try ASN1DERDecoder.decodeBitString(in: seq, element: kids[10]), Data([0x0A]))
 
+      // P2: Numeric base-128 high-tag DER encoder round-trip across boundary tag numbers
+      for tagNum: UInt64 in [0, 30, 31, 127, 128, 0x3FFF, 0x1234_5678] {
+        let encoded = ASN1DEREncoder.encode(
+          tagClass: .private,
+          isConstructed: true,
+          number: tagNum,
+          content: ASN1DEREncoder.encodeOctetString(Data("v".utf8))
+        )
+        let decoded = try ASN1DERDecoder.decodeElement(in: encoded, at: 0)
+        XCTAssertEqual(decoded.tag.tagClass, .private)
+        XCTAssertTrue(decoded.tag.isConstructed)
+        XCTAssertEqual(decoded.tag.number, tagNum)
+        XCTAssertEqual(decoded.end, encoded.count)
+      }
+
       // Reject non-canonical BOOLEAN (0x01 instead of 0xFF)
       let badBool = Data([0x01, 0x01, 0x01])
       let badBoolEl = try ASN1DERDecoder.decodeElement(in: badBool, at: 0)
@@ -439,6 +453,22 @@
         type: "krnl", description: "hostile", payload: Data("bvx$".utf8),
         compression: (type: 1, rawSize: 200 * 1024 * 1024))
       XCTAssertThrowsError(try IMG4PayloadExtractor.extract(from: hostileLZFSE))
+
+      // F8 regression: 4 MiB short-match Apple-LZFSE kernelcache carrying valid 98,304 B ASMedia
+      // (~800k+ short LZFSE matches) MUST decode cleanly without false expansion-work rejection!
+      let largeKernelPayload = makeShortMatchAppleKernelPayload(
+        totalBytes: 4 * 1024 * 1024,
+        asmediaPayload: Data((0..<0x18000).map { UInt8(($0 &* 13) & 0xFF) })
+      )
+      let largeKernelIM4P = try makeLZFSEIM4P(type: "krnl", payload: largeKernelPayload)
+      let extractedLarge = try IMG4PayloadExtractor.extract(from: largeKernelIM4P)
+      XCTAssertEqual(extractedLarge.data.count, largeKernelPayload.count)
+      XCTAssertEqual(sha256Hex(extractedLarge.data), sha256Hex(largeKernelPayload))
+      let extractedAsmedia = try SwiftKernelFirmwareParser.collect(
+        fromKernelIM4PData: largeKernelIM4P)
+      XCTAssertEqual(extractedAsmedia.count, 1)
+      XCTAssertEqual(extractedAsmedia[0].0, SwiftASMediaExtractor.firmwareName)
+      XCTAssertEqual(extractedAsmedia[0].1.data.count, SwiftASMediaExtractor.expectedSize)
     }
 
     func testTransactionalOutputPublicationRefusesStaleAndMixedArtifacts() throws {
@@ -471,6 +501,20 @@
         )
       )
 
+      // Publishing into an EXISTING EMPTY directory succeeds atomically in one renameat (F2)!
+      let emptyOut = tmp.appendingPathComponent("empty-existing-out", isDirectory: true)
+      try FileManager.default.createDirectory(at: emptyOut, withIntermediateDirectories: true)
+      let resEmpty = try b2.writeOutputContract(
+        to: emptyOut,
+        fallbackEntries: [SwiftFallbackArchiveEntry(path: "firmware/b.txt", data: Data("b".utf8))]
+      )
+      XCTAssertNil(resEmpty.asmediaBinary)
+      XCTAssertTrue(
+        FileManager.default.fileExists(
+          atPath: emptyOut.appendingPathComponent("vendorfw/manifest.txt").path))
+      XCTAssertEqual(stat(emptyOut.path, &st), 0)
+      XCTAssertEqual(st.st_mode & 0o777, 0o700)
+
       // Symlink output directory MUST fail closed!
       let symlinkOut = tmp.appendingPathComponent("sym-out")
       let realTarget = tmp.appendingPathComponent("real-target", isDirectory: true)
@@ -484,20 +528,109 @@
         )
       )
 
-      // Failed write leaves ZERO leftover .staging-* directories or partial output dir!
-      let failOut = tmp.appendingPathComponent("fail-out", isDirectory: true)
-      XCTAssertThrowsError(try b2.writeOutputContract(to: failOut, fallbackEntries: []))
-      XCTAssertFalse(FileManager.default.fileExists(atPath: failOut.path))
+      // Non-system symlink ANCESTOR on output path OR input path MUST fail closed (F4)!
+      let linkedParent = tmp.appendingPathComponent("linked-parent")
+      try FileManager.default.createSymbolicLink(
+        atPath: linkedParent.path, withDestinationPath: realTarget.path)
+      XCTAssertThrowsError(
+        try b2.writeOutputContract(
+          to: linkedParent.appendingPathComponent("nested-out", isDirectory: true),
+          fallbackEntries: [SwiftFallbackArchiveEntry(path: "firmware/b.txt", data: Data("b".utf8))]
+        )
+      )
+      let realInputDir = realTarget.appendingPathComponent("real-input", isDirectory: true)
+      try FileManager.default.createDirectory(at: realInputDir, withIntermediateDirectories: true)
+      XCTAssertThrowsError(
+        try SwiftBoundedFileReader.ensureNoSymlinks(
+          in: linkedParent.appendingPathComponent("real-input", isDirectory: true)
+        )
+      )
+      XCTAssertThrowsError(
+        try SwiftISPFirmwareParser.collect(
+          from: linkedParent.appendingPathComponent("real-input", isDirectory: true)
+        )
+      )
+      XCTAssertThrowsError(
+        try SwiftMultitouchFirmwareParser.collect(
+          from: linkedParent.appendingPathComponent("real-input", isDirectory: true)
+        )
+      )
+      XCTAssertThrowsError(
+        try SwiftKernelFirmwareParser.collect(
+          from: linkedParent.appendingPathComponent("real-input", isDirectory: true)
+        )
+      )
+      // Verified macOS system root symlink (/tmp -> private/tmp) is allowed as an ancestor
+      // (even a 1-component ancestor), while /tmp itself as a leaf is rejected.
+      let (tmpParentFD, tmpLeaf) = try SwiftBoundedFileReader.openParentAndLeaf(
+        for: URL(fileURLWithPath: "/tmp/omarchy-phase6-probe-\(UUID().uuidString)")
+      )
+      close(tmpParentFD)
+      XCTAssertTrue(tmpLeaf.hasPrefix("omarchy-phase6-probe-"))
+      XCTAssertThrowsError(
+        try SwiftBoundedFileReader.openConfinedDirectory(at: URL(fileURLWithPath: "/tmp"))
+      )
+
+      // Injected failure AFTER staging all 5 files leaves ZERO leftover .staging-* dirs or partial outputs (F2)!
+      let postStageAbsentOut = tmp.appendingPathComponent("post-stage-absent", isDirectory: true)
+      XCTAssertThrowsError(
+        try b2.writeOutputContract(
+          to: postStageAbsentOut,
+          fallbackEntries: [
+            SwiftFallbackArchiveEntry(path: "firmware/b.txt", data: Data("b".utf8))
+          ],
+          beforePublish: { stagingFD in
+            // Verify staging dir is populated right before simulated failure.
+            var vst = stat()
+            XCTAssertEqual(fstatat(stagingFD, "vendorfw", &vst, AT_SYMLINK_NOFOLLOW), 0)
+            throw SwiftFirmwareCoreError.ioFailed("injected post-staging failure")
+          }
+        )
+      )
+      XCTAssertFalse(FileManager.default.fileExists(atPath: postStageAbsentOut.path))
+
+      // Same injected post-staging failure on an existing empty dir leaves it completely empty!
+      let postStageEmptyOut = tmp.appendingPathComponent("post-stage-empty", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: postStageEmptyOut, withIntermediateDirectories: true)
+      XCTAssertThrowsError(
+        try b2.writeOutputContract(
+          to: postStageEmptyOut,
+          fallbackEntries: [
+            SwiftFallbackArchiveEntry(path: "firmware/b.txt", data: Data("b".utf8))
+          ],
+          beforePublish: { _ in
+            throw SwiftFirmwareCoreError.ioFailed("injected post-staging failure")
+          }
+        )
+      )
+      XCTAssertEqual(
+        try FileManager.default.contentsOfDirectory(atPath: postStageEmptyOut.path), [])
+
       let parentContents = try FileManager.default.contentsOfDirectory(atPath: tmp.path)
       XCTAssertFalse(parentContents.contains(where: { $0.contains(".staging-") }))
 
-      // Vendorfw manifest path validator rejects whitespace & control characters (P2)
+      // Vendorfw manifest path validator rejects whitespace, control characters, and MSRk-* (P2 & F3/S3)
       var b3 = SwiftFirmwareArchiveBuilder()
-      for badName in ["brcm/has space.bin", "brcm/has\nnewline.bin", "brcm/has\ttab.bin"] {
+      for badName in [
+        "brcm/has space.bin", "brcm/has\nnewline.bin", "brcm/has\ttab.bin",
+        "apple/MSRk-0000", "apple/msrk-abcd",
+      ] {
         XCTAssertThrowsError(
           try b3.addFile(name: badName, file: SwiftFirmwareFile(name: badName, data: Data([1])))
         )
       }
+      XCTAssertThrowsError(
+        try SwiftFirmwareArchiveBuilder.buildFallbackArchive(entries: [
+          SwiftFallbackArchiveEntry(path: "firmware/MSRk-0000", data: Data("secret".utf8))
+        ])
+      )
+      XCTAssertThrowsError(
+        try SwiftFirmwareArchiveBuilder.buildFallbackArchive(entries: [
+          SwiftFallbackArchiveEntry(path: "firmware/a.txt", data: Data("a".utf8)),
+          SwiftFallbackArchiveEntry(path: "firmware/wifi/link.trx", symlinkTarget: "MSRk-0000"),
+        ])
+      )
     }
 
     func testMultitouchValidationMalformedCommandsNegativeIntsAndIDREFBomb() throws {
@@ -547,6 +680,24 @@
           return
         }
         XCTAssertTrue(msg.contains("budget"))
+      }
+
+      // F9: Byte-amplification XML IDREF bomb (low node count ~2,005 < 100,000, but 128 MiB > 64 MiB)!
+      let chunk64K = String(repeating: "A", count: 65536)
+      var byteBomb =
+        "<dict><key>big</key><string ID=\"b0\">\(chunk64K)</string><key>refs</key><array>"
+      for _ in 0..<2000 {
+        byteBomb += "<string IDREF=\"b0\"/>"
+      }
+      byteBomb += "</array></dict>"
+      XCTAssertThrowsError(
+        try SwiftMultitouchFirmwareParser.parsePlistXML(Data(byteBomb.utf8))
+      ) { error in
+        guard case .multitouchError(let msg) = error as? SwiftPeripheralParserError else {
+          XCTFail("Expected multitouchError, got \(error)")
+          return
+        }
+        XCTAssertTrue(msg.contains("byte budget"))
       }
     }
 
@@ -652,7 +803,54 @@
       XCTAssertEqual(t11[0x2C], 42)
       XCTAssertEqual(t11[0x2D], UInt8((256 - 42) & 0xFF))
 
+      // P2: Direct malformed J7RP binary policyParse & fiveRecordTable2 boundary checks
+      let tables = makeSyntheticPolicyTables()
+      let derivedPolicies = try SwiftMT7932PolicyCompiler.derive(
+        tables: tables, pins: nil, inputPins: nil, inventoryPin: nil)
+      let validUS = try XCTUnwrap(derivedPolicies["mediatek/mt7932/policy/US.bin"])
+      let validXZ = try XCTUnwrap(derivedPolicies["mediatek/mt7932/policy/world-XZ.bin"])
+      XCTAssertEqual(SwiftMT7932PolicyCompiler.policyParse(validUS, alpha2: Data("US".utf8)), 0)
+      XCTAssertEqual(SwiftMT7932PolicyCompiler.policyParse(validXZ, alpha2: Data("XZ".utf8)), 0)
+
+      // Bad magic, bad version, bad alpha2, bad mode count, bad table count, bad size, trailing byte
+      XCTAssertEqual(
+        SwiftMT7932PolicyCompiler.policyParse(
+          Data("BAD!".utf8) + validUS.dropFirst(4), alpha2: Data("US".utf8)),
+        -SwiftMT7932PolicyCompiler.einval)
+      var badVer = validUS
+      badVer[4] = 2
+      XCTAssertEqual(
+        SwiftMT7932PolicyCompiler.policyParse(badVer, alpha2: Data("US".utf8)),
+        -SwiftMT7932PolicyCompiler.einval)
+      XCTAssertEqual(
+        SwiftMT7932PolicyCompiler.policyParse(validUS, alpha2: Data("CA".utf8)),
+        -SwiftMT7932PolicyCompiler.einval)
+      var badModes = validUS
+      badModes[8] = 4
+      XCTAssertEqual(
+        SwiftMT7932PolicyCompiler.policyParse(badModes, alpha2: Data("US".utf8)),
+        -SwiftMT7932PolicyCompiler.einval)
+      var badTableCount = validUS
+      badTableCount[9] = 12
+      XCTAssertEqual(
+        SwiftMT7932PolicyCompiler.policyParse(badTableCount, alpha2: Data("US".utf8)),
+        -SwiftMT7932PolicyCompiler.einval)
+      XCTAssertEqual(
+        SwiftMT7932PolicyCompiler.policyParse(validUS + Data([0]), alpha2: Data("US".utf8)),
+        -SwiftMT7932PolicyCompiler.einval)
+
+      // fiveRecordTable2 boundary checks: valid 6-record XZ succeeds; already-5-record US, truncated,
+      // and corrupted trailing table 12 all fail closed!
+      XCTAssertNoThrow(try SwiftMT7932PolicyCompiler.fiveRecordTable2(validXZ))
+      XCTAssertThrowsError(try SwiftMT7932PolicyCompiler.fiveRecordTable2(validUS))
       XCTAssertThrowsError(try SwiftMT7932PolicyCompiler.fiveRecordTable2(Data("J7RP".utf8)))
+      var truncatedTail = validXZ.dropLast(10)
+      let newLen = UInt32(truncatedTail.count)
+      truncatedTail[12] = UInt8(newLen & 0xFF)
+      truncatedTail[13] = UInt8((newLen >> 8) & 0xFF)
+      truncatedTail[14] = UInt8((newLen >> 16) & 0xFF)
+      truncatedTail[15] = UInt8((newLen >> 24) & 0xFF)
+      XCTAssertThrowsError(try SwiftMT7932PolicyCompiler.fiveRecordTable2(Data(truncatedTail)))
     }
 
     func testNeoMesaFSClOptionalFactoryAndRuntimeZeroMSRkReadProof() throws {
@@ -715,7 +913,17 @@
       XCTAssertTrue(
         fsclRes.outputs.manifestLines.contains(where: { $0.contains("apple/mesacal-j700.bin") }))
 
-      // 4. Runtime ZERO MSRk-* open audit via RecordingFileReader on BOTH Neo AND M1 (S3!)
+      // 4. Runtime ZERO MSRk-* open audit via RecordingFileReader with MSRk decoys planted in
+      //    EVERY recursively traversed directory (wifi, bluetooth, fud_firmware, factory)! (F3/S3!)
+      for decoyPath in [
+        fixture.recFw.appendingPathComponent("wifi/MSRk-0001"),
+        fixture.recFw.appendingPathComponent("wifi/C-4388__s-C2/MSRk-0002"),
+        fixture.recFw.appendingPathComponent("bluetooth/MSRk-0003"),
+        fixture.fudDir.appendingPathComponent("MSRk-0004"),
+        fixture.fudDir.appendingPathComponent("j700/MSRk-0005"),
+      ] {
+        try Data("FORBIDDEN_RECURSIVE_MSRK".utf8).write(to: decoyPath)
+      }
       let recorder = RecordingFileReader()
       let neoOut = tmp.appendingPathComponent("neo-msrk-audit-out", isDirectory: true)
       let neoRes = try NativeSwiftOfflineFirmwareParser(fileReader: recorder).parse(
@@ -740,6 +948,34 @@
           ($0["name"] as? String ?? "").lowercased().contains("msrk")
         })
       )
+
+      // 5. Non-Neo with explicit empty factoryDataDirectory (containing only MSRk decoy)
+      //    emits empty com.apple.factorydata directory entry and opens ZERO MSRk files! (P2 + F3/S3)
+      let emptyFactory = tmp.appendingPathComponent("empty-factory-only-msrk", isDirectory: true)
+      try FileManager.default.createDirectory(at: emptyFactory, withIntermediateDirectories: true)
+      try Data("FORBIDDEN_MSRK".utf8).write(to: emptyFactory.appendingPathComponent("MSRk-0099"))
+      recorder.reset()
+      let m1Out = tmp.appendingPathComponent("m1-empty-factory-out", isDirectory: true)
+      _ = try NativeSwiftOfflineFirmwareParser(fileReader: recorder).parse(
+        input: SwiftOfflineFirmwareInputDescriptor(
+          deviceClass: "j314sap",
+          recoveryFirmwareDirectory: fixture.recFw,
+          wlanAcquisition: .verifiedEmpty,
+          factoryDataDirectory: emptyFactory
+        ),
+        outputDirectory: m1Out
+      )
+      XCTAssertTrue(
+        recorder.openedPaths.allSatisfy { !$0.localizedCaseInsensitiveContains("msrk") })
+      let m1Fb = try inspectTarMembers(
+        tarPath: m1Out.appendingPathComponent("asahi/all_firmware.tar.gz"), isGzipped: true)
+      XCTAssertTrue(
+        m1Fb.contains(where: {
+          ($0["name"] as? String) == "com.apple.factorydata" && ($0["kind"] as? String) == "dir"
+        })
+      )
+      XCTAssertFalse(
+        m1Fb.contains(where: { ($0["name"] as? String ?? "").lowercased().contains("msrk") }))
     }
 
     func testFallbackArchivePreservesDirectoriesExecutableModesAndApprovedWiFiAliases() throws {
@@ -1156,32 +1392,43 @@
 
       let rawPayload = Data("Synthetic raw payload\n".utf8)
       let rawIM4P = try makeIM4P(type: "krnl", description: "raw", payload: rawPayload)
-      let lzfsePlain = Data((0..<400).map { "LINE_\($0 % 9)_ABCDEF\n" }.joined().utf8)
-      let lzfseIM4P = try makeLZFSEIM4P(type: "mtfw", payload: lzfsePlain)
+      // F8 differential parity: 4 MiB short-match Apple-LZFSE kernelcache decoded by BOTH Swift and .28!
+      let largeKernelPayload = makeShortMatchAppleKernelPayload(
+        totalBytes: 4 * 1024 * 1024,
+        asmediaPayload: Data((0..<0x18000).map { UInt8(($0 &* 17) & 0xFF) })
+      )
+      let lzfseIM4P = try makeLZFSEIM4P(type: "krnl", payload: largeKernelPayload)
+      let tmpDir = try makeTempDirectory("img4-28-parity")
+      let lzfseFile = tmpDir.appendingPathComponent("kernel.im4p")
+      try lzfseIM4P.write(to: lzfseFile)
 
       let pyScript = """
         import base64, hashlib, json, sys
+        from pathlib import Path
         from asahi_firmware import asn1
         from asahi_firmware.img4 import img4p_extract
+        from asahi_firmware.kernel import KernelFWCollection
         dec = asn1.Decoder()
         dec.start(base64.b64decode(sys.argv[1]))
         dec.enter()
         ints = [dec.read()[1] for _ in range(5)]
         s1, s2, octs = dec.read()[1], dec.read()[1], dec.read()[1]
         r_name, r_data = img4p_extract(base64.b64decode(sys.argv[2]))
-        l_name, l_data = img4p_extract(base64.b64decode(sys.argv[3]))
+        l_name, l_data = img4p_extract(Path(sys.argv[3]).read_bytes())
+        k_col = KernelFWCollection(sys.argv[3])
+        k_files = {n: fw.sha for n, fw in k_col.files()}
         print(json.dumps({
             "ints": ints, "s1": s1, "s2": s2, "octs": octs.hex(),
             "r_name": r_name, "r_sha": hashlib.sha256(r_data).hexdigest(),
             "l_name": l_name, "l_sha": hashlib.sha256(l_data).hexdigest(),
+            "k_files": k_files,
         }))
         """
       let pyOut = try XCTUnwrap(
         try runPythonJSON(
           code: pyScript,
           arguments: [
-            seq.base64EncodedString(), rawIM4P.base64EncodedString(),
-            lzfseIM4P.base64EncodedString(),
+            seq.base64EncodedString(), rawIM4P.base64EncodedString(), lzfseFile.path,
           ],
           pythonPaths: [engine28]
         ) as? [String: Any]
@@ -1193,10 +1440,15 @@
 
       let swiftRaw = try IMG4PayloadExtractor.extract(from: rawIM4P)
       let swiftLZFSE = try IMG4PayloadExtractor.extract(from: lzfseIM4P)
+      let swiftKern = try SwiftKernelFirmwareParser.collect(from: lzfseFile)
       XCTAssertEqual(pyOut["r_name"] as? String, swiftRaw.type)
       XCTAssertEqual(pyOut["r_sha"] as? String, sha256Hex(swiftRaw.data))
       XCTAssertEqual(pyOut["l_name"] as? String, swiftLZFSE.type)
       XCTAssertEqual(pyOut["l_sha"] as? String, sha256Hex(swiftLZFSE.data))
+      XCTAssertEqual(
+        Dictionary(uniqueKeysWithValues: swiftKern.map { ($0.0, $0.1.sha256) }),
+        pyOut["k_files"] as? [String: String]
+      )
     }
 
     func testFirmwareArchiveBuilderExactByteForByteCPIOAndLongHardlinkTargetParity() throws {
@@ -1326,35 +1578,43 @@
         try data.write(to: btDir.appendingPathComponent(name))
       }
 
-      // 2. Wi-Fi (CRLF NVRAM + pruned SKUs + confined symlink alias vs alias metadata)
-      let recWiFi = root.appendingPathComponent("rec-wifi", isDirectory: true)
-      let sysWiFi = root.appendingPathComponent("sys-wifi", isDirectory: true)
-      let m1WiFi = recWiFi.appendingPathComponent("C-4387__s-C2", isDirectory: true)
-      let c2RecWiFi = recWiFi.appendingPathComponent("C-4388__s-C2", isDirectory: true)
-      let c2SysWiFi = sysWiFi.appendingPathComponent("C-4388__s-C2", isDirectory: true)
-      for d in [m1WiFi, c2RecWiFi, c2SysWiFi] {
-        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+      // 2. Wi-Fi: production symlink-free SwiftWiFiFirmwareParser.collect(from:aliases:) vs
+      //    Python omarchy_wifi.collection_class(wifi) on identical symlinked trees (S2 #4 + F6 CRLF)!
+      let recWiFiSwift = root.appendingPathComponent("rec-wifi-swift", isDirectory: true)
+      let sysWiFiSwift = root.appendingPathComponent("sys-wifi-swift", isDirectory: true)
+      let recWiFiPy = root.appendingPathComponent("rec-wifi-py", isDirectory: true)
+      let sysWiFiPy = root.appendingPathComponent("sys-wifi-py", isDirectory: true)
+
+      for recRoot in [recWiFiSwift, recWiFiPy] {
+        let m1Dir = recRoot.appendingPathComponent("C-4387__s-C2", isDirectory: true)
+        let c2Dir = recRoot.appendingPathComponent("C-4388__s-C2", isDirectory: true)
+        try FileManager.default.createDirectory(at: m1Dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: c2Dir, withIntermediateDirectories: true)
+        try Data("m1-trx".utf8).write(to: m1Dir.appendingPathComponent("j314s-X0.trx"))
+        try Data("m1-trx".utf8).write(to: m1Dir.appendingPathComponent("j314s-X2.trx"))
+        try Data("  boardrev=0x1102\r\n\t ccode = US\r\n\n".utf8).write(
+          to: m1Dir.appendingPathComponent("P-j314s_M-HRPN_V-u__m-1.2.txt"))
+        try Data("boardrev=0x2200\r\n".utf8).write(
+          to: c2Dir.appendingPathComponent("P-aruba_M-WLMT_V-u__m-4.9.txt"))
       }
-      try Data("m1-trx".utf8).write(to: m1WiFi.appendingPathComponent("j314s-X0.trx"))
-      try Data("m1-trx".utf8).write(to: m1WiFi.appendingPathComponent("j314s-X2.trx"))
-      // F6: CRLF NVRAM bytes compared byte-for-byte against Python wifi.py!
-      try Data("  boardrev=0x1102\r\n\t ccode = US\r\n\n".utf8).write(
-        to: m1WiFi.appendingPathComponent("P-j314s_M-HRPN_V-u__m-1.2.txt"))
-      try Data("boardrev=0x2200\r\n".utf8).write(
-        to: c2RecWiFi.appendingPathComponent("P-aruba_M-WLMT_V-u__m-4.9.txt"))
       try FileManager.default.createSymbolicLink(
-        atPath: c2RecWiFi.appendingPathComponent("aruba.trx").path,
+        atPath: recWiFiPy.appendingPathComponent("C-4388__s-C2/aruba.trx").path,
         withDestinationPath: "paradise.trx"
       )
-      try Data("c2-guam".utf8).write(to: c2SysWiFi.appendingPathComponent("guam.trx"))
+
+      for sysRoot in [sysWiFiSwift, sysWiFiPy] {
+        let c2Dir = sysRoot.appendingPathComponent("C-4388__s-C2", isDirectory: true)
+        try FileManager.default.createDirectory(at: c2Dir, withIntermediateDirectories: true)
+        try Data("c2-guam".utf8).write(to: c2Dir.appendingPathComponent("guam.trx"))
+        try Data("c2-aruba".utf8).write(to: c2Dir.appendingPathComponent("aruba.trx"))
+        try Data("c2-clm".utf8).write(to: c2Dir.appendingPathComponent("aruba.clmb"))
+        try Data("  manfid=0x2d0\r\n".utf8).write(
+          to: c2Dir.appendingPathComponent("P-aruba_M-WLMT_V-u__m-4.9.txt"))
+      }
       try FileManager.default.createSymbolicLink(
-        atPath: c2SysWiFi.appendingPathComponent("hostomel.trx").path,
+        atPath: sysWiFiPy.appendingPathComponent("C-4388__s-C2/hostomel.trx").path,
         withDestinationPath: "guam.trx"
       )
-      try Data("c2-aruba".utf8).write(to: c2SysWiFi.appendingPathComponent("aruba.trx"))
-      try Data("c2-clm".utf8).write(to: c2SysWiFi.appendingPathComponent("aruba.clmb"))
-      try Data("  manfid=0x2d0\r\n".utf8).write(
-        to: c2SysWiFi.appendingPathComponent("P-aruba_M-WLMT_V-u__m-4.9.txt"))
 
       // 3. Multitouch (M2 C1FD + C1FB + Neo C1FE tested against REAL omarchy_asahi._newer_trackpad_keys!)
       let fudDir = root.appendingPathComponent("fud", isDirectory: true)
@@ -1457,7 +1717,7 @@
         try runPythonJSON(
           code: pyScript,
           arguments: [
-            btDir.path, recWiFi.path, sysWiFi.path, fudDir.path,
+            btDir.path, recWiFiPy.path, sysWiFiPy.path, fudDir.path,
             camSbin.path, kernDir.path, alsTree.path,
           ],
           pythonPaths: [engine28]
@@ -1477,20 +1737,23 @@
           }),
         try decodeMap("bt")
       )
+      // Production symlink-free metadata alias path matches Python symlinked tree byte-for-byte!
       XCTAssertEqual(
         Dictionary(
-          uniqueKeysWithValues:
-            try SwiftWiFiFirmwareParser.collectAllowingConfinedSymlinksForTesting(
-              from: recWiFi, skipUpstreamC2: false
-            ).map { ($0.0, $0.1.data) }),
+          uniqueKeysWithValues: try SwiftWiFiFirmwareParser.collect(
+            from: recWiFiSwift,
+            skipUpstreamC2: false,
+            aliases: ["C-4388__s-C2/aruba.trx": "paradise.trx"]
+          ).map { ($0.0, $0.1.data) }),
         try decodeMap("rec_wifi")
       )
       XCTAssertEqual(
         Dictionary(
-          uniqueKeysWithValues:
-            try SwiftWiFiFirmwareParser.collectAllowingConfinedSymlinksForTesting(
-              from: sysWiFi, skipUpstreamC2: false
-            ).map { ($0.0, $0.1.data) }),
+          uniqueKeysWithValues: try SwiftWiFiFirmwareParser.collect(
+            from: sysWiFiSwift,
+            skipUpstreamC2: false,
+            aliases: ["C-4388__s-C2/hostomel.trx": "guam.trx"]
+          ).map { ($0.0, $0.1.data) }),
         try decodeMap("sys_wifi")
       )
       XCTAssertEqual(
@@ -1531,8 +1794,9 @@
       let tmp = try makeTempDirectory("five-families-e2e")
 
       // Shared Python end-to-end reference builder using real .28 asahi_firmware + overlay omarchy_*
+      // Emits BOTH vendorfw/{firmware.tar,firmware.cpio,manifest.txt,u-boot/...} AND asahi/all_firmware.tar.gz!
       let pyE2EScript = """
-        import json, os, plistlib, sys
+        import io, json, os, plistlib, stat, sys, tarfile
         from pathlib import Path
         from asahi_firmware import bluetooth, wifi, multitouch, isp, kernel, als, core
         import omarchy_wifi, omarchy_isp, omarchy_als, omarchy_mesa, omarchy_mt7932, omarchy_mt7932_policy, omarchy_asahi
@@ -1572,10 +1836,13 @@
             kern_col = kernel.KernelFWCollection(cfg["kernel_path"])
             pkg.add_files(sorted(kern_col.files()))
 
+        als_files = []
+        neo_raw_lsci = None
         if cfg["is_neo"]:
-            lsci = omarchy_als.from_ioreg(Path(cfg["als_plist"]).read_bytes())
-            cal = omarchy_als.calibration(lsci)
-            pkg.add_files([(omarchy_als.FIRMWARE_NAME, core.FWFile(omarchy_als.FIRMWARE_NAME, cal))])
+            neo_raw_lsci = omarchy_als.from_ioreg(Path(cfg["als_plist"]).read_bytes())
+            cal = omarchy_als.calibration(neo_raw_lsci)
+            als_files = [(omarchy_als.FIRMWARE_NAME, core.FWFile(omarchy_als.FIRMWARE_NAME, cal))]
+            pkg.add_files(als_files)
 
             chosen = plistlib.loads(Path(cfg["chosen_plist"]).read_bytes())
             if isinstance(chosen, list):
@@ -1590,9 +1857,97 @@
             pkg.add_files([(k, core.FWFile(k, v)) for k, v in sorted(mesa_files.items())])
         elif cfg.get("als_tree"):
             als_col = als.AlsFWCollection(cfg["als_tree"])
-            pkg.add_files(sorted(als_col.files()))
+            als_files = sorted(als_col.files())
+            pkg.add_files(als_files)
 
         pkg.close()
+
+        # Also build Python reference all_firmware.tar.gz matching stub.py + omarchy_wifi + allowlisted HmCA*
+        fb_path = Path(cfg["py_fallback"])
+        fb_path.parent.mkdir(parents=True, exist_ok=True)
+        fb_entries = {}
+        def add_dir(rel):
+            fb_entries.setdefault(rel, ("dir", 0o755, None))
+        def add_file(rel, data, mode):
+            parts = rel.split("/")[:-1]
+            for i in range(len(parts)):
+                add_dir("/".join(parts[:i + 1]))
+            fb_entries[rel] = ("reg", mode, data)
+        def add_sym(rel, target):
+            parts = rel.split("/")[:-1]
+            for i in range(len(parts)):
+                add_dir("/".join(parts[:i + 1]))
+            fb_entries[rel] = ("sym", 0o777, target)
+        def walk_tree(src, prefix, skip_top=()):
+            add_dir(prefix)
+            for dp, dirnames, filenames in os.walk(src):
+                dirnames.sort()
+                filenames.sort()
+                rel_dir = os.path.relpath(dp, src)
+                if rel_dir == ".":
+                    dirnames[:] = [d for d in dirnames if d not in skip_top and not d.lower().startswith("msrk-")]
+                else:
+                    dirnames[:] = [d for d in dirnames if not d.lower().startswith("msrk-")]
+                for d in dirnames:
+                    sub = f"{prefix}/{d}" if rel_dir == "." else f"{prefix}/{rel_dir}/{d}"
+                    add_dir(sub)
+                for f in filenames:
+                    if f.lower().startswith("msrk-") or f.lower() == "msrk":
+                        continue
+                    full = Path(dp) / f
+                    sub = f"{prefix}/{f}" if rel_dir == "." else f"{prefix}/{rel_dir}/{f}"
+                    lst = os.lstat(full)
+                    if stat.S_ISLNK(lst.st_mode):
+                        add_sym(sub, os.readlink(full))
+                    elif stat.S_ISREG(lst.st_mode):
+                        mode = 0o755 if (lst.st_mode & 0o111) else 0o644
+                        add_file(sub, full.read_bytes(), mode)
+
+        if cfg.get("fud_dir"):
+            walk_tree(cfg["fud_dir"], "fud_firmware")
+        rec_fw_root = str(Path(cfg["rec_wifi"]).parent)
+        if selected_source == "system" and cfg.get("sys_wifi"):
+            walk_tree(rec_fw_root, "firmware", skip_top=("wifi",))
+            walk_tree(cfg["sys_wifi"], "firmware/wifi")
+        else:
+            walk_tree(rec_fw_root, "firmware")
+        if cfg.get("cam_root_top"):
+            for dname in ("appleh13camerad", "appleh16camerad"):
+                found = omarchy_isp.find_daemon(cfg["cam_root_top"], dname)
+                if found is not None:
+                    st_d = os.stat(found)
+                    add_file(dname, Path(found).read_bytes(), 0o755 if (st_d.st_mode & 0o111) else 0o644)
+        add_dir("apple")
+        for name, fwf in als_files:
+            add_file(name, fwf.data, 0o644)
+        if not cfg["is_neo"] and cfg.get("factory_dir"):
+            add_dir("com.apple.factorydata")
+            for f in sorted(os.listdir(cfg["factory_dir"])):
+                if f.startswith("HmCA"):
+                    add_file(f"com.apple.factorydata/{f}", (Path(cfg["factory_dir"]) / f).read_bytes(), 0o644)
+        if neo_raw_lsci is not None:
+            add_file("j700-exbright-LSCI.bin", neo_raw_lsci, 0o644)
+
+        with tarfile.open(fb_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+            for rel in sorted(fb_entries):
+                kind, mode, payload = fb_entries[rel]
+                ti = tarfile.TarInfo(rel)
+                ti.mode = mode
+                ti.mtime = 0
+                ti.uid = ti.gid = 0
+                ti.uname = ti.gname = ""
+                if kind == "dir":
+                    ti.type = tarfile.DIRTYPE
+                    tf.addfile(ti)
+                elif kind == "sym":
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = payload
+                    tf.addfile(ti)
+                else:
+                    ti.type = tarfile.REGTYPE
+                    ti.size = len(payload)
+                    tf.addfile(ti, io.BytesIO(payload))
+
         print(json.dumps({"selected_source": selected_source, "manifest_count": len(pkg.manifest)}))
         """
 
@@ -1602,12 +1957,15 @@
         expectedFamily: SwiftOfflineFirmwareBoardFamily,
         expectedWiFiSource: WiFiFirmwareSource,
         expectAsmedia: Bool,
+        expectedDaemons: [String],
         pyConfig: [String: Any]
       ) throws {
         let swiftOut = tmp.appendingPathComponent("swift-\(label)", isDirectory: true)
         let pyVendor = tmp.appendingPathComponent("py-\(label)", isDirectory: true)
+        let pyFallback = tmp.appendingPathComponent("py-\(label)-fallback.tar.gz")
         var fullCfg = pyConfig
         fullCfg["py_vendorfw"] = pyVendor.path
+        fullCfg["py_fallback"] = pyFallback.path
         let cfgFile = tmp.appendingPathComponent("cfg-\(label).json")
         try JSONSerialization.data(withJSONObject: fullCfg).write(to: cfgFile)
 
@@ -1644,7 +2002,7 @@
           "[\(label)] firmware.cpio must match Python byte-for-byte"
         )
 
-        // Exact TAR member parity (names, types, hardlinks, modes, content SHA-256s)
+        // Exact TAR member parity (names, types, modes, sizes, hardlinks, content SHA-256s)! (S2 #2)
         let swiftTar = try inspectTarMembers(
           tarPath: swiftOut.appendingPathComponent("vendorfw/firmware.tar"))
         let pyTar = try inspectTarMembers(tarPath: pyVendor.appendingPathComponent("firmware.tar"))
@@ -1652,6 +2010,8 @@
         for (s, p) in zip(swiftTar, pyTar) {
           XCTAssertEqual(s["name"] as? String, p["name"] as? String)
           XCTAssertEqual(s["kind"] as? String, p["kind"] as? String)
+          XCTAssertEqual(s["mode"] as? Int, p["mode"] as? Int)
+          XCTAssertEqual(s["size"] as? Int, p["size"] as? Int)
           XCTAssertEqual(s["linkname"] as? String, p["linkname"] as? String)
           XCTAssertEqual(s["sha256"] as? String, p["sha256"] as? String)
         }
@@ -1667,19 +2027,31 @@
 
         try assertOutputsPassStubWorkerCrossCheck(outputDir: swiftOut, expectAsmedia: expectAsmedia)
 
-        // Verify fallback archive preserves executable camera daemon modes (0755) and zero MSRk entries.
-        let fbMembers = try inspectTarMembers(
+        // Full normalized fallback archive parity against Python all_firmware.tar.gz! (S2 #1 & #3)
+        let swiftFb = try inspectTarMembers(
           tarPath: swiftOut.appendingPathComponent("asahi/all_firmware.tar.gz"), isGzipped: true)
+        let pyFb = try inspectTarMembers(tarPath: pyFallback, isGzipped: true)
+        XCTAssertEqual(swiftFb.count, pyFb.count, "[\(label)] fallback member count mismatch")
+        for (s, p) in zip(swiftFb, pyFb) {
+          XCTAssertEqual(s["name"] as? String, p["name"] as? String, "[\(label)] fb name")
+          XCTAssertEqual(s["kind"] as? String, p["kind"] as? String, "[\(label)] fb kind")
+          XCTAssertEqual(s["mode"] as? Int, p["mode"] as? Int, "[\(label)] fb mode")
+          XCTAssertEqual(s["size"] as? Int, p["size"] as? Int, "[\(label)] fb size")
+          XCTAssertEqual(s["linkname"] as? String, p["linkname"] as? String, "[\(label)] fb link")
+          XCTAssertEqual(s["sha256"] as? String, p["sha256"] as? String, "[\(label)] fb sha256")
+        }
         XCTAssertFalse(
-          fbMembers.contains(where: { ($0["name"] as? String ?? "").lowercased().contains("msrk") }
-          ),
+          swiftFb.contains(where: { ($0["name"] as? String ?? "").lowercased().contains("msrk") }),
           "[\(label)] fallback archive must never contain MSRk"
         )
-        for daemonName in ["appleh13camerad", "appleh16camerad"] {
-          if let daemon = fbMembers.first(where: { ($0["name"] as? String) == daemonName }) {
-            XCTAssertEqual(
-              daemon["mode"] as? Int, 0o755, "[\(label)] \(daemonName) should retain 0755 mode")
-          }
+        // Unconditionally assert EVERY expected camera daemon is present at mode 0755! (S2 #3)
+        for daemonName in expectedDaemons {
+          let daemon = try XCTUnwrap(
+            swiftFb.first(where: { ($0["name"] as? String) == daemonName }),
+            "[\(label)] missing expected camera daemon \(daemonName) in fallback archive"
+          )
+          XCTAssertEqual(daemon["kind"] as? String, "reg")
+          XCTAssertEqual(daemon["mode"] as? Int, 0o755)
         }
       }
 
@@ -1773,7 +2145,9 @@
           "rec_bt": recBT.path,
           "fud_dir": fudDir.path,
           "cam_root": camSbin.path,
+          "cam_root_top": camRoot.path,
           "als_tree": alsTree.path,
+          "factory_dir": factoryDir.path,
         ]
         if let kernelURL { pyCfg["kernel_path"] = kernelURL.path }
 
@@ -1783,6 +2157,7 @@
           expectedFamily: expectedFamily,
           expectedWiFiSource: .recovery,
           expectAsmedia: includeAsmedia,
+          expectedDaemons: ["appleh13camerad"],
           pyConfig: pyCfg
         )
       }
@@ -1805,27 +2180,41 @@
         chipDir: "C-4388__s-B0", btPrefix: "BCM4388B0_003.001_PCIE_macOS",
         includeTouchbar: false, includeAsmedia: false)
 
-      // 4. M4 / J715 (j715ap: System C2 Wi-Fi fallback + usr/libexec appleh16camerad IMX958 decoupled from j700ap!)
+      // 4. M4 / J715 (j715ap: System C2 Wi-Fi fallback + approved alias metadata + usr/libexec appleh16camerad IMX958!)
       do {
         let base = tmp.appendingPathComponent("src-m4-j715", isDirectory: true)
         let recFw = base.appendingPathComponent("rec-fw", isDirectory: true)
         let recWiFi = recFw.appendingPathComponent("wifi/C-4388__s-C2", isDirectory: true)
         let recBT = recFw.appendingPathComponent("bluetooth", isDirectory: true)
-        let sysWiFiRoot = base.appendingPathComponent("sys-wifi", isDirectory: true)
-        let sysC2 = sysWiFiRoot.appendingPathComponent("C-4388__s-C2", isDirectory: true)
+        let sysWiFiSwift = base.appendingPathComponent("sys-wifi-swift", isDirectory: true)
+        let sysWiFiPy = base.appendingPathComponent("sys-wifi-py", isDirectory: true)
         let camRoot = base.appendingPathComponent("cam", isDirectory: true)
         let camLibexec = camRoot.appendingPathComponent("usr/libexec", isDirectory: true)
         let fudDir = base.appendingPathComponent("fud", isDirectory: true)
         let j715Fud = fudDir.appendingPathComponent("j715", isDirectory: true)
-        for d in [recWiFi, recBT, sysC2, camLibexec, j715Fud] {
+        for d in [
+          recWiFi, recBT,
+          sysWiFiSwift.appendingPathComponent("C-4388__s-C2", isDirectory: true),
+          sysWiFiPy.appendingPathComponent("C-4388__s-C2", isDirectory: true),
+          camLibexec, j715Fud,
+        ] {
           try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         }
         try Data("boardrev=0x22\r\n".utf8).write(
           to: recWiFi.appendingPathComponent("P-aruba_M-WLMT_V-u__m-4.9.txt"))
-        try Data("sys-aruba-trx".utf8).write(to: sysC2.appendingPathComponent("aruba.trx"))
-        try Data("sys-aruba-clm".utf8).write(to: sysC2.appendingPathComponent("aruba.clmb"))
-        try Data("boardrev=0x22\r\n".utf8).write(
-          to: sysC2.appendingPathComponent("P-aruba_M-WLMT_V-u__m-4.9.txt"))
+        for sysRoot in [sysWiFiSwift, sysWiFiPy] {
+          let c2 = sysRoot.appendingPathComponent("C-4388__s-C2", isDirectory: true)
+          try Data("sys-guam-trx".utf8).write(to: c2.appendingPathComponent("guam.trx"))
+          try Data("sys-aruba-trx".utf8).write(to: c2.appendingPathComponent("aruba.trx"))
+          try Data("sys-aruba-clm".utf8).write(to: c2.appendingPathComponent("aruba.clmb"))
+          try Data("boardrev=0x22\r\n".utf8).write(
+            to: c2.appendingPathComponent("P-aruba_M-WLMT_V-u__m-4.9.txt"))
+        }
+        // Python fixture uses disk symlink; Swift fixture is symlink-free with approved alias metadata!
+        try FileManager.default.createSymbolicLink(
+          atPath: sysWiFiPy.appendingPathComponent("C-4388__s-C2/hostomel.trx").path,
+          withDestinationPath: "guam.trx"
+        )
         try Data("aruba-bt-bin".utf8).write(
           to: recBT.appendingPathComponent("BCM4388C2_004.001_PCIE_macOS_Willamette_Aruba_USI.bin"))
         try Data("aruba-bt-ptb".utf8).write(
@@ -1859,7 +2248,8 @@
         let descriptor = SwiftOfflineFirmwareInputDescriptor(
           deviceClass: "j715ap",
           recoveryFirmwareDirectory: recFw,
-          installedSystemWiFiDirectory: sysWiFiRoot,
+          installedSystemWiFiDirectory: sysWiFiSwift,
+          installedSystemWiFiAliases: ["C-4388__s-C2/hostomel.trx": "guam.trx"],
           fudFirmwareDirectory: fudDir,
           recoveryCameraRoot: camRoot,
           wlanAcquisition: .found(wlanPlist)
@@ -1870,14 +2260,16 @@
           expectedFamily: .m4,
           expectedWiFiSource: .system,
           expectAsmedia: false,
+          expectedDaemons: ["appleh16camerad"],
           pyConfig: [
             "is_neo": false,
             "broadcom_board": "aruba",
             "rec_wifi": recFw.appendingPathComponent("wifi").path,
-            "sys_wifi": sysWiFiRoot.path,
+            "sys_wifi": sysWiFiPy.path,
             "rec_bt": recBT.path,
             "fud_dir": fudDir.path,
             "cam_root": camLibexec.path,
+            "cam_root_top": camRoot.path,
           ]
         )
       }
@@ -1896,12 +2288,14 @@
           expectedFamily: .neo,
           expectedWiFiSource: .recovery,
           expectAsmedia: false,
+          expectedDaemons: ["appleh13camerad", "appleh16camerad"],
           pyConfig: [
             "is_neo": true,
             "rec_wifi": fixture.recFw.appendingPathComponent("wifi").path,
             "rec_bt": fixture.recFw.appendingPathComponent("bluetooth").path,
             "fud_dir": fixture.fudDir.path,
             "cam_root": fixture.camRoot.appendingPathComponent("usr/sbin").path,
+            "cam_root_top": fixture.camRoot.path,
             "als_plist": alsPlistPath.path,
             "chosen_plist": chosenPlistPath.path,
             "radio_root": fixture.radioRoot.path,
@@ -1910,7 +2304,7 @@
           ]
         )
 
-        // Required-vs-optional Neo peripheral failure & warning rules + symlink rejection
+        // Required-vs-optional Neo peripheral failure & warning parity vs Python (S2 #5)!
         let parser = NativeSwiftOfflineFirmwareParser()
         let brokenPolicyRoot = try makeTempDirectory("neo-broken-policy")
         _ = try populateSyntheticNeoRadioRoot(at: brokenPolicyRoot)
@@ -1961,12 +2355,66 @@
           format: .xml,
           options: 0
         )
+        let noSpi2Path = tmp.appendingPathComponent("no-spi2.plist")
+        try noSpi2.write(to: noSpi2Path)
         let resNoSpi2 = try parser.parse(
           input: fixture.descriptor(
             required: [.touchID], iscOverride: emptyISC, armIOOverride: noSpi2),
           outputDirectory: tmp.appendingPathComponent("neo-no-spi2", isDirectory: true)
         )
         XCTAssertTrue(resNoSpi2.warnings.isEmpty)
+
+        // Cross-check Python omarchy_mt7932 + omarchy_mesa failure & spi2-skip parity directly!
+        let pyNeoParityScript = """
+          import json, plistlib, sys, types
+          from pathlib import Path
+          import omarchy_mt7932, omarchy_mt7932_policy, omarchy_mesa
+
+          broken_root = sys.argv[1]
+          chosen = plistlib.loads(Path(sys.argv[2]).read_bytes())
+          if isinstance(chosen, list):
+              chosen = chosen[0]
+          empty_isc = sys.argv[3]
+          factory_dir = sys.argv[4]
+          no_spi2_plist = Path(sys.argv[5]).read_bytes()
+
+          base_ok = "mediatek/j700-mt7932-bdaddr.bin" in omarchy_mt7932.collect(broken_root, chosen=chosen, policy=False)
+          policy_failed = False
+          try:
+              omarchy_mt7932_policy.derive(
+                  omarchy_mt7932_policy.read_tables(broken_root + "/" + omarchy_mt7932.IZUBA),
+                  pins=None, input_pins=None, inventory_pin=None,
+              )
+          except Exception:
+              policy_failed = True
+          mesa_failed = False
+          try:
+              omarchy_mesa.collect(empty_isc, factory=factory_dir)
+          except Exception:
+              mesa_failed = True
+          has_spi2 = omarchy_mesa.has_builtin_sensor(
+              run=lambda *args, **kwargs: types.SimpleNamespace(stdout=no_spi2_plist)
+          )
+          print(json.dumps({
+              "base_ok": base_ok,
+              "policy_failed": policy_failed,
+              "mesa_failed": mesa_failed,
+              "has_spi2": has_spi2,
+          }))
+          """
+        let pyNeoRules = try XCTUnwrap(
+          try runPythonJSON(
+            code: pyNeoParityScript,
+            arguments: [
+              brokenPolicyRoot.path, chosenPlistPath.path, emptyISC.path,
+              fixture.factoryDir.path, noSpi2Path.path,
+            ]
+          ) as? [String: Bool]
+        )
+        XCTAssertEqual(pyNeoRules["base_ok"], true)
+        XCTAssertEqual(pyNeoRules["policy_failed"], true)
+        XCTAssertEqual(pyNeoRules["mesa_failed"], true)
+        XCTAssertEqual(pyNeoRules["has_spi2"], false)
 
         // Unconditional symlink rejection on input tree
         let symlinkedFactory = try makeTempDirectory("neo-symlink-factory")
@@ -2133,6 +2581,39 @@
       kernel.append(asmediaPayload)
       kernel.append(Data(repeating: 0xCC, count: 128))
       return try makeLZFSEIM4P(type: "krnl", payload: kernel)
+    }
+
+    /// Generates a multi-megabyte synthetic kernelcache with dense 4-byte short-match patterns
+    /// (mimicking real arm64 Mach-O instructions that generate hundreds of thousands of short
+    /// LZFSE matches) plus a valid embedded ASMedia payload (F8 regression fixture).
+    private func makeShortMatchAppleKernelPayload(totalBytes: Int, asmediaPayload: Data) -> Data {
+      var out = [UInt8](repeating: 0, count: totalBytes)
+      // Dense 4-byte patterns repeating on short strides -> ~800k LZFSE matches for 4 MiB!
+      var idx = 0
+      var state: UInt32 = 0x1357_9BDF
+      while idx + 8 <= totalBytes {
+        state = state &* 1_664_525 &+ 1_013_904_223
+        let b0 = UInt8((state >> 24) & 0x07)
+        let b1 = UInt8((state >> 16) & 0x07)
+        out[idx] = b0
+        out[idx + 1] = b1
+        out[idx + 2] = 0xD5
+        out[idx + 3] = 0x03
+        out[idx + 4] = b0
+        out[idx + 5] = b1
+        out[idx + 6] = 0x1F
+        out[idx + 7] = 0x20
+        idx += 8
+      }
+      var data = Data(out)
+      let embedOffset = min(0x10000, max(0, totalBytes - asmediaPayload.count - 0x100))
+      var header = Data("2214A_RCFG".utf8)
+      header.append(Data(count: 0x2F - 10))
+      appendLittleEndianUInt32(UInt32(asmediaPayload.count), to: &header)
+      data.replaceSubrange(embedOffset..<(embedOffset + header.count), with: header)
+      let bodyStart = embedOffset + header.count
+      data.replaceSubrange(bodyStart..<(bodyStart + asmediaPayload.count), with: asmediaPayload)
+      return data
     }
 
     private func makeLegacyALSIORegPlist(calibrationData: Data) throws -> Data {

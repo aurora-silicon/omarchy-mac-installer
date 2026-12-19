@@ -130,6 +130,9 @@
       var entries: [SwiftBluetoothChip: (bin: SwiftFirmwareFile?, ptb: SwiftFirmwareFile?)] = [:]
 
       for fname in rawNames {
+        if SwiftArchivePathValidator.isForbiddenRootKeyBasename(fname) {
+          continue
+        }
         var st = stat()
         guard fstatat(dirFD, fname, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
           throw SwiftPeripheralParserError.bluetoothError("cannot stat Bluetooth entry \(fname)")
@@ -392,6 +395,9 @@
         var files: [String] = []
 
         for name in entries {
+          if SwiftArchivePathValidator.isForbiddenRootKeyBasename(name) {
+            continue
+          }
           var lst = stat()
           guard fstatat(dirFD, name, &lst, AT_SYMLINK_NOFOLLOW) == 0 else {
             throw SwiftPeripheralParserError.wifiError("cannot stat \(dirLabel)/\(name)")
@@ -475,6 +481,8 @@
           let cleanAlias: String
           do {
             cleanAlias = try SwiftArchivePathValidator.validateMemberPath(rawAlias)
+            try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(cleanAlias)
+            try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(rawTarget)
             try SwiftArchivePathValidator.validateConfinedSymlink(
               memberPath: cleanAlias,
               target: rawTarget
@@ -539,150 +547,6 @@
         }
       }
 
-      prune(root, depth: 0)
-      return try finalizeTrie(root)
-    }
-
-    /// Internal test-only helper for validating legacy symlinked Recovery/macOS fixtures directly
-    /// against Python `asahi_firmware.wifi`. Never exposed on the public API.
-    internal static func collectAllowingConfinedSymlinksForTesting(
-      from sourceDirectory: URL,
-      skipUpstreamC2: Bool = false,
-      maxDepth: Int = 8,
-      maxFiles: Int = 8192,
-      reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
-    ) throws -> [(String, SwiftFirmwareFile)] {
-      let resolvedRoot = try SwiftBoundedFileReader.realpathURL(of: sourceDirectory)
-      var collectedAliases: [String: String] = [:]
-      let rootFD = try SwiftBoundedFileReader.openConfinedDirectory(at: resolvedRoot)
-      defer { close(rootFD) }
-
-      // Copy regular files into a temporary symlink-free view or resolve confined symlinks directly:
-      // we scan symlink targets first, reject any escaping symlink, and delegate to a confined walk.
-      let root = TrieNode()
-      var visitedFiles = 0
-
-      func walkLegacy(_ dirFD: Int32, dirURL: URL, subpath: String, depth: Int) throws {
-        guard depth <= maxDepth else {
-          throw SwiftPeripheralParserError.wifiError("Wi-Fi directory nesting exceeds limit")
-        }
-        let entries = try SwiftBoundedFileReader.listDirectoryEntries(
-          dirFD: dirFD,
-          label: dirURL.path
-        )
-        var subdirs: [(String, URL, String)] = []
-        var files: [String] = []
-        for name in entries {
-          var lst = stat()
-          guard fstatat(dirFD, name, &lst, AT_SYMLINK_NOFOLLOW) == 0 else {
-            throw SwiftPeripheralParserError.wifiError("cannot stat \(dirURL.path)/\(name)")
-          }
-          let fmt = lst.st_mode & S_IFMT
-          if fmt == S_IFDIR {
-            if name == "perf" || name == "assert" { continue }
-            if skipUpstreamC2 && name == upstreamSkippedDir { continue }
-            let nextSubpath = subpath == "." ? name : "\(subpath)/\(name)"
-            subdirs.append((name, dirURL.appendingPathComponent(name), nextSubpath))
-          } else if fmt == S_IFLNK || fmt == S_IFREG {
-            files.append(name)
-          }
-        }
-        for rawName in files {
-          visitedFiles += 1
-          guard visitedFiles <= maxFiles else {
-            throw SwiftPeripheralParserError.wifiError("Wi-Fi firmware tree exceeds file limit")
-          }
-          guard let dotIdx = rawName.lastIndex(of: ".") else { continue }
-          let candidateExt = String(rawName[rawName.index(after: dotIdx)...])
-          guard extMap[candidateExt] != nil else { continue }
-          if rawName.contains("_gen") { continue }
-
-          let childURL = dirURL.appendingPathComponent(rawName)
-          let relpath = subpath == "." ? rawName : "\(subpath)/\(rawName)"
-          var lst = stat()
-          guard fstatat(dirFD, rawName, &lst, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
-          let data: Data
-          if (lst.st_mode & S_IFMT) == S_IFLNK {
-            guard
-              let resolved = try SwiftBoundedFileReader.resolveConfined(
-                childURL,
-                within: resolvedRoot
-              )
-            else {
-              continue
-            }
-            collectedAliases[relpath] = resolved.path
-            data = try SwiftBoundedFileReader.readRegularFile(
-              at: resolved,
-              followSymlinks: false,
-              reader: reader
-            )
-          } else {
-            data = try SwiftBoundedFileReader.readRegularFileAt(
-              dirFD: dirFD,
-              name: rawName,
-              logicalPath: childURL.path,
-              reader: reader
-            )
-          }
-          let finalData = rawName.hasSuffix(".txt") ? try processNVRAM(data) : data
-          let effectiveName = rawName.hasSuffix(".txt") ? rawName : ("P-" + rawName)
-          let joined = subpath == "." ? effectiveName : "\(subpath)/\(effectiveName)"
-          guard let extSplit = joined.lastIndex(of: ".") else {
-            throw SwiftPeripheralParserError.wifiError("missing extension in \(joined)")
-          }
-          let idpath = String(joined[..<extSplit])
-          let ext = String(joined[joined.index(after: extSplit)...])
-          var props: [String: String] = [:]
-          for tokenSub in idpath.replacingOccurrences(of: "/", with: "_").split(separator: "_") {
-            if tokenSub.isEmpty { continue }
-            let token = String(tokenSub)
-            guard let dashIdx = token.firstIndex(of: "-") else {
-              throw SwiftPeripheralParserError.wifiError("malformed Wi-Fi token \(token)")
-            }
-            let k = String(token[..<dashIdx])
-            let v = String(token[token.index(after: dashIdx)...])
-            if k == "P", let antDash = v.firstIndex(of: "-") {
-              props["P"] = String(v[..<antDash])
-              props["A"] = String(v[v.index(after: antDash)...])
-            } else {
-              props[k] = v
-            }
-          }
-          var ident = [ext]
-          for dim in dims {
-            if let value = props.removeValue(forKey: dim) {
-              ident.append(value)
-            }
-          }
-          guard props.isEmpty, ident.count >= 3 else {
-            throw SwiftPeripheralParserError.wifiError("invalid Wi-Fi identifier for \(relpath)")
-          }
-          var node = root
-          for key in ident {
-            if let existing = node.leaves[key] {
-              node = existing
-            } else {
-              let created = TrieNode()
-              node.leaves[key] = created
-              node = created
-            }
-          }
-          node.this = SwiftFirmwareFile(name: relpath, data: finalData)
-        }
-        for (subdirName, subdirURL, nextSubpath) in subdirs {
-          let subFD = try SwiftBoundedFileReader.openConfinedSubdir(
-            dirFD: dirFD,
-            name: subdirName,
-            label: subdirURL.path
-          )
-          defer { close(subFD) }
-          try walkLegacy(subFD, dirURL: subdirURL, subpath: nextSubpath, depth: depth + 1)
-        }
-      }
-
-      try walkLegacy(rootFD, dirURL: resolvedRoot, subpath: ".", depth: 0)
-      _ = collectedAliases
       prune(root, depth: 0)
       return try finalizeTrie(root)
     }
@@ -1395,11 +1259,13 @@
         throw SwiftPeripheralParserError.ispError("invalid ISP daemon name: \(daemonName)")
       }
       try requireNoTraversal(recoveryRoot)
-      var rootStat = stat()
-      if lstat(recoveryRoot.path, &rootStat) != 0 {
-        if errno == ENOENT { return nil }
-        throw SwiftPeripheralParserError.ispError("cannot stat \(recoveryRoot.path)")
+      let rootStat: stat?
+      do {
+        rootStat = try SwiftBoundedFileReader.statConfinedLeaf(at: recoveryRoot)
+      } catch {
+        throw SwiftPeripheralParserError.ispError("cannot stat \(recoveryRoot.path): \(error)")
       }
+      guard rootStat != nil else { return nil }
       let rootFD: Int32
       do {
         rootFD = try SwiftBoundedFileReader.openConfinedDirectory(at: recoveryRoot)
@@ -1546,11 +1412,13 @@
       let hasTrailingSep = sourcePath.path.hasSuffix("/") && sourcePath.path != "/"
 
       if !isRecoveryDaemonDir && !hasTrailingSep {
-        var lst = stat()
-        if lstat(sourcePath.path, &lst) != 0 {
-          if errno == ENOENT { return [] }
-          throw SwiftPeripheralParserError.ispError("cannot stat \(sourcePath.path)")
+        let leafStat: stat?
+        do {
+          leafStat = try SwiftBoundedFileReader.statConfinedLeaf(at: sourcePath)
+        } catch {
+          throw SwiftPeripheralParserError.ispError("cannot stat \(sourcePath.path): \(error)")
         }
+        guard let lst = leafStat else { return [] }
         let fmt = lst.st_mode & S_IFMT
         if fmt == S_IFLNK {
           throw SwiftPeripheralParserError.ispError(
@@ -1562,7 +1430,6 @@
             return [
               try SwiftBoundedFileReader.readRegularFile(
                 at: sourcePath,
-                followSymlinks: false,
                 reader: reader
               )
             ]
@@ -1648,11 +1515,13 @@
       }
 
       if daemonSubdirs.contains(lastName) && parentName == "usr" {
-        var usrStat = stat()
-        if lstat(parent.path, &usrStat) != 0 {
-          if errno == ENOENT { return [] }
-          throw SwiftPeripheralParserError.ispError("cannot stat \(parent.path)")
+        let usrStat: stat?
+        do {
+          usrStat = try SwiftBoundedFileReader.statConfinedLeaf(at: parent)
+        } catch {
+          throw SwiftPeripheralParserError.ispError("cannot stat \(parent.path): \(error)")
         }
+        guard usrStat != nil else { return [] }
         let usrFD = try openISPDir(at: parent)
         defer { close(usrFD) }
         try scanUsrSubdirs(usrFD: usrFD, usrLabel: parent.path, includeSelf: false)
@@ -1660,22 +1529,26 @@
       }
 
       if lastName == "usr" {
-        var usrStat = stat()
-        if lstat(sourcePath.path, &usrStat) != 0 {
-          if errno == ENOENT { return [] }
-          throw SwiftPeripheralParserError.ispError("cannot stat \(sourcePath.path)")
+        let usrStat: stat?
+        do {
+          usrStat = try SwiftBoundedFileReader.statConfinedLeaf(at: sourcePath)
+        } catch {
+          throw SwiftPeripheralParserError.ispError("cannot stat \(sourcePath.path): \(error)")
         }
+        guard usrStat != nil else { return [] }
         let usrFD = try openISPDir(at: sourcePath)
         defer { close(usrFD) }
         try scanUsrSubdirs(usrFD: usrFD, usrLabel: sourcePath.path, includeSelf: true)
         return blobs
       }
 
-      var srcStat = stat()
-      if lstat(sourcePath.path, &srcStat) != 0 {
-        if errno == ENOENT { return [] }
-        throw SwiftPeripheralParserError.ispError("cannot stat \(sourcePath.path)")
+      let srcStat: stat?
+      do {
+        srcStat = try SwiftBoundedFileReader.statConfinedLeaf(at: sourcePath)
+      } catch {
+        throw SwiftPeripheralParserError.ispError("cannot stat \(sourcePath.path): \(error)")
       }
+      guard srcStat != nil else { return [] }
       let srcFD = try openISPDir(at: sourcePath)
       defer { close(srcFD) }
       try scanDirectoryFD(srcFD, label: sourcePath.path)
@@ -1782,6 +1655,7 @@
     private static let loadCommandSendBlob: UInt32 = 1
     private static let loadCommandSendCalibration: UInt32 = 2
     public static let defaultMaxExpandedXMLNodes = 100_000
+    public static let defaultMaxExpandedPayloadBytes = 64 * 1024 * 1024
 
     public static func deviceKeyToKind(_ key: String) -> SwiftMultitouchDeviceKind {
       if key.hasPrefix("C1FD") || key.hasPrefix("C1FE") {
@@ -1794,11 +1668,12 @@
     }
 
     /// Parses Apple Multitouch XML plist (including `ID`/`IDREF` reference compression)
-    /// into an insertion-order-preserving `OrderedPlistValue`, enforcing a strict cumulative
-    /// node budget before copying referenced subtrees to defeat exponential IDREF expansion bombs.
+    /// into an insertion-order-preserving `OrderedPlistValue`, enforcing strict cumulative
+    /// node AND expanded payload byte budgets before copying referenced subtrees.
     public static func parsePlistXML(
       _ rawData: Data,
-      maxExpandedNodes: Int = defaultMaxExpandedXMLNodes
+      maxExpandedNodes: Int = defaultMaxExpandedXMLNodes,
+      maxExpandedPayloadBytes: Int = defaultMaxExpandedPayloadBytes
     ) throws -> OrderedPlistValue {
       let trimmed = trimTrailingNULs(rawData)
       guard let ascii = String(data: trimmed, encoding: .ascii) else {
@@ -1814,11 +1689,12 @@
         throw SwiftPeripheralParserError.multitouchError("multitouch XML missing root element")
       }
 
-      var idMap: [String: (element: XMLElement, nodeCount: Int)] = [:]
+      var idMap: [String: (element: XMLElement, nodeCount: Int, payloadBytes: Int)] = [:]
       var totalExpandedNodes = 0
+      var totalExpandedBytes = 0
 
       func unmunge(_ element: XMLElement, depth: Int) throws -> (
-        element: XMLElement, nodeCount: Int
+        element: XMLElement, nodeCount: Int, payloadBytes: Int
       ) {
         guard depth <= 64 else {
           throw SwiftPeripheralParserError.multitouchError("multitouch XML depth exceeded")
@@ -1832,11 +1708,17 @@
               "multitouch XML IDREF expansion exceeds node budget (\(maxExpandedNodes))"
             )
           }
+          guard referenced.payloadBytes <= maxExpandedPayloadBytes - totalExpandedBytes else {
+            throw SwiftPeripheralParserError.multitouchError(
+              "multitouch XML IDREF expansion exceeds byte budget (\(maxExpandedPayloadBytes))"
+            )
+          }
           totalExpandedNodes += referenced.nodeCount
+          totalExpandedBytes += referenced.payloadBytes
           guard let copied = referenced.element.copy() as? XMLElement else {
             throw SwiftPeripheralParserError.multitouchError("failed to copy XML IDREF \(idref)")
           }
-          return (copied, referenced.nodeCount)
+          return (copied, referenced.nodeCount, referenced.payloadBytes)
         }
 
         totalExpandedNodes += 1
@@ -1855,20 +1737,31 @@
           }
         }
         var subtreeNodes = 1
+        var subtreeBytes = 0
         let childElements = element.children?.compactMap { $0 as? XMLElement } ?? []
         if childElements.isEmpty {
-          copy.stringValue = element.stringValue
+          let text = element.stringValue ?? ""
+          let textBytes = text.utf8.count
+          guard textBytes <= maxExpandedPayloadBytes - totalExpandedBytes else {
+            throw SwiftPeripheralParserError.multitouchError(
+              "multitouch XML payload exceeds byte budget (\(maxExpandedPayloadBytes))"
+            )
+          }
+          totalExpandedBytes += textBytes
+          subtreeBytes = textBytes
+          copy.stringValue = text
         } else {
           for child in childElements {
             let expanded = try unmunge(child, depth: depth + 1)
             copy.addChild(expanded.element)
             subtreeNodes += expanded.nodeCount
+            subtreeBytes += expanded.payloadBytes
           }
         }
         if let id = element.attribute(forName: "ID")?.stringValue {
-          idMap[id] = (copy, subtreeNodes)
+          idMap[id] = (copy, subtreeNodes, subtreeBytes)
         }
-        return (copy, subtreeNodes)
+        return (copy, subtreeNodes, subtreeBytes)
       }
 
       let unmungedRoot = try unmunge(root, depth: 0).element
@@ -1881,12 +1774,20 @@
       } else {
         payloadElement = unmungedRoot
       }
-      return try decodeXMLElement(payloadElement, depth: 0)
+      var decodedPayloadBytes = 0
+      return try decodeXMLElement(
+        payloadElement,
+        depth: 0,
+        decodedBytes: &decodedPayloadBytes,
+        maxDecodedBytes: maxExpandedPayloadBytes
+      )
     }
 
     private static func decodeXMLElement(
       _ element: XMLElement,
-      depth: Int
+      depth: Int,
+      decodedBytes: inout Int,
+      maxDecodedBytes: Int
     ) throws -> OrderedPlistValue {
       guard depth <= 64 else {
         throw SwiftPeripheralParserError.multitouchError("plist nesting depth exceeded")
@@ -1905,7 +1806,18 @@
             throw SwiftPeripheralParserError.multitouchError("expected <key> in <dict>")
           }
           let key = keyEl.stringValue ?? ""
-          let value = try decodeXMLElement(children[idx + 1], depth: depth + 1)
+          guard key.utf8.count <= maxDecodedBytes - decodedBytes else {
+            throw SwiftPeripheralParserError.multitouchError(
+              "multitouch plist exceeds decoded byte budget (\(maxDecodedBytes))"
+            )
+          }
+          decodedBytes += key.utf8.count
+          let value = try decodeXMLElement(
+            children[idx + 1],
+            depth: depth + 1,
+            decodedBytes: &decodedBytes,
+            maxDecodedBytes: maxDecodedBytes
+          )
           if let existingIdx = pairs.firstIndex(where: { $0.0 == key }) {
             pairs[existingIdx] = (key, value)
           } else {
@@ -1916,9 +1828,25 @@
         return .dict(pairs)
       case "array":
         let children = element.children?.compactMap { $0 as? XMLElement } ?? []
-        return .array(try children.map { try decodeXMLElement($0, depth: depth + 1) })
+        return .array(
+          try children.map {
+            try decodeXMLElement(
+              $0,
+              depth: depth + 1,
+              decodedBytes: &decodedBytes,
+              maxDecodedBytes: maxDecodedBytes
+            )
+          }
+        )
       case "string":
-        return .string(element.stringValue ?? "")
+        let text = element.stringValue ?? ""
+        guard text.utf8.count <= maxDecodedBytes - decodedBytes else {
+          throw SwiftPeripheralParserError.multitouchError(
+            "multitouch plist exceeds decoded byte budget (\(maxDecodedBytes))"
+          )
+        }
+        decodedBytes += text.utf8.count
+        return .string(text)
       case "integer":
         let raw = (element.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let parsed: Int64?
@@ -1940,6 +1868,12 @@
         guard let decoded = Data(base64Encoded: cleaned) else {
           throw SwiftPeripheralParserError.multitouchError("invalid base64 in <data>")
         }
+        guard decoded.count <= maxDecodedBytes - decodedBytes else {
+          throw SwiftPeripheralParserError.multitouchError(
+            "multitouch plist exceeds decoded byte budget (\(maxDecodedBytes))"
+          )
+        }
+        decodedBytes += decoded.count
         return .data(decoded)
       default:
         throw SwiftPeripheralParserError.multitouchError(
@@ -2295,13 +2229,15 @@
       from fudFirmwareDirectory: URL,
       reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
     ) throws -> [(String, SwiftFirmwareFile)] {
-      var rootStat = stat()
-      if lstat(fudFirmwareDirectory.path, &rootStat) != 0 {
-        if errno == ENOENT { return [] }
+      let rootStat: stat?
+      do {
+        rootStat = try SwiftBoundedFileReader.statConfinedLeaf(at: fudFirmwareDirectory)
+      } catch {
         throw SwiftPeripheralParserError.multitouchError(
-          "cannot stat fud_firmware directory: \(fudFirmwareDirectory.path)"
+          "cannot stat fud_firmware directory: \(fudFirmwareDirectory.path): \(error)"
         )
       }
+      guard rootStat != nil else { return [] }
       let rootFD: Int32
       do {
         rootFD = try SwiftBoundedFileReader.openConfinedDirectory(at: fudFirmwareDirectory)
@@ -2434,8 +2370,15 @@
       from sourcePath: URL,
       reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
     ) throws -> [(String, SwiftFirmwareFile)] {
-      var st = stat()
-      guard lstat(sourcePath.path, &st) == 0 else {
+      let leafStat: stat?
+      do {
+        leafStat = try SwiftBoundedFileReader.statConfinedLeaf(at: sourcePath)
+      } catch {
+        throw SwiftPeripheralParserError.kernelError(
+          "cannot inspect kernel path \(sourcePath.path): \(error)"
+        )
+      }
+      guard let st = leafStat else {
         throw SwiftPeripheralParserError.kernelError("Kernel path not found: \(sourcePath.path)")
       }
       let fmt = st.st_mode & S_IFMT
@@ -2485,7 +2428,6 @@
           im4p = try SwiftBoundedFileReader.readRegularFile(
             at: sourcePath,
             maxBytes: 256 * 1024 * 1024,
-            followSymlinks: false,
             reader: reader
           )
         } catch {

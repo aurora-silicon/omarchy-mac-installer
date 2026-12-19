@@ -518,7 +518,6 @@
         data = try SwiftBoundedFileReader.readRegularFile(
           at: iscContainerFile,
           maxBytes: containerMaximumBytes,
-          followSymlinks: false,
           reader: reader
         )
       } catch {

@@ -28,8 +28,9 @@
 
   /// Abstraction over regular file reads so callers and unit tests can audit every
   /// opened path (e.g. proving zero `MSRk-*` opens at runtime).
+  /// Implementations are unconditionally symlink-free (`O_NOFOLLOW` + ancestor confinement).
   public protocol SwiftFirmwareFileReading: Sendable {
-    func readRegularFile(at url: URL, maxBytes: Int, followSymlinks: Bool) throws -> Data
+    func readRegularFile(at url: URL, maxBytes: Int) throws -> Data
     func readRegularFile(
       inDirectoryFD dirFD: Int32,
       name: String,
@@ -38,7 +39,8 @@
     ) throws -> Data
   }
 
-  /// Default descriptor-confined file reader using `O_NOFOLLOW` and `openat`.
+  /// Default descriptor-confined file reader enforcing component-by-component `O_NOFOLLOW`
+  /// from `/` (allowing only verified macOS system root symlinks `/var`, `/tmp`, `/etc`).
   public struct SwiftConfinedFileReader: SwiftFirmwareFileReading, Sendable {
     public static let defaultMaxFileBytes = 64 * 1024 * 1024
 
@@ -46,13 +48,11 @@
 
     public func readRegularFile(
       at url: URL,
-      maxBytes: Int = SwiftConfinedFileReader.defaultMaxFileBytes,
-      followSymlinks: Bool = false
+      maxBytes: Int = SwiftConfinedFileReader.defaultMaxFileBytes
     ) throws -> Data {
       try SwiftBoundedFileReader.readRegularFileDirect(
         at: url,
-        maxBytes: maxBytes,
-        followSymlinks: followSymlinks
+        maxBytes: maxBytes
       )
     }
 
@@ -568,9 +568,45 @@
       return encode(tag: 0x02, content: Data(bytes))
     }
 
-    public static func encodeContextConstructed(tagNumber: UInt8, content: Data) -> Data {
-      precondition(tagNumber < 31)
-      return encode(tag: 0xA0 | tagNumber, content: content)
+    /// Encodes a DER identifier in canonical short (< 31) or base-128 high-tag (>= 31) form.
+    public static func encodeTag(
+      tagClass: ASN1TagClass,
+      isConstructed: Bool,
+      number: UInt64
+    ) -> Data {
+      let prefix = tagClass.rawValue | (isConstructed ? 0x20 : 0x00)
+      if number < 31 {
+        return Data([prefix | UInt8(number)])
+      }
+      var septets: [UInt8] = []
+      var remaining = number
+      while remaining > 0 {
+        septets.append(UInt8(remaining & 0x7F))
+        remaining >>= 7
+      }
+      septets.reverse()
+      var bytes: [UInt8] = [prefix | 0x1F]
+      for idx in septets.indices {
+        let isLast = idx == septets.count - 1
+        bytes.append(isLast ? septets[idx] : (septets[idx] | 0x80))
+      }
+      return Data(bytes)
+    }
+
+    public static func encode(
+      tagClass: ASN1TagClass,
+      isConstructed: Bool,
+      number: UInt64,
+      content: Data
+    ) -> Data {
+      encode(
+        tagBytes: encodeTag(tagClass: tagClass, isConstructed: isConstructed, number: number),
+        content: content
+      )
+    }
+
+    public static func encodeContextConstructed(tagNumber: UInt64, content: Data) -> Data {
+      encode(tagClass: .contextSpecific, isConstructed: true, number: tagNumber, content: content)
     }
   }
 
@@ -1014,8 +1050,6 @@
     ) throws -> Int {
       var offset = 0
       var totalRaw = 0
-      var expansionWork = 0
-      let maxExpansionWork = max(512 * 1024 * 1024, maxOutputBytes * 4)
 
       while offset + 4 <= data.count {
         let magic = data.subdata(in: offset..<(offset + 4))
@@ -1035,7 +1069,6 @@
         totalRaw += rawBytes
         let headerSize: Int
         let payloadSize: Int
-        var matches = 0
         if magic == Data("bvx-".utf8) {
           headerSize = 8
           payloadSize = rawBytes
@@ -1050,9 +1083,13 @@
             throw SwiftFirmwareCoreError.invalidLZFSE("truncated bvx1 header")
           }
           headerSize = 772
-          matches = Int(readLittleEndianUInt32(data, at: offset + 16))
           let litSize = Int(readLittleEndianUInt32(data, at: offset + 20))
           let lmdSize = Int(readLittleEndianUInt32(data, at: offset + 24))
+          guard litSize <= data.count - offset - headerSize,
+            lmdSize <= data.count - offset - headerSize - litSize
+          else {
+            throw SwiftFirmwareCoreError.invalidLZFSE("LZFSE bvx1 block payload out of bounds")
+          }
           payloadSize = litSize + lmdSize
         } else if magic == Data("bvx2".utf8) {
           guard offset + 32 <= data.count else {
@@ -1065,18 +1102,14 @@
             throw SwiftFirmwareCoreError.invalidLZFSE("invalid bvx2 header length")
           }
           headerSize = headerLen
-          matches = Int((v0 >> 40) & 0xFFFFF)
           payloadSize = Int((v0 >> 20) & 0xFFFFF) + Int((v1 >> 40) & 0xFFFFF)
         } else {
           throw SwiftFirmwareCoreError.invalidLZFSE("unsupported LZFSE block magic")
         }
-        expansionWork += rawBytes + matches * (315 + 2359)
-        guard expansionWork <= maxExpansionWork,
-          headerSize <= data.count - offset,
+        guard headerSize <= data.count - offset,
           payloadSize <= data.count - offset - headerSize
         else {
-          throw SwiftFirmwareCoreError.invalidLZFSE(
-            "LZFSE block bounds or expansion budget exceeded")
+          throw SwiftFirmwareCoreError.invalidLZFSE("LZFSE block bounds exceeded")
         }
         offset += headerSize + payloadSize
       }
@@ -1685,10 +1718,28 @@
       return raw
     }
 
-    /// Strict validator for `vendorfw` manifest paths: rejects ASCII whitespace and control
-    /// characters so space- and newline-delimited `manifest.txt` lines stay unambiguous.
+    /// Returns `true` if `name` refers to a device-private Mesa root key (`MSRk-*`).
+    public static func isForbiddenRootKeyBasename(_ name: String) -> Bool {
+      let lower = name.lowercased()
+      return lower == "msrk" || lower.hasPrefix("msrk-")
+    }
+
+    /// Rejects any archive path or symlink target referencing a forbidden `MSRk-*` root key.
+    public static func rejectForbiddenRootKeyPath(_ path: String) throws {
+      for component in path.split(separator: "/") {
+        if isForbiddenRootKeyBasename(String(component)) {
+          throw SwiftFirmwareCoreError.invalidArchivePath(
+            "forbidden device-private root key path: \(path)"
+          )
+        }
+      }
+    }
+
+    /// Strict validator for `vendorfw` manifest paths: rejects ASCII whitespace, control
+    /// characters, and forbidden device-private `MSRk-*` names.
     public static func validateVendorFirmwarePath(_ raw: String) throws -> String {
       let clean = try validateMemberPath(raw)
+      try rejectForbiddenRootKeyPath(clean)
       for byte in clean.utf8 {
         if byte <= 0x20 || byte >= 0x7F {
           throw SwiftFirmwareCoreError.invalidArchivePath(
@@ -1900,6 +1951,7 @@
 
       for entry in sortedEntries {
         let cleanPath = try SwiftArchivePathValidator.validateMemberPath(entry.path)
+        try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(cleanPath)
         guard !seen.contains(cleanPath) else {
           throw SwiftFirmwareCoreError.duplicateArchiveEntry(cleanPath)
         }
@@ -1930,6 +1982,7 @@
           try writer.addRegularFile(path: cleanPath, data: data, mode: mode & 0o777)
           regularCount += 1
         case .symlink(let target):
+          try SwiftArchivePathValidator.rejectForbiddenRootKeyPath(target)
           try writer.addSymlink(path: cleanPath, target: target)
         }
       }
@@ -1939,50 +1992,35 @@
       return try SwiftDeterministicGzip.compress(writer.finalize())
     }
 
-    /// Transactionally writes the exact 5-artifact contract into `outputDirectory` (`0700`),
-    /// using FD-confined `mkdirat`/`openat` + `O_NOFOLLOW` + `fsync`.
+    /// Atomically publishes the exact 5-artifact contract into `outputDirectory` (`0700`),
+    /// using component-by-component FD-confined `mkdirat`/`openat` + `O_NOFOLLOW` + checked `fsync`,
+    /// followed by ONE single atomic `renameat` replacing either an absent slot or an empty directory.
     ///
-    /// Fails closed if `outputDirectory` is a symlink or already contains stale entries
-    /// (preventing stale `vendorfw/u-boot/asmedia/asm2214a-apple.bin` or mixed artifacts).
-    /// Cleans up its private staging tree on any error.
+    /// Fails closed if any non-system ancestor or `outputDirectory` itself is a symlink, or if
+    /// `outputDirectory` already contains entries. Cleans up its private staging tree on any error.
     public func writeOutputContract(
       to outputDirectory: URL,
       fallbackEntries: [SwiftFallbackArchiveEntry]
     ) throws -> SwiftFirmwareOutputArtifacts {
+      try writeOutputContract(
+        to: outputDirectory, fallbackEntries: fallbackEntries, beforePublish: nil)
+    }
+
+    internal func writeOutputContract(
+      to outputDirectory: URL,
+      fallbackEntries: [SwiftFallbackArchiveEntry],
+      beforePublish: ((_ stagingFD: Int32) throws -> Void)?
+    ) throws -> SwiftFirmwareOutputArtifacts {
       let vendorArtifacts = try buildVendorArtifacts()
       let fallbackTarGz = try Self.buildFallbackArchive(entries: fallbackEntries)
 
-      let parentURL = outputDirectory.deletingLastPathComponent()
-      let targetName = outputDirectory.lastPathComponent
-      guard !targetName.isEmpty, targetName != ".", targetName != ".." else {
-        throw SwiftFirmwareCoreError.ioFailed(
-          "invalid output directory name: \(outputDirectory.path)")
-      }
-
-      // Open parent directory without trailing symlink follow; create intermediate parents if absent.
-      if !FileManager.default.fileExists(atPath: parentURL.path) {
-        do {
-          try FileManager.default.createDirectory(
-            at: parentURL,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-          )
-        } catch {
-          throw SwiftFirmwareCoreError.ioFailed(
-            "failed to create parent directory \(parentURL.path): \(error)"
-          )
-        }
-      }
-
-      let parentFD = open(parentURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-      guard parentFD >= 0 else {
-        throw SwiftFirmwareCoreError.ioFailed(
-          "cannot open output parent \(parentURL.path) (errno \(errno))"
-        )
-      }
+      let (parentFD, targetName) = try SwiftBoundedFileReader.openParentAndLeaf(
+        for: outputDirectory,
+        createMissingParents: true
+      )
       defer { close(parentFD) }
 
-      // Determine whether outputDirectory already exists.
+      // Determine whether outputDirectory already exists without following symlinks.
       var existingStat = stat()
       let targetExists = fstatat(parentFD, targetName, &existingStat, AT_SYMLINK_NOFOLLOW) == 0
       if targetExists {
@@ -2006,6 +2044,10 @@
             "output directory is not empty (refusing to mix with stale artifacts): \(outputDirectory.path)"
           )
         }
+      } else if errno != ENOENT {
+        throw SwiftFirmwareCoreError.ioFailed(
+          "cannot stat output slot \(outputDirectory.path) (errno \(errno))"
+        )
       }
 
       // Stage all artifacts inside a private 0700 sibling directory first.
@@ -2074,51 +2116,26 @@
           name: "asm2214a-apple.bin",
           relativePath: "vendorfw/u-boot/asmedia/asm2214a-apple.bin"
         )
-        _ = fsync(asmediaFD)
-        _ = fsync(ubootFD)
+        try Self.checkedFsync(asmediaFD, label: "vendorfw/u-boot/asmedia")
+        try Self.checkedFsync(ubootFD, label: "vendorfw/u-boot")
       }
-      _ = fsync(vendorFD)
-      _ = fsync(asahiFD)
-      _ = fsync(stagingFD)
+      try Self.checkedFsync(vendorFD, label: "vendorfw")
+      try Self.checkedFsync(asahiFD, label: "asahi")
+      try Self.checkedFsync(stagingFD, label: stagingName)
 
-      // Publish transactionally!
-      if !targetExists {
-        guard renameat(parentFD, stagingName, parentFD, targetName) == 0 else {
-          throw SwiftFirmwareCoreError.ioFailed(
-            "failed to publish output directory \(targetName) (errno \(errno))"
-          )
-        }
-        stagingCommitted = true
-        _ = fsync(parentFD)
-      } else {
-        let targetFD = openat(
-          parentFD, targetName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard targetFD >= 0 else {
-          throw SwiftFirmwareCoreError.ioFailed(
-            "failed to reopen existing output directory \(targetName) (errno \(errno))"
-          )
-        }
-        defer { close(targetFD) }
-        guard fchmod(targetFD, 0o700) == 0 else {
-          throw SwiftFirmwareCoreError.ioFailed("failed to chmod 0700 output directory")
-        }
-        guard renameat(stagingFD, "vendorfw", targetFD, "vendorfw") == 0 else {
-          throw SwiftFirmwareCoreError.ioFailed(
-            "failed to publish vendorfw into output directory (errno \(errno))"
-          )
-        }
-        if renameat(stagingFD, "asahi", targetFD, "asahi") != 0 {
-          let err = errno
-          Self.removeTreeAt(parentFD: targetFD, name: "vendorfw")
-          throw SwiftFirmwareCoreError.ioFailed(
-            "failed to publish asahi into output directory (errno \(err))"
-          )
-        }
-        _ = fsync(targetFD)
-        _ = fsync(parentFD)
-        Self.removeTreeAt(parentFD: parentFD, name: stagingName)
-        stagingCommitted = true
+      if let beforePublish {
+        try beforePublish(stagingFD)
       }
+
+      // Single atomic renameat works identically for both absent target and existing empty directory
+      // (POSIX/APFS atomically replaces an empty target dir and rejects non-empty targets with ENOTEMPTY).
+      guard renameat(parentFD, stagingName, parentFD, targetName) == 0 else {
+        throw SwiftFirmwareCoreError.ioFailed(
+          "failed to atomically publish output directory \(targetName) (errno \(errno))"
+        )
+      }
+      stagingCommitted = true
+      try Self.checkedFsync(parentFD, label: "output parent")
 
       return SwiftFirmwareOutputArtifacts(
         outputDirectory: outputDirectory,
@@ -2129,6 +2146,12 @@
         allFirmwareTarGz: fallbackSummary,
         manifestLines: vendorArtifacts.manifestLines
       )
+    }
+
+    private static func checkedFsync(_ fd: Int32, label: String) throws {
+      guard fsync(fd) == 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("fsync failed for \(label) (errno \(errno))")
+      }
     }
 
     private static func createAndOpenSubdir(parentFD: Int32, name: String) throws -> Int32 {
@@ -2324,17 +2347,24 @@
   }
 
   /// Bounded, FD-confined, symlink-safe file reader used across all pure-Swift firmware parsers.
+  /// Walks every path component from `/` with `O_NOFOLLOW`, permitting ONLY verified macOS
+  /// system root symlinks (`/var -> private/var`, `/tmp -> private/tmp`, `/etc -> private/etc`)
+  /// matching `omarchy_stub_worker.py:_reject_symlink_ancestors`.
   enum SwiftBoundedFileReader {
     static let defaultMaxFileBytes = 64 * 1024 * 1024
     static let defaultReader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
+    private static let allowedSystemRootSymlinks: [String: String] = [
+      "var": "private/var",
+      "tmp": "private/tmp",
+      "etc": "private/etc",
+    ]
 
     static func readRegularFile(
       at url: URL,
       maxBytes: Int = defaultMaxFileBytes,
-      followSymlinks: Bool = false,
       reader: any SwiftFirmwareFileReading = defaultReader
     ) throws -> Data {
-      try reader.readRegularFile(at: url, maxBytes: maxBytes, followSymlinks: followSymlinks)
+      try reader.readRegularFile(at: url, maxBytes: maxBytes)
     }
 
     static func readRegularFileAt(
@@ -2354,16 +2384,16 @@
 
     static func readRegularFileDirect(
       at url: URL,
-      maxBytes: Int = defaultMaxFileBytes,
-      followSymlinks: Bool = false
+      maxBytes: Int = defaultMaxFileBytes
     ) throws -> Data {
-      let flags = O_RDONLY | O_CLOEXEC | (followSymlinks ? 0 : O_NOFOLLOW)
-      let fd = open(url.path, flags)
-      guard fd >= 0 else {
-        throw SwiftFirmwareCoreError.ioFailed("cannot open \(url.path) (errno \(errno))")
-      }
-      defer { close(fd) }
-      return try readBoundedFromFD(fd, label: url.path, maxBytes: maxBytes)
+      let (parentFD, leafName) = try openParentAndLeaf(for: url, createMissingParents: false)
+      defer { close(parentFD) }
+      return try readRegularFileAtDirect(
+        dirFD: parentFD,
+        name: leafName,
+        logicalPath: url.path,
+        maxBytes: maxBytes
+      )
     }
 
     static func readRegularFileAtDirect(
@@ -2378,6 +2408,199 @@
       }
       defer { close(fd) }
       return try readBoundedFromFD(fd, label: logicalPath, maxBytes: maxBytes)
+    }
+
+    /// Validates `url` path syntax and splits into raw components (rejecting `..`, `\0`, `\\`,
+    /// control characters, or empty paths).
+    private static func validatedAbsoluteComponents(of url: URL) throws -> [String] {
+      let raw = url.path
+      guard !raw.isEmpty,
+        raw.hasPrefix("/"),
+        !raw.contains("\\"),
+        !raw.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F })
+      else {
+        throw SwiftFirmwareCoreError.invalidArchivePath("invalid filesystem path: \(raw)")
+      }
+      var parts: [String] = []
+      for sub in raw.split(separator: "/") {
+        if sub == "." { continue }
+        if sub == ".." {
+          throw SwiftFirmwareCoreError.invalidArchivePath("path traversal forbidden: \(raw)")
+        }
+        parts.append(String(sub))
+      }
+      return parts
+    }
+
+    /// Opens a directory chain component-by-component from `/` using `O_NOFOLLOW` on every
+    /// non-system path component. If `createMissing` is `true`, creates absent intermediate
+    /// directories with `mkdirat(..., 0o700)` + `fchmod` + checked `fsync`.
+    /// When `allowMissing` is `true`, returns `nil` on `ENOENT` instead of throwing (while
+    /// still rejecting symlink ancestors, traversal, and non-directory components).
+    static func openDirectoryChain(
+      components: [String],
+      originalPath: String,
+      allowRootSystemSymlink: Bool,
+      createMissing: Bool = false,
+      allowMissing: Bool = false
+    ) throws -> Int32? {
+      var curFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      guard curFD >= 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("cannot open root directory (errno \(errno))")
+      }
+      var success = false
+      defer {
+        if !success {
+          close(curFD)
+        }
+      }
+
+      // Expand only verified macOS system root symlinks (/var, /tmp, /etc -> private/<name>)
+      // when they are ancestor components (never when they are the leaf itself).
+      var expanded = components
+      if allowRootSystemSymlink, !expanded.isEmpty,
+        let expectedTarget = allowedSystemRootSymlinks[expanded[0]]
+      {
+        let first = expanded[0]
+        var st = stat()
+        if fstatat(curFD, first, &st, AT_SYMLINK_NOFOLLOW) == 0,
+          (st.st_mode & S_IFMT) == S_IFLNK
+        {
+          var linkBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+          let count = readlinkat(curFD, first, &linkBuf, linkBuf.count - 1)
+          guard count > 0 else {
+            throw SwiftFirmwareCoreError.ioFailed("cannot readlink /\(first)")
+          }
+          let actualTarget = decodeCStringBuffer(linkBuf, length: count)
+          guard actualTarget == expectedTarget else {
+            throw SwiftFirmwareCoreError.invalidArchivePath(
+              "system symlink /\(first) points to unexpected target \(actualTarget)"
+            )
+          }
+          expanded.removeFirst()
+          expanded.insert(contentsOf: ["private", first], at: 0)
+        }
+      }
+
+      for component in expanded {
+        var nextFD = openat(curFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if nextFD < 0 && errno == ENOENT {
+          if allowMissing {
+            return nil
+          }
+          if createMissing {
+            if mkdirat(curFD, component, 0o700) == 0 {
+              guard fsync(curFD) == 0 else {
+                throw SwiftFirmwareCoreError.ioFailed(
+                  "fsync parent of \(component) in \(originalPath) failed (errno \(errno))"
+                )
+              }
+              nextFD = openat(curFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+              if nextFD >= 0 {
+                guard fchmod(nextFD, 0o700) == 0 else {
+                  close(nextFD)
+                  throw SwiftFirmwareCoreError.ioFailed("fchmod 0700 \(component) failed")
+                }
+              }
+            } else if errno == EEXIST {
+              nextFD = openat(curFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            } else {
+              throw SwiftFirmwareCoreError.ioFailed(
+                "mkdirat \(component) in \(originalPath) failed (errno \(errno))"
+              )
+            }
+          }
+        }
+        guard nextFD >= 0 else {
+          let err = errno
+          if err == ELOOP || err == ENOTDIR {
+            throw SwiftFirmwareCoreError.invalidArchivePath(
+              "symlink or non-directory ancestor forbidden in path: \(originalPath)"
+            )
+          }
+          throw SwiftFirmwareCoreError.ioFailed(
+            "cannot open directory component \(component) in \(originalPath) (errno \(err))"
+          )
+        }
+        close(curFD)
+        curFD = nextFD
+      }
+
+      success = true
+      return curFD
+    }
+
+    /// Opens the confined parent directory FD of `url` (rejecting any non-system symlink ancestors)
+    /// and returns `(parentFD, leafName)`.
+    static func openParentAndLeaf(
+      for url: URL,
+      createMissingParents: Bool = false
+    ) throws -> (parentFD: Int32, leafName: String) {
+      let parts = try validatedAbsoluteComponents(of: url)
+      guard let leafName = parts.last, !leafName.isEmpty else {
+        throw SwiftFirmwareCoreError.invalidArchivePath("missing leaf component in \(url.path)")
+      }
+      let parentComponents = Array(parts.dropLast())
+      guard
+        let parentFD = try openDirectoryChain(
+          components: parentComponents,
+          originalPath: url.path,
+          allowRootSystemSymlink: !parentComponents.isEmpty,
+          createMissing: createMissingParents,
+          allowMissing: false
+        )
+      else {
+        throw SwiftFirmwareCoreError.ioFailed("missing parent directory for \(url.path)")
+      }
+      return (parentFD, leafName)
+    }
+
+    static func openConfinedDirectory(at url: URL) throws -> Int32 {
+      let parts = try validatedAbsoluteComponents(of: url)
+      guard
+        let dirFD = try openDirectoryChain(
+          components: parts,
+          originalPath: url.path,
+          allowRootSystemSymlink: parts.count >= 2,
+          createMissing: false,
+          allowMissing: false
+        )
+      else {
+        throw SwiftFirmwareCoreError.ioFailed("missing directory \(url.path)")
+      }
+      return dirFD
+    }
+
+    /// Descriptor-confined `lstat` equivalent: walks every ancestor from `/` with `O_NOFOLLOW`
+    /// (permitting only verified macOS system root symlinks) and stats the leaf via
+    /// `fstatat(..., AT_SYMLINK_NOFOLLOW)`. Returns `nil` only when an ancestor or leaf is absent
+    /// (`ENOENT`), while still throwing on symlink ancestors or non-directory ancestors.
+    static func statConfinedLeaf(at url: URL) throws -> stat? {
+      let parts = try validatedAbsoluteComponents(of: url)
+      guard let leafName = parts.last, !leafName.isEmpty else {
+        throw SwiftFirmwareCoreError.invalidArchivePath("missing leaf component in \(url.path)")
+      }
+      let parentComponents = Array(parts.dropLast())
+      guard
+        let parentFD = try openDirectoryChain(
+          components: parentComponents,
+          originalPath: url.path,
+          allowRootSystemSymlink: !parentComponents.isEmpty,
+          createMissing: false,
+          allowMissing: true
+        )
+      else {
+        return nil
+      }
+      defer { close(parentFD) }
+      var st = stat()
+      if fstatat(parentFD, leafName, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+        if errno == ENOENT {
+          return nil
+        }
+        throw SwiftFirmwareCoreError.ioFailed("fstatat failed for \(url.path) (errno \(errno))")
+      }
+      return st
     }
 
     private static func readBoundedFromFD(
@@ -2414,14 +2637,6 @@
         result.append(contentsOf: chunk[0..<count])
       }
       return result
-    }
-
-    static func openConfinedDirectory(at url: URL) throws -> Int32 {
-      let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-      guard fd >= 0 else {
-        throw SwiftFirmwareCoreError.ioFailed("cannot open directory \(url.path) (errno \(errno))")
-      }
-      return fd
     }
 
     static func openConfinedSubdir(dirFD: Int32, name: String, label: String) throws -> Int32 {
@@ -2465,125 +2680,23 @@
       }
     }
 
-    /// Resolves `candidate` strictly inside `resolvedRoot`, rejecting escaping symlinks.
-    /// Returns `nil` when absent or when a confined symlink is dangling.
-    static func resolveConfined(
-      _ candidate: URL,
-      within resolvedRoot: URL
-    ) throws -> URL? {
-      var lst = stat()
-      if lstat(candidate.path, &lst) != 0 {
-        if errno == ENOENT || errno == ENOTDIR {
-          return nil
-        }
-        throw SwiftFirmwareCoreError.ioFailed("lstat failed for \(candidate.path) (errno \(errno))")
-      }
-
-      let rootPath = normalizePOSIXPath(resolvedRoot.path)
-      let rootPrefix = rootPath == "/" ? "/" : rootPath + "/"
-
-      var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
-      if realpath(candidate.path, &resolvedBuf) != nil {
-        let resolvedStr = normalizePOSIXPath(decodeCStringBuffer(resolvedBuf))
-        guard resolvedStr == rootPath || resolvedStr.hasPrefix(rootPrefix) else {
-          throw SwiftFirmwareCoreError.invalidArchivePath(
-            "path escapes source root: \(candidate.path)")
-        }
-        return URL(fileURLWithPath: resolvedStr)
-      }
-
-      if errno == ENOENT || errno == ENOTDIR {
-        let resolvedLexical = try resolveLexicalSymlinkChain(candidate.path)
-        guard resolvedLexical == rootPath || resolvedLexical.hasPrefix(rootPrefix) else {
-          throw SwiftFirmwareCoreError.invalidArchivePath(
-            "dangling symlink escapes source root: \(candidate.path)"
-          )
-        }
-        return nil
-      }
-
-      throw SwiftFirmwareCoreError.ioFailed(
-        "realpath failed for \(candidate.path) (errno \(errno))")
-    }
-
-    static func normalizePOSIXPath(_ raw: String) -> String {
-      let isAbs = raw.hasPrefix("/")
-      var stack: [Substring] = []
-      for part in raw.split(separator: "/") {
-        if part == "." || part.isEmpty {
-          continue
-        }
-        if part == ".." {
-          if !stack.isEmpty && stack.last != ".." {
-            stack.removeLast()
-          } else if !isAbs {
-            stack.append("..")
-          }
-        } else {
-          stack.append(part)
-        }
-      }
-      let joined = stack.joined(separator: "/")
-      return isAbs ? "/" + joined : (joined.isEmpty ? "." : joined)
-    }
-
-    private static func resolveLexicalSymlinkChain(_ path: String, maxHops: Int = 40) throws
-      -> String
-    {
-      let candidateURL = URL(fileURLWithPath: path)
-      let parentURL = candidateURL.deletingLastPathComponent()
-      let resolvedParent =
-        (try? realpathURL(of: parentURL).path) ?? normalizePOSIXPath(parentURL.path)
-      var current = normalizePOSIXPath(
-        (resolvedParent == "/" ? "" : resolvedParent) + "/" + candidateURL.lastPathComponent
-      )
-      for _ in 0..<maxHops {
-        var st = stat()
-        if lstat(current, &st) != 0 {
-          return current
-        }
-        guard (st.st_mode & S_IFMT) == S_IFLNK else {
-          return current
-        }
-        var linkBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
-        let count = readlink(current, &linkBuf, linkBuf.count - 1)
-        guard count > 0 else {
-          throw SwiftFirmwareCoreError.invalidArchivePath("unreadable symlink: \(current)")
-        }
-        linkBuf[count] = 0
-        let target = decodeCStringBuffer(linkBuf, length: count)
-        if target.hasPrefix("/") {
-          current = normalizePOSIXPath(target)
-        } else {
-          let parent = (current as NSString).deletingLastPathComponent
-          current = normalizePOSIXPath((parent == "/" ? "" : parent) + "/" + target)
-        }
-      }
-      throw SwiftFirmwareCoreError.invalidArchivePath("symlink loop detected: \(path)")
-    }
-
-    static func realpathURL(of url: URL) throws -> URL {
-      var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-      guard realpath(url.path, &buf) != nil else {
-        throw SwiftFirmwareCoreError.ioFailed("cannot resolve \(url.path) (errno \(errno))")
-      }
-      return URL(fileURLWithPath: decodeCStringBuffer(buf))
-    }
-
     static func decodeCStringBuffer(_ buffer: [CChar], length: Int? = nil) -> String {
       let count = length ?? (buffer.firstIndex(of: 0) ?? buffer.count)
       return String(decoding: buffer.prefix(count).map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
-    /// Descriptor-relative recursive verification that `root` contains zero symlinks,
-    /// special files, or unbounded nesting.
+    /// Descriptor-relative recursive verification that `root` and all non-system ancestors
+    /// contain zero symlinks, special files, or unbounded nesting.
     static func ensureNoSymlinks(
       in root: URL,
       maxEntries: Int = 50_000,
       maxDepth: Int = 32
     ) throws {
+      let (parentFD, leafName) = try openParentAndLeaf(for: root, createMissingParents: false)
+      defer { close(parentFD) }
+
       var rootStat = stat()
-      guard lstat(root.path, &rootStat) == 0 else {
+      guard fstatat(parentFD, leafName, &rootStat, AT_SYMLINK_NOFOLLOW) == 0 else {
         throw SwiftFirmwareCoreError.ioFailed("missing input path: \(root.path)")
       }
       let rootFmt = rootStat.st_mode & S_IFMT
@@ -2635,7 +2748,7 @@
         }
       }
 
-      let rootFD = try openConfinedDirectory(at: root)
+      let rootFD = try openConfinedSubdir(dirFD: parentFD, name: leafName, label: root.path)
       defer { close(rootFD) }
       try walkFD(rootFD, pathLabel: root.path, depth: 0)
     }

@@ -46,6 +46,34 @@ EXPECTED_BRANDING_PATHS = {
     "m1n1/data/bootlogo_256.bin": "Engine/overlay/m1n1/data/bootlogo_256.bin",
 }
 
+EXPECTED_RESTORE_IMAGE_RECIPE_PATHS = frozenset(
+    {
+        "Engine/RestoreImage/LICENSE",
+        "Engine/RestoreImage/Package.swift",
+        "Engine/RestoreImage/README.md",
+        "Engine/RestoreImage/Reference/generate.sh",
+        "Engine/RestoreImage/Reference/swift_aea_test.go",
+        "Engine/RestoreImage/Reference/swift_vectors_test.go",
+        "Engine/RestoreImage/Sources/RestoreImageCLI/CLI.swift",
+        "Engine/RestoreImage/Sources/RestoreImageCore/Archive.swift",
+        "Engine/RestoreImage/Sources/RestoreImageCore/Compression.swift",
+        "Engine/RestoreImage/Sources/RestoreImageCore/Ranges.swift",
+        "Engine/RestoreImage/Sources/RestoreImageCore/Recipe.swift",
+        "Engine/RestoreImage/Sources/RestoreImageCore/Support.swift",
+        "Engine/RestoreImage/Sources/RestoreImageCore/Transport.swift",
+        "Engine/RestoreImage/Sources/RestoreImageCore/WorkDirectory.swift",
+        "Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/go-aea.json",
+        "Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/go-vectors.json",
+        "Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/j700-25G83-ranges.json",
+        "Engine/RestoreImage/Tests/RestoreImageCoreTests/RestoreImageTests.swift",
+        "Engine/RestoreImage/Tests/RestoreImageCoreTests/TransportTests.swift",
+        "Engine/RestoreImage/Tests/RestoreImageCoreTests/WorkspaceTests.swift",
+        "Engine/RestoreImage/build-record.json",
+        "Engine/RestoreImage/build.sh",
+        "Engine/verify-restore-image.py",
+    }
+)
+
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
@@ -302,6 +330,12 @@ def _verify_aura_stage1(repo_root: Path, section: dict) -> None:
         "aura_stage1.swift_implementation",
         expected_path="Recovery/Sources/Account/AuraStage1.swift",
     ).decode("utf-8")
+    first_line = swift_text.splitlines()[0] if swift_text.splitlines() else ""
+    expected_ref_header = f"aurora-silicon/aurora-installer {ref['commit_prefix']}"
+    if expected_ref_header not in first_line:
+        raise ValueError(
+            f"AuraStage1.swift line 1 missing upstream reference {expected_ref_header!r}"
+        )
     if section["config_magic"] not in swift_text:
         raise ValueError("AuraStage1.swift missing expected config_magic")
     observed_pairs = [
@@ -540,6 +574,14 @@ def _verify_restore_image_decoder(repo_root: Path, section: dict) -> None:
             raise ValueError(f"duplicate restore_image_decoder.recipe_files entry: {rel}")
         recipe_by_path[rel] = rec
         _verify_pinned_file(repo_root, rec, f"restore_image_decoder.recipe_files[{idx}]")
+
+    if set(recipe_by_path) != EXPECTED_RESTORE_IMAGE_RECIPE_PATHS:
+        missing = sorted(EXPECTED_RESTORE_IMAGE_RECIPE_PATHS - set(recipe_by_path))
+        extra = sorted(set(recipe_by_path) - EXPECTED_RESTORE_IMAGE_RECIPE_PATHS)
+        raise ValueError(
+            "restore_image_decoder.recipe_files inventory incomplete "
+            f"(missing={missing}, extra={extra})"
+        )
 
     for named_label, named_rec in (
         ("build_record", build_record_rec),
