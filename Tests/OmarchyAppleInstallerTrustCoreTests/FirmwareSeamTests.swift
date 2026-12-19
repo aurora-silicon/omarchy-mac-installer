@@ -1270,11 +1270,10 @@
       guard FileManager.default.fileExists(atPath: cachedEngine.path) else {
         throw XCTSkip("locked .28 engine archive not cached on this machine")
       }
-      XCTAssertEqual(
-        sha256Hex(try Data(contentsOf: cachedEngine)),
-        expected28SHA256,
-        "locked .28 engine archive SHA-256 mismatch"
-      )
+      guard sha256Hex(try Data(contentsOf: cachedEngine)) == expected28SHA256 else {
+        XCTFail("locked .28 engine archive SHA-256 mismatch")
+        return
+      }
 
       let pkgDir = try makePrivateDir("real-28-asahi-pkg")
       // Extract ONLY asahi_firmware/*.py from the locked .28 archive.
@@ -2271,7 +2270,8 @@
       XCTAssertNil(ioReadBundle.manifest.iscFactory.sealRecord)
       XCTAssertNil(ioReadBundle.manifest.ioregSnapshots.bwc2Record)
 
-      // ...while security violations on an optional Neo snapshot STILL fail fatal!
+      // ...while security/unfamiliar errors (e.g. symlinkInputRejected or
+      // FirmwareAcquisitionManifestError.symlinkEncountered) STILL fail fatal (R3-B1)!
       let secSnapReader = MockLiveFirmwareReader()
       secSnapReader.ioregErrors[.chosen] = PrivilegedFirmwareAcquisitionError.symlinkInputRejected(
         "ioreg_snapshots/chosen.plist"
@@ -2286,6 +2286,43 @@
         XCTAssertEqual(
           error as? PrivilegedFirmwareAcquisitionError,
           .symlinkInputRejected("ioreg_snapshots/chosen.plist")
+        )
+      }
+
+      let manifestSecSnapReader = MockLiveFirmwareReader()
+      manifestSecSnapReader.ioregErrors[.chosen] =
+        FirmwareAcquisitionManifestError.symlinkEncountered("ioreg_snapshots/chosen.plist")
+      XCTAssertThrowsError(
+        try PrivilegedFirmwareAcquisition().acquire(
+          request: FirmwareAcquisitionRequest.standard(for: hostNeoOpt),
+          reader: manifestSecSnapReader,
+          stagingParentDirectory: stagingParent
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? FirmwareAcquisitionManifestError,
+          .symlinkEncountered("ioreg_snapshots/chosen.plist")
+        )
+      }
+
+      let manifestSecFactoryReader = MockLiveFirmwareReader()
+      manifestSecFactoryReader.ioregSnapshots[.armIOSPI2] = spi2PresentPlist
+      manifestSecFactoryReader.factoryEntries = [
+        LiveFactoryEntryDescriptor(name: "seal-0000", sizeBytes: 16)
+      ]
+      manifestSecFactoryReader.factoryReadErrors = [
+        "seal-0000": FirmwareAcquisitionManifestError.symlinkEncountered("seal-0000")
+      ]
+      XCTAssertThrowsError(
+        try PrivilegedFirmwareAcquisition().acquire(
+          request: FirmwareAcquisitionRequest.standard(for: hostNeoOpt),
+          reader: manifestSecFactoryReader,
+          stagingParentDirectory: stagingParent
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? FirmwareAcquisitionManifestError,
+          .symlinkEncountered("seal-0000")
         )
       }
 
@@ -2410,6 +2447,31 @@
       ) { error in
         guard case .invalidTarArchive = error as? FirmwareOutputContractError else {
           return XCTFail("expected invalidTarArchive for unconsumed PAX header, got \(error)")
+        }
+      }
+
+      // R3-N2: Empty trailing local PAX 'x' header (size == 0) is also rejected.
+      var emptyPaxHeader = [UInt8](repeating: 0, count: 512)
+      for (i, b) in Array("PaxHeader/empty".utf8).enumerated() { emptyPaxHeader[i] = b }
+      for (i, b) in Array("0000644\0".utf8).enumerated() { emptyPaxHeader[100 + i] = b }
+      for (i, b) in Array("00000000000\0".utf8).enumerated() { emptyPaxHeader[124 + i] = b }
+      emptyPaxHeader[156] = 0x78  // PAX 'x'
+      for i in 148..<156 { emptyPaxHeader[i] = 0x20 }
+      let emptyPaxSum = emptyPaxHeader.reduce(UInt64(0)) { $0 + UInt64($1) }
+      for (i, b) in Array(String(format: "%06o\0 ", emptyPaxSum).utf8).enumerated() {
+        emptyPaxHeader[148 + i] = b
+      }
+      var emptyDanglingPaxTar = Data(emptyPaxHeader)
+      emptyDanglingPaxTar.append(Data(repeating: 0, count: 1024))
+      XCTAssertThrowsError(
+        try FirmwareOutputContractVerifier.parseAndValidateTar(
+          emptyDanglingPaxTar,
+          label: "empty-dangling-pax.tar",
+          requireRegularFiles: false
+        )
+      ) { error in
+        guard case .invalidTarArchive = error as? FirmwareOutputContractError else {
+          return XCTFail("expected invalidTarArchive for empty unconsumed PAX header, got \(error)")
         }
       }
     }

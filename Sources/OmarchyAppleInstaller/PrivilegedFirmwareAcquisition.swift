@@ -730,11 +730,12 @@
       return verifiedBundle
     }
 
-    /// Unified classifier for optional Neo peripheral acquisition failures:
-    /// security, integrity, cap, and staging-persistence errors ALWAYS fail
-    /// fatal, while missing/invalid optional peripheral inputs and reader
-    /// unavailability errors degrade cleanly so the offline worker emits the
-    /// standardized optional warning.
+    /// Unified fail-closed classifier for optional Neo peripheral acquisition
+    /// failures: defaults to fatal (`false`) for any unfamiliar error type and
+    /// explicitly allowlists ONLY recoverable optional peripheral validation
+    /// errors and standard read-unavailability I/O errors so security/integrity
+    /// errors (including `FirmwareAcquisitionManifestError`) can never be
+    /// downgraded to optional warnings.
     private func isRecoverableOptionalError(_ error: any Error) -> Bool {
       if let acqError = error as? PrivilegedFirmwareAcquisitionError {
         switch acqError {
@@ -745,7 +746,24 @@
           return false
         }
       }
-      return true
+      if let posix = error as? POSIXError {
+        switch posix.code {
+        case .ENOENT, .ENXIO, .EIO, .ENODEV, .EACCES, .ENOTDIR:
+          return true
+        default:
+          return false
+        }
+      }
+      if let cocoa = error as? CocoaError {
+        switch cocoa.code {
+        case .fileNoSuchFile, .fileReadNoSuchFile, .fileReadNoPermission, .fileReadUnknown,
+          .fileReadInapplicableStringEncoding, .fileReadCorruptFile:
+          return true
+        default:
+          return false
+        }
+      }
+      return false
     }
 
     private func captureFactoryEntries(

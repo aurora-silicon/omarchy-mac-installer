@@ -654,6 +654,7 @@
       var regularFiles: Set<String> = []
       var globalPAX: [String: String] = [:]
       var nextPAX: [String: String] = [:]
+      var hasPendingPAX = false
       var nextGNULongName: String?
       var nextGNULongLink: String?
       var zeroBlockCount = 0
@@ -744,6 +745,7 @@
           )
           if typeFlag == 0x78 {
             nextPAX = paxAttrs
+            hasPendingPAX = true
           } else {
             for (k, v) in paxAttrs { globalPAX[k] = v }
           }
@@ -770,6 +772,7 @@
         // Consume pending extended attributes for this entry.
         defer {
           nextPAX = [:]
+          hasPendingPAX = false
           nextGNULongName = nil
           nextGNULongLink = nil
         }
@@ -872,7 +875,7 @@
           "\(label) is truncated (missing end-of-archive zero blocks)"
         )
       }
-      guard nextPAX.isEmpty, nextGNULongName == nil, nextGNULongLink == nil else {
+      guard !hasPendingPAX, nextPAX.isEmpty, nextGNULongName == nil, nextGNULongLink == nil else {
         throw FirmwareOutputContractError.invalidTarArchive(
           "\(label) has trailing unconsumed PAX or GNU extended header"
         )

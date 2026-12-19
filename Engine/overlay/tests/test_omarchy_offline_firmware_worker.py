@@ -1542,7 +1542,100 @@ class AtomicResultRollbackTests(unittest.TestCase):
         self.assertEqual(fsync_after_fail, 1)
         self.assertEqual(os.listdir(self.output), [])
 
+    def test_stage_fd_close_failure_does_not_abort_rollback_or_double_close(self):
+        real_rename = os.rename
+        real_close = os.close
+        real_fsync = os.fsync
+        real_open = os.open
+
+        # Case 1: partial rename fails AND closing stage_fd raises OSError -> rollback & fsync still run.
+        rename_failed = False
+        stage_fd_active: int | None = None
+        stage_close_calls = 0
+        rollback_fsync_count = 0
+
+        def open_tracking(path, flags, mode=0o777, *, dir_fd=None):
+            nonlocal stage_fd_active
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if not rename_failed and isinstance(path, str) and path.startswith(".omarchy-publish-"):
+                stage_fd_active = fd
+            return fd
+
+        def fail_second_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            nonlocal rename_failed
+            if src == "asahi" and dst == "asahi":
+                rename_failed = True
+                raise OSError(errno.ENOSPC, "no space left on device")
+            return real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        def fail_stage_close(fd):
+            nonlocal stage_fd_active, stage_close_calls
+            if rename_failed and stage_fd_active is not None and fd == stage_fd_active:
+                stage_close_calls += 1
+                stage_fd_active = None
+                real_close(fd)
+                raise OSError(errno.EIO, "stage close I/O error")
+            return real_close(fd)
+
+        def track_fsync(fd):
+            nonlocal rollback_fsync_count
+            if rename_failed:
+                rollback_fsync_count += 1
+            return real_fsync(fd)
+
+        with (
+            mock.patch.object(os, "open", side_effect=open_tracking),
+            mock.patch.object(os, "rename", side_effect=fail_second_rename),
+            mock.patch.object(os, "close", side_effect=fail_stage_close),
+            mock.patch.object(os, "fsync", side_effect=track_fsync),
+        ):
+            with self.assertRaises(worker.OfflineWorkerError) as ctx:
+                worker.execute_offline_parse(self.bundle, self.output, firmware_modules=self.fw)
+        self.assertEqual(stage_close_calls, 1)
+        self.assertGreaterEqual(rollback_fsync_count, 1)
+        self.assertIn("close stage_dir", ctx.exception.safe_message)
+        self.assertEqual(os.listdir(self.output), [])
+
+        # Case 2: normal post-rename os.close(stage_fd) raises OSError -> NOT double-closed in except!
+        stage_fd_2: int | None = None
+        close_attempts_2 = 0
+        opened_after_close_2 = False
+
+        def open_tracking_2(path, flags, mode=0o777, *, dir_fd=None):
+            nonlocal stage_fd_2, opened_after_close_2
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if isinstance(path, str) and path.startswith(".omarchy-publish-"):
+                stage_fd_2 = fd
+            elif close_attempts_2 > 0 and fd == stage_fd_2:
+                opened_after_close_2 = True
+            return fd
+
+        def fail_normal_stage_close(fd):
+            nonlocal close_attempts_2
+            if stage_fd_2 is not None and fd == stage_fd_2 and not opened_after_close_2:
+                close_attempts_2 += 1
+                real_close(fd)
+                raise OSError(errno.EIO, "post-rename stage close failed")
+            return real_close(fd)
+
+        with (
+            mock.patch.object(os, "open", side_effect=open_tracking_2),
+            mock.patch.object(os, "close", side_effect=fail_normal_stage_close),
+        ):
+            with self.assertRaises(OSError):
+                worker.execute_offline_parse(self.bundle, self.output, firmware_modules=self.fw)
+        self.assertEqual(close_attempts_2, 1)
+        self.assertEqual(os.listdir(self.output), [])
+
+        # R3-N4: Long primary error never truncates "; rollback failed: ..." tail.
+        combined = worker._format_error_with_rollback("X" * 900, ["rollback vendorfw: EIO"])
+        self.assertLessEqual(len(combined), worker.MAX_ERROR_MESSAGE_CHARS)
+        self.assertTrue(combined.endswith("; rollback failed: rollback vendorfw: EIO"))
+
     def test_schema_v1_total_byte_cap_and_utf8_path_component_bounds(self):
+        # R3-N3: Unpaired UTF-8 surrogate raises InvalidBundleError (not UnicodeEncodeError).
+        with self.assertRaisesRegex(worker.InvalidBundleError, "invalid UTF-8"):
+            worker._validate_relative_bundle_path("recovery_inputs/bluetooth/bad\ud800.bin", "recovery_inputs")
         # R2-B3: Python total bundle byte limit matches Swift (1024 MiB exact).
         self.assertEqual(worker.MAX_TOTAL_BUNDLE_BYTES, 1024 << 20)
         sha = "a" * 64

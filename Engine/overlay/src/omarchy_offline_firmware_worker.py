@@ -843,11 +843,29 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, ob
     return result
 
 
+def _format_error_with_rollback(base_msg: str, rollback_errors: list[str]) -> str:
+    """Format a primary failure + rollback errors while reserving tail budget for rollback details."""
+    suffix_prefix = "; rollback failed: "
+    rollback_text = sanitize_message("; ".join(rollback_errors), MAX_ERROR_MESSAGE_CHARS)
+    max_suffix = max(128, MAX_ERROR_MESSAGE_CHARS // 2)
+    if len(suffix_prefix) + len(rollback_text) > max_suffix:
+        allowed_rb = max(16, max_suffix - len(suffix_prefix) - 3)
+        rollback_text = rollback_text[:allowed_rb] + "..."
+    suffix = suffix_prefix + rollback_text
+    max_base = max(16, MAX_ERROR_MESSAGE_CHARS - len(suffix))
+    safe_base = sanitize_message(base_msg, max_base)
+    return safe_base + suffix
+
+
 def _validate_relative_bundle_path(raw: object, expected_prefix: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        raise InvalidBundleError(f"invalid relative bundle path: {raw!r}")
+    try:
+        raw_utf8 = raw.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise InvalidBundleError("invalid UTF-8 in relative bundle path") from error
     if (
-        not isinstance(raw, str)
-        or not raw
-        or len(raw.encode("utf-8")) > 1024
+        len(raw_utf8) > 1024
         or raw.startswith("/")
         or raw.endswith("/")
         or "\\" in raw
@@ -2415,15 +2433,18 @@ def execute_offline_parse(
             for top_dir in ("vendorfw", "asahi"):
                 os.rename(top_dir, top_dir, src_dir_fd=stage_fd, dst_dir_fd=output_dir_fd)
                 published_dirs.append(top_dir)
-            os.close(stage_fd)
-            stage_fd = -1
+            fd_to_close, stage_fd = stage_fd, -1
+            os.close(fd_to_close)
             os.rmdir(stage_name, dir_fd=output_dir_fd)
             os.fsync(output_dir_fd)
         except BaseException as error:
-            if stage_fd >= 0:
-                os.close(stage_fd)
-                stage_fd = -1
             rollback_errors: list[str] = []
+            if stage_fd >= 0:
+                fd_to_close, stage_fd = stage_fd, -1
+                try:
+                    os.close(fd_to_close)
+                except OSError as close_error:
+                    rollback_errors.append(f"close stage_dir: {sanitize_message(close_error)}")
             for pub in published_dirs:
                 try:
                     _rmtree_at(output_dir_fd, pub)
@@ -2446,7 +2467,7 @@ def execute_offline_parse(
                 )
                 raise OfflineWorkerError(
                     base_code,
-                    f"{base_msg}; rollback failed: {'; '.join(rollback_errors)}",
+                    _format_error_with_rollback(base_msg, rollback_errors),
                 ) from error
             raise
 
@@ -2789,7 +2810,7 @@ def main(
             if rollback_errors:
                 raise OfflineWorkerError(
                     "result_write_failed",
-                    f"{write_error.safe_message}; rollback failed: {'; '.join(rollback_errors)}",
+                    _format_error_with_rollback(write_error.safe_message, rollback_errors),
                 ) from write_error
             raise
         return 0
