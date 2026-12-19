@@ -443,7 +443,7 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       expectedFingerprint: "sha256:"
         + SHA256.hash(data: publicKey).map { String(format: "%02x", $0) }.joined()
     )
-    let downloadURL = "https://mac.omarchy.org/v1/installer/Omarchy-3.0.0.dmg"
+    let downloadURL = "https://downloads.example.invalid/v1/installer/Omarchy-3.0.0.dmg"
     // Deliberately omits `models`, `sequence`, and `issuedAt` to simulate a
     // breaking future schema 6 where full Manifest decoding cannot succeed.
     let payload = Data(
@@ -548,7 +548,7 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       expectedFingerprint: "sha256:"
         + SHA256.hash(data: publicKey).map { String(format: "%02x", $0) }.joined()
     )
-    let downloadURL = "https://mac.omarchy.org/v1/installer/Omarchy-2.9.0.dmg"
+    let downloadURL = "https://downloads.example.invalid/v1/installer/Omarchy-2.9.0.dmg"
     // `models` has a breaking shape so full Manifest decode fails.
     let payload = Data(
       """
@@ -1638,7 +1638,7 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
       installerMinimum.map { minimum in
         let latest = installerLatest ?? minimum
         return
-          ",\"installer\":{\"minimumVersion\":\"\(minimum)\",\"latestVersion\":\"\(latest)\",\"downloadURL\":\"https://mac.omarchy.org/v1/installer/Omarchy-\(latest).dmg\"}"
+          ",\"installer\":{\"minimumVersion\":\"\(minimum)\",\"latestVersion\":\"\(latest)\",\"downloadURL\":\"https://downloads.example.invalid/v1/installer/Omarchy-\(latest).dmg\"}"
       } ?? ""
     let profilesField = hardwareProfilesJSON.map { ",\"hardwareProfiles\":\($0)" } ?? ""
     let encodedModels = models.map { entry -> String in
@@ -1646,7 +1646,7 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
         entry.minimumInstallerVersion.map { ",\"minimumInstallerVersion\":\"\($0)\"" } ?? ""
       let noteField = entry.previewNote.map { ",\"previewNote\":\"\($0)\"" } ?? ""
       return """
-        {"deviceIdentifier":"\(entry.device)","status":"enabled","asahiInstallerTag":"v0.9.2","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.2-omarchy.28","engineDigest":"sha256:\(String(repeating: "d", count: 64))","metadataDigest":"sha256:\(String(repeating: "e", count: 64))","payloadDigest":"sha256:\(String(repeating: "f", count: 64))","evidenceRevision":"evidence-s5","engineArtifact":{"sourceURL":"https://mac.omarchy.org/v1/engine/v0.9.2-omarchy.28/engine.tar.gz","fileName":"engine.tar.gz","sizeBytes":10},"metadataArtifact":{"sourceURL":"https://mac.omarchy.org/v1/releases/img/installer_data.json","fileName":"installer_data.json","sizeBytes":10},"payloadArtifact":{"sourceURL":"https://mac.omarchy.org/v1/releases/img/payload.zip","fileName":"payload.zip","sizeBytes":10}\(minField)\(noteField)}
+        {"deviceIdentifier":"\(entry.device)","status":"enabled","asahiInstallerTag":"v0.9.2","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.2-omarchy.28","engineDigest":"sha256:\(String(repeating: "d", count: 64))","metadataDigest":"sha256:\(String(repeating: "e", count: 64))","payloadDigest":"sha256:\(String(repeating: "f", count: 64))","evidenceRevision":"evidence-s5","engineArtifact":{"sourceURL":"https://downloads.example.invalid/v1/engine/v0.9.2-omarchy.28/engine.tar.gz","fileName":"engine.tar.gz","sizeBytes":10},"metadataArtifact":{"sourceURL":"https://downloads.example.invalid/v1/releases/img/installer_data.json","fileName":"installer_data.json","sizeBytes":10},"payloadArtifact":{"sourceURL":"https://downloads.example.invalid/v1/releases/img/payload.zip","fileName":"payload.zip","sizeBytes":10}\(minField)\(noteField)}
         """
     }
     let payload = Data(
