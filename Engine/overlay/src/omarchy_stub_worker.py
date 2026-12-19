@@ -1661,6 +1661,59 @@ def harden_diskutil_partition_lookup(
     return dutil
 
 
+def _verify_owned_recovery_mount(
+    mountpoint: str,
+    *,
+    mounted_by_us: bool,
+    attached_dev: int | None,
+    parent_dev: int | None,
+    allow_already_unmounted: bool = False,
+) -> bool:
+    """Verify mountpoint is a non-symlink directory owned by this worker's recorded st_dev.
+
+    Called identically by both normal hdiutil detach and exception cleanup (B8).
+    Rejects missing or equal (attached_dev == parent_dev) recorded device ownership unconditionally.
+    """
+    if not mounted_by_us:
+        raise StubWorkerError(
+            "ramdisk_detach_failed",
+            "refusing to detach recovery mountpoint not mounted by this worker",
+        )
+    if attached_dev is None or parent_dev is None or attached_dev == parent_dev:
+        raise StubWorkerError(
+            "ramdisk_detach_failed",
+            "recovery mountpoint device ownership was not established at attach time",
+        )
+    path = os.path.abspath(mountpoint)
+    try:
+        linfo = os.lstat(path)
+    except FileNotFoundError:
+        if allow_already_unmounted:
+            return False
+        raise StubWorkerError(
+            "ramdisk_detach_failed",
+            "recovery mountpoint disappeared before detach",
+        ) from None
+    except OSError as error:
+        raise StubWorkerError(
+            "ramdisk_detach_failed",
+            f"could not inspect recovery mountpoint: {sanitize_message(error)}",
+        ) from error
+    if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISDIR(linfo.st_mode):
+        raise StubWorkerError(
+            "ramdisk_detach_failed",
+            "refusing to detach non-directory or symlinked recovery mountpoint",
+        )
+    if allow_already_unmounted and linfo.st_dev == parent_dev:
+        return False
+    if linfo.st_dev != attached_dev:
+        raise StubWorkerError(
+            "ramdisk_detach_failed",
+            "recovery mountpoint device changed; refusing to detach unowned mount",
+        )
+    return True
+
+
 class _RecoveryMountTracker:
     """subprocess proxy that tracks recovery ramdisk mount st_dev ownership and detach status."""
 
@@ -1692,45 +1745,25 @@ class _RecoveryMountTracker:
         is_detach = cmd[:2] == ["hdiutil", "detach"] and self._targets_our_mountpoint(cmd)
         if is_attach:
             try:
-                self.parent_dev = os.stat(os.path.dirname(self._mountpoint)).st_dev
+                self.parent_dev = os.lstat(os.path.dirname(self._mountpoint)).st_dev
             except OSError:
                 self.parent_dev = None
         if is_attach and self._replace_image is not None:
             orig, decrypted = self._replace_image
             cmd = [decrypted if part == orig else part for part in cmd]
         if is_detach:
-            if not self.mounted_by_us:
-                raise StubWorkerError(
-                    "ramdisk_detach_failed",
-                    "refusing to detach recovery mountpoint not mounted by this worker",
-                )
-            try:
-                cur_info = os.lstat(self._mountpoint)
-            except OSError as error:
-                raise StubWorkerError(
-                    "ramdisk_detach_failed",
-                    f"could not inspect recovery mountpoint before detach: {sanitize_message(error)}",
-                ) from error
-            if stat.S_ISLNK(cur_info.st_mode) or not stat.S_ISDIR(cur_info.st_mode):
-                raise StubWorkerError(
-                    "ramdisk_detach_failed",
-                    "refusing to detach non-directory or symlinked recovery mountpoint",
-                )
-            if (
-                self.attached_dev is not None
-                and self.parent_dev is not None
-                and self.attached_dev != self.parent_dev
-                and cur_info.st_dev != self.attached_dev
-            ):
-                raise StubWorkerError(
-                    "ramdisk_detach_failed",
-                    "recovery mountpoint device changed; refusing to detach unowned mount",
-                )
+            _verify_owned_recovery_mount(
+                self._mountpoint,
+                mounted_by_us=self.mounted_by_us,
+                attached_dev=self.attached_dev,
+                parent_dev=self.parent_dev,
+                allow_already_unmounted=False,
+            )
         result = self._module.run(cmd, *args, **kwargs)
         if is_attach and getattr(result, "returncode", 0) == 0:
             self.mounted_by_us = True
             try:
-                self.attached_dev = os.stat(self._mountpoint).st_dev
+                self.attached_dev = os.lstat(self._mountpoint).st_dev
             except OSError:
                 self.attached_dev = None
             stdout = getattr(result, "stdout", None)
@@ -1925,34 +1958,19 @@ def _newer_trackpad_keys(firmware_module):
 def _detach_recovery_ramdisk(
     mountpoint: str = "recovery",
     *,
+    mounted_by_us: bool = True,
     expected_dev: int | None = None,
     parent_dev: int | None = None,
 ) -> None:
     path = os.path.abspath(mountpoint)
-    try:
-        linfo = os.lstat(path)
-    except FileNotFoundError:
-        return
-    except OSError as error:
-        raise StubWorkerError(
-            "ramdisk_detach_failed",
-            f"could not inspect recovery ramdisk mountpoint: {sanitize_message(error)}",
-        ) from error
-    if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISDIR(linfo.st_mode):
-        raise StubWorkerError(
-            "ramdisk_detach_failed",
-            "refusing to detach non-directory or symlinked recovery mountpoint",
-        )
-    if expected_dev is not None and parent_dev is not None and expected_dev != parent_dev:
-        if linfo.st_dev == parent_dev:
-            # Already unmounted back to parent filesystem.
-            return
-        if linfo.st_dev != expected_dev:
-            raise StubWorkerError(
-                "ramdisk_detach_failed",
-                "recovery mountpoint device changed; refusing to detach unowned mount",
-            )
-    elif not os.path.ismount(path):
+    should_detach = _verify_owned_recovery_mount(
+        path,
+        mounted_by_us=mounted_by_us,
+        attached_dev=expected_dev,
+        parent_dev=parent_dev,
+        allow_already_unmounted=True,
+    )
+    if not should_detach:
         return
 
     last_error: str = "non-zero exit status"
@@ -2597,6 +2615,7 @@ def wrap_stub_installer(
                     if tracker.mounted_by_us:
                         _detach_recovery_ramdisk(
                             "recovery",
+                            mounted_by_us=tracker.mounted_by_us,
                             expected_dev=tracker.attached_dev,
                             parent_dev=tracker.parent_dev,
                         )
@@ -2612,6 +2631,7 @@ def wrap_stub_installer(
                 if tracker.mounted_by_us:
                     _detach_recovery_ramdisk(
                         "recovery",
+                        mounted_by_us=tracker.mounted_by_us,
                         expected_dev=tracker.attached_dev,
                         parent_dev=tracker.parent_dev,
                     )
@@ -2782,10 +2802,10 @@ def _validate_assets_tree_complete(assets_dir: Path) -> None:
                     if not stat.S_ISREG(leaf_info.st_mode):
                         raise StubWorkerError("unsafe_assets", f"{rel_file} must be a regular file")
                     if rel_file.endswith("/Contents/MacOS/step2_launcher.sh") and (
-                        leaf_info.st_mode & 0o111
+                        leaf_info.st_mode & stat.S_IXUSR
                     ) == 0:
                         raise StubWorkerError(
-                            "unsafe_assets", f"{rel_file} must have executable permissions"
+                            "unsafe_assets", f"{rel_file} must have owner-executable permissions"
                         )
                 finally:
                     if close_parent:
@@ -3688,6 +3708,17 @@ def _build_verified_stub_summary(installer, request: WorkerRequest) -> dict[str,
     }
 
 
+def _resolve_effective_assets_dir(request: WorkerRequest, modules: UpstreamModules) -> Path | None:
+    if request.assets_dir is not None:
+        return request.assets_dir
+    stub_file = getattr(modules.stub, "__file__", None)
+    if isinstance(stub_file, str) and stub_file:
+        candidate = Path(stub_file).resolve().parent
+        if candidate.is_dir():
+            return _validate_assets_directory(str(candidate), "assets_dir")
+    return None
+
+
 def execute_request(
     request: WorkerRequest,
     *,
@@ -3697,6 +3728,19 @@ def execute_request(
     """Execute one validated stub-and-firmware request and return structured result."""
     modules = _load_upstream_modules() if upstream is None else upstream
     warnings: list[dict[str, str]] = []
+
+    # Resolve effective assets_dir and check full disjointness BEFORE decoder admission or any writes (B7).
+    assets_dir = _resolve_effective_assets_dir(request, modules)
+    if assets_dir is not None:
+        _require_all_paths_disjoint(
+            None,
+            None,
+            request.work_dir,
+            request.output_dir,
+            local_ipsw_path=Path(request.ipsw.url) if request.ipsw.url.startswith("/") else None,
+            assets_dir=assets_dir,
+            extra_paths=extra_disjoint_paths,
+        )
 
     work_dir_fd = _open_dir_fd(request.work_dir, "work_dir", require_private_0700=True)
     try:
@@ -3708,30 +3752,14 @@ def execute_request(
         _require_directory_empty(work_dir_fd, "work_dir")
         _require_directory_empty(output_dir_fd, "output_dir")
 
-        # Pre-mutation validations: Step 2 env, decoder admission, assets + disjointness, local IPSW pin.
+        # Pre-mutation validations: Step 2 env, decoder admission, assets, local IPSW pin.
         _validate_step2_environment()
         try:
             omarchy_apple_aea.decoder()
         except omarchy_apple_aea.AppleInputError as error:
             raise StubWorkerError("decoder_admission_failed", str(error)) from error
 
-        assets_dir = request.assets_dir
-        if assets_dir is None:
-            stub_file = getattr(modules.stub, "__file__", None)
-            if isinstance(stub_file, str) and stub_file:
-                candidate = Path(stub_file).resolve().parent
-                if candidate.is_dir():
-                    assets_dir = _validate_assets_directory(str(candidate), "assets_dir")
         if assets_dir is not None:
-            _require_all_paths_disjoint(
-                None,
-                None,
-                request.work_dir,
-                request.output_dir,
-                local_ipsw_path=Path(request.ipsw.url) if request.ipsw.url.startswith("/") else None,
-                assets_dir=assets_dir,
-                extra_paths=extra_disjoint_paths,
-            )
             _validate_assets_tree_complete(assets_dir)
 
         staged_ipsw = _stage_verified_local_ipsw(request.ipsw, work_dir_fd, request.work_dir)
@@ -3938,6 +3966,24 @@ def _rollback_published_outputs(output_dir: Path) -> list[str]:
     return errors
 
 
+def _rollback_published_result(result_dir_fd: int | None, result_name: str | None) -> list[str]:
+    """Remove any already-renamed result JSON after a post-replace fsync failure (B5)."""
+    if result_dir_fd is None or result_name is None:
+        return []
+    errors: list[str] = []
+    try:
+        os.unlink(result_name, dir_fd=result_dir_fd)
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        errors.append(f"unlink result: {sanitize_message(error)}")
+    try:
+        os.fsync(result_dir_fd)
+    except OSError as error:
+        errors.append(f"fsync result dir: {sanitize_message(error)}")
+    return errors
+
+
 def main(argv: list[str] | None = None, *, upstream: UpstreamModules | None = None) -> int:
     parser = _SanitizedArgumentParser(
         prog="omarchy_stub_worker",
@@ -3991,20 +4037,34 @@ def main(argv: list[str] | None = None, *, upstream: UpstreamModules | None = No
                 local_ipsw_path=Path(request.ipsw.url) if request.ipsw.url.startswith("/") else None,
                 assets_dir=request.assets_dir,
             )
+            # Resolve effective default assets_dir and verify full disjointness BEFORE
+            # arming result_safe_to_write and BEFORE decoder admission (B7).
+            modules = _load_upstream_modules() if upstream is None else upstream
+            effective_assets_dir = _resolve_effective_assets_dir(request, modules)
+            if effective_assets_dir is not None:
+                _require_all_paths_disjoint(
+                    request_canonical,
+                    result_canonical,
+                    request.work_dir,
+                    request.output_dir,
+                    local_ipsw_path=Path(request.ipsw.url) if request.ipsw.url.startswith("/") else None,
+                    assets_dir=effective_assets_dir,
+                )
             result_safe_to_write = True
             payload = execute_request(
                 request,
-                upstream=upstream,
+                upstream=modules,
                 extra_disjoint_paths=(("--request", request_canonical), ("--result", result_canonical)),
             )
             try:
                 _write_result_json(result_dir_fd, result_name, payload, raise_on_error=True)
             except StubWorkerError as write_error:
                 rollback_errors = _rollback_published_outputs(request.output_dir)
+                rollback_errors.extend(_rollback_published_result(result_dir_fd, result_name))
                 if rollback_errors:
                     raise StubWorkerError(
                         "result_write_failed",
-                        f"{write_error.safe_message}; output rollback failed: {'; '.join(rollback_errors)}",
+                        f"{write_error.safe_message}; rollback failed: {'; '.join(rollback_errors)}",
                     ) from write_error
                 raise
             return 0

@@ -1162,17 +1162,22 @@ class StubWorkerExecutionTests(unittest.TestCase):
 
     def test_w7_mount_ownership_and_detach_failure_handling(self):
         runs = []
+        mounted_state = {"attached": False}
 
         def run_ok(command, **kwargs):
             runs.append(command)
             if command[:2] == ["hdiutil", "attach"]:
                 Path("recovery").mkdir(exist_ok=True)
+                mounted_state["attached"] = True
+            elif command[:2] == ["hdiutil", "detach"]:
+                mounted_state["attached"] = False
             return subprocess.CompletedProcess(command, 0)
 
         def run_detach_fail(command, **kwargs):
             runs.append(command)
             if command[:2] == ["hdiutil", "attach"]:
                 Path("recovery").mkdir(exist_ok=True)
+                mounted_state["attached"] = True
             if command[:2] == ["hdiutil", "detach"]:
                 return subprocess.CompletedProcess(command, 1)
             return subprocess.CompletedProcess(command, 0)
@@ -1223,6 +1228,17 @@ class StubWorkerExecutionTests(unittest.TestCase):
         work, _ = self._fresh_dirs()
         old_cwd = os.getcwd()
         os.chdir(work)
+        orig_lstat = os.lstat
+        mountpoint = os.path.abspath("recovery")
+        parent_real_dev = orig_lstat(str(work)).st_dev
+        fake_mount_dev = parent_real_dev + 77
+
+        def fake_lstat(path, *args, **kwargs):
+            st = orig_lstat(path, *args, **kwargs)
+            if not kwargs and os.path.abspath(str(path)) == mountpoint and mounted_state["attached"]:
+                return SimpleNamespace(st_mode=st.st_mode, st_dev=fake_mount_dev, st_ino=st.st_ino)
+            return st
+
         try:
             inst = worker.wrap_stub_installer(
                 SimpleNamespace(device_class="j715ap"),
@@ -1230,10 +1246,13 @@ class StubWorkerExecutionTests(unittest.TestCase):
                 SimpleNamespace(),
                 upstream=upstream,
             )
-            with patch.object(
-                omarchy_apple_aea,
-                "decrypt",
-                side_effect=lambda src, dst: Path(dst).write_bytes(b"plain-dmg"),
+            with (
+                patch.object(os, "lstat", side_effect=fake_lstat),
+                patch.object(
+                    omarchy_apple_aea,
+                    "decrypt",
+                    side_effect=lambda src, dst: Path(dst).write_bytes(b"plain-dmg"),
+                ),
             ):
                 # Standalone encrypted collect_firmware cleans up temp decrypted file
                 inst.collect_firmware(SimpleNamespace(manifest=[]))
@@ -1243,28 +1262,21 @@ class StubWorkerExecutionTests(unittest.TestCase):
                 # Failure BEFORE attach must NOT detach an unowned mountpoint
                 mode["step"] = "fail_before_attach"
                 detaches = []
-                mountpoint = os.path.abspath("recovery")
-                with (
-                    patch.object(os.path, "ismount", return_value=True),
-                    patch.object(
-                        worker.subprocess,
-                        "run",
-                        side_effect=lambda cmd, **kw: detaches.append(cmd) or subprocess.CompletedProcess(cmd, 0),
-                    ),
+                with patch.object(
+                    worker.subprocess,
+                    "run",
+                    side_effect=lambda cmd, **kw: detaches.append(cmd) or subprocess.CompletedProcess(cmd, 0),
                 ):
                     with self.assertRaisesRegex(OSError, "pre-attach"):
                         inst.collect_firmware(SimpleNamespace(manifest=[]))
                 self.assertEqual(detaches, [])
 
-                # Failure AFTER attach MUST detach our owned mountpoint
+                # Failure AFTER attach MUST detach our owned mountpoint (verified by st_dev)
                 mode["step"] = "fail_after_attach"
-                with (
-                    patch.object(os.path, "ismount", side_effect=lambda p: p == mountpoint),
-                    patch.object(
-                        worker.subprocess,
-                        "run",
-                        side_effect=lambda cmd, **kw: detaches.append(cmd) or subprocess.CompletedProcess(cmd, 0),
-                    ),
+                with patch.object(
+                    worker.subprocess,
+                    "run",
+                    side_effect=lambda cmd, **kw: detaches.append(cmd) or subprocess.CompletedProcess(cmd, 0),
                 ):
                     with self.assertRaisesRegex(OSError, "mid-collect"):
                         inst.collect_firmware(SimpleNamespace(manifest=[]))
@@ -1272,9 +1284,14 @@ class StubWorkerExecutionTests(unittest.TestCase):
 
                 # Non-zero hdiutil detach in normal flow must fail closed
                 mode["step"] = "ok"
+                mounted_state["attached"] = False
                 fake_stub.subprocess = SimpleNamespace(run=run_detach_fail)
                 with (
-                    patch.object(os.path, "ismount", return_value=False),
+                    patch.object(
+                        worker.subprocess,
+                        "run",
+                        return_value=subprocess.CompletedProcess(["hdiutil"], 0),
+                    ),
                     self.assertRaises(worker.StubWorkerError) as ctx,
                 ):
                     inst.collect_firmware(SimpleNamespace(manifest=[]))
@@ -1603,6 +1620,54 @@ class StubWorkerExecutionTests(unittest.TestCase):
         self.assertIn("result_write_failed", err_buf.getvalue())
         # B5: published vendorfw/ and asahi/ rolled back cleanly when result publication fails
         self.assertEqual(list(out_dir.iterdir()), [])
+        self.assertFalse(res_path.exists())
+
+        # B5: Post-replace os.fsync(result_dir_fd) failure must unlink the already-renamed ok:true JSON
+        # AND roll back output_dir so exit 1 never leaves ok:true beside rolled-back firmware.
+        work2, out2 = self._fresh_dirs()
+        res_dir2 = self.root / "b5-res-dir"
+        res_dir2.mkdir(mode=0o700)
+        res_path2 = res_dir2 / "res.json"
+        req_path2 = self.root / "b5-req2.json"
+        req_path2.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "target_partition": "disk0s4",
+                    "expected_partition_uuid": PART_UUID,
+                    "source_os_vgid": SOURCE_VGID,
+                    "ipsw": {"version": "26.6.2", "url": VALID_IPSW_URL},
+                    "work_dir": str(work2),
+                    "output_dir": str(out2),
+                }
+            ),
+            encoding="utf-8",
+        )
+        orig_fsync = os.fsync
+        res_dir_stat = os.lstat(res_dir2)
+        tripped = {"once": False}
+
+        def fail_result_dir_fsync_once(fd):
+            st = os.fstat(fd)
+            if (
+                not tripped["once"]
+                and st.st_dev == res_dir_stat.st_dev
+                and st.st_ino == res_dir_stat.st_ino
+            ):
+                tripped["once"] = True
+                raise OSError(errno.EIO, "post-replace dir fsync failed")
+            return orig_fsync(fd)
+
+        upstream2, _, _, _ = self._build_upstream(device_class="j715ap", collect_fn=collect_min)
+        with (
+            patch.object(omarchy_apple_aea, "decoder", return_value="/private/bin/decoder"),
+            patch.object(os, "fsync", side_effect=fail_result_dir_fsync_once),
+        ):
+            rc2 = worker.main(["--request", str(req_path2), "--result", str(res_path2)], upstream=upstream2)
+        self.assertEqual(rc2, 1)
+        self.assertTrue(tripped["once"])
+        self.assertEqual(list(out2.iterdir()), [])
+        self.assertFalse(res_path2.exists())
 
     def test_b2_rejects_recovery_only_source_and_populated_or_mismatched_target(self):
         # Case 1: Recovery-only source OS with preboot=None fails BEFORE prepare_volume
@@ -1964,13 +2029,26 @@ class StubWorkerExecutionTests(unittest.TestCase):
             )
         self.assertEqual(ctx_dev.exception.code, "ramdisk_detach_failed")
 
+        # Unconditionally rejects missing (None) or equal (expected_dev == parent_dev) ownership
+        for bad_expected, bad_parent in (
+            (None, actual_dev),
+            (actual_dev, None),
+            (actual_dev, actual_dev),
+        ):
+            with self.assertRaises(worker.StubWorkerError) as ctx_bad:
+                worker._detach_recovery_ramdisk(
+                    str(mp), expected_dev=bad_expected, parent_dev=bad_parent
+                )
+            self.assertEqual(ctx_bad.exception.code, "ramdisk_detach_failed")
+
         # Fails closed on OSError from subprocess.run instead of silently swallowing
         with (
-            patch.object(os.path, "ismount", return_value=True),
             patch.object(worker.subprocess, "run", side_effect=OSError(errno.EPERM, "denied")),
             self.assertRaises(worker.StubWorkerError) as ctx_os,
         ):
-            worker._detach_recovery_ramdisk(str(mp))
+            worker._detach_recovery_ramdisk(
+                str(mp), expected_dev=actual_dev, parent_dev=actual_dev + 99
+            )
         self.assertEqual(ctx_os.exception.code, "ramdisk_detach_failed")
 
     def test_b4_restore_bundle_confinement_lstat_root_and_atomic_replace_with_enospc_fallback(self):
@@ -2038,19 +2116,20 @@ class StubWorkerExecutionTests(unittest.TestCase):
     def test_round4_b5_b6_b7_b8_umask_launcher_exec_default_assets_disjoint_and_normal_detach_stdev(
         self,
     ):
-        # B6: Non-executable step2_launcher.sh fails closed BEFORE prepare_volume
-        noexec_assets = self._make_assets_dir(complete=True)
-        os.chmod(
-            noexec_assets / "step2/Finish Installation.app/Contents/MacOS/step2_launcher.sh",
-            0o644,
-        )
-        upstream_ne, calls_ne, _, _ = self._build_upstream(
-            device_class="j715ap", collect_fn=lambda *a: None
-        )
-        rc_ne, res_ne, _, _ = self._run_cli(upstream_ne, assets_dir=str(noexec_assets))
-        self.assertEqual(rc_ne, 1)
-        self.assertEqual(res_ne["error"]["code"], "unsafe_assets")
-        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls_ne))
+        # B6: Non-owner-executable step2_launcher.sh (0644 and 0655) fails closed BEFORE prepare_volume
+        for bad_launcher_mode in (0o644, 0o655):
+            noexec_assets = self._make_assets_dir(complete=True)
+            os.chmod(
+                noexec_assets / "step2/Finish Installation.app/Contents/MacOS/step2_launcher.sh",
+                bad_launcher_mode,
+            )
+            upstream_ne, calls_ne, _, _ = self._build_upstream(
+                device_class="j715ap", collect_fn=lambda *a: None
+            )
+            rc_ne, res_ne, _, _ = self._run_cli(upstream_ne, assets_dir=str(noexec_assets))
+            self.assertEqual(rc_ne, 1)
+            self.assertEqual(res_ne["error"]["code"], "unsafe_assets")
+            self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls_ne))
 
         # B6/N2: Under helper umask(0o077), staged step2/ dirs stay 0755 & launcher stays 0755,
         # and stub install_files runs under umask 0022 while restoring caller's umask afterwards.
@@ -2140,7 +2219,12 @@ class StubWorkerExecutionTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        with patch.object(omarchy_apple_aea, "decoder", return_value="/private/bin/decoder"):
+        # B7: Default assets_dir overlap fails BEFORE decoder admission AND produces 0 result writes
+        with patch.object(
+            omarchy_apple_aea,
+            "decoder",
+            side_effect=omarchy_apple_aea.AppleInputError("no signed decoder"),
+        ):
             rc_def = worker.main(
                 ["--request", str(req_def), "--result", str(res_inside_assets)],
                 upstream=upstream_def,
@@ -2148,7 +2232,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
         self.assertEqual(rc_def, 2)
         self.assertEqual(res_inside_assets.read_text(encoding="utf-8"), "preserve-default-asset")
 
-        # B8: Normal hdiutil detach verifies recorded st_dev BEFORE calling hdiutil detach
+        # B8: Normal hdiutil detach enforces unified _verify_owned_recovery_mount (mismatch, None, equal)
         mp = self.root / "b8-normal-detach"
         mp.mkdir(mode=0o700)
         invoked: list[list[str]] = []
@@ -2156,13 +2240,13 @@ class StubWorkerExecutionTests(unittest.TestCase):
             SimpleNamespace(run=lambda cmd, *a, **kw: invoked.append(cmd) or subprocess.CompletedProcess(cmd, 0)),
             mountpoint=str(mp),
         )
-        proxy.mounted_by_us = True
-        proxy.parent_dev = 100
-        proxy.attached_dev = 200
-        # Current lstat has real st_dev != 200 (and 200 != 100), so detach must refuse without calling hdiutil
-        with self.assertRaises(worker.StubWorkerError) as ctx_norm:
-            proxy.run(["hdiutil", "detach", "-quiet", str(mp)])
-        self.assertEqual(ctx_norm.exception.code, "ramdisk_detach_failed")
+        for bad_parent, bad_attached in ((100, 200), (None, 200), (100, None), (100, 100)):
+            proxy.mounted_by_us = True
+            proxy.parent_dev = bad_parent
+            proxy.attached_dev = bad_attached
+            with self.assertRaises(worker.StubWorkerError) as ctx_norm:
+                proxy.run(["hdiutil", "detach", "-quiet", str(mp)])
+            self.assertEqual(ctx_norm.exception.code, "ramdisk_detach_failed")
         self.assertEqual(invoked, [])
 
 
