@@ -106,6 +106,7 @@ class EngineRuntime:
                 omarchy_apple_aea.decoder(values)
             except omarchy_apple_aea.AppleInputError as error:
                 raise EngineRuntimeError(str(error)) from error
+        omarchy_asahi.harden_system_info_login_user()
         return cls(mode=mode, values=values)
 
     def metadata(self, bundled_metadata):

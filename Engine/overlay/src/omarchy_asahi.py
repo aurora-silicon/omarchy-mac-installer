@@ -59,6 +59,152 @@ AEA_MAGIC = b"AEA1"
 # `diskutil list -plist` immediately after `addPartition` or `resizeContainer`.
 DISKUTIL_LIST_RETRY_ATTEMPTS = 10
 DISKUTIL_LIST_RETRY_DELAY_SECONDS = 0.5
+_IGNORED_CONSOLE_USERS = frozenset({"", "_mbsetupuser", "loginwindow", "unknown"})
+
+
+def _valid_console_user(value):
+    user = value.strip()
+    if user in _IGNORED_CONSOLE_USERS:
+        return None
+    return user
+
+
+def parse_console_user(output):
+    """Return the active macOS console user from `scutil` State:/Users/ConsoleUser.
+
+    Prefers the top-level `Name : ` key over `SessionInfo` so secondary Fast
+    User Switching sessions cannot overwrite the active console user. When
+    `Name` is absent or a placeholder (`loginwindow`, `_mbsetupuser`), falls
+    back to the first valid `kCGSSessionUserNameKey` marked on-console, or
+    otherwise the first valid `kCGSSessionUserNameKey`.
+    """
+    if isinstance(output, bytes):
+        text = output.decode("utf-8", errors="replace")
+    elif isinstance(output, str):
+        text = output
+    else:
+        return None
+
+    depth = 0
+    on_console_user = None
+    first_session_user = None
+    session_user = None
+    session_on_console = False
+
+    def flush_session():
+        nonlocal on_console_user, first_session_user, session_user, session_on_console
+        if session_user is not None:
+            if first_session_user is None:
+                first_session_user = session_user
+            if session_on_console and on_console_user is None:
+                on_console_user = session_user
+        session_user = None
+        session_on_console = False
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line == "}":
+            if depth == 3:
+                flush_session()
+            depth = max(0, depth - 1)
+            continue
+        if (
+            line.endswith("<dictionary> {")
+            or line.endswith("<array> {")
+            or line == "{"
+        ):
+            depth += 1
+            if depth == 3:
+                session_user = None
+                session_on_console = False
+            continue
+        if " : " not in line:
+            continue
+        key, value = line.split(" : ", 1)
+        key = key.strip()
+        value = value.strip()
+        if depth <= 1 and key == "Name":
+            user = _valid_console_user(value)
+            if user is not None:
+                return user
+            continue
+        if key == "kCGSSessionUserNameKey":
+            user = _valid_console_user(value)
+            if user is not None:
+                if depth == 3:
+                    session_user = user
+                elif depth == 0 and first_session_user is None:
+                    first_session_user = user
+        elif key == "kCGSSessionOnConsoleKey" and depth == 3:
+            session_on_console = value.upper() == "TRUE"
+
+    flush_session()
+    return on_console_user or first_session_user
+
+
+def read_console_user(run=subprocess.run):
+    """Query macOS `scutil` for the active console user, or return None."""
+    try:
+        result = run(
+            ["/usr/sbin/scutil"],
+            input=b"show State:/Users/ConsoleUser\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return None
+    if getattr(result, "returncode", 1) != 0:
+        return None
+    return parse_console_user(getattr(result, "stdout", b""))
+
+
+def harden_system_info_login_user(
+    system_module=None,
+    *,
+    read_user=read_console_user,
+    environment=None,
+):
+    """Fix upstream SystemInfo.fetch() FUS login_user overwrite in-place.
+
+    Upstream `system.py` scans `kCGSSessionUserNameKey` without breaking, so a
+    background Fast User Switching session overwrites `self.login_user`. Wrap
+    `SystemInfo.fetch` to prefer top-level `Name : ` from `scutil` (and fall
+    back to a valid `OMARCHY_MACHINE_OWNER` only when macOS reports no active
+    console user).
+    """
+    module = sys.modules.get("system") if system_module is None else system_module
+    system_info = getattr(module, "SystemInfo", None)
+    original_fetch = getattr(system_info, "fetch", None)
+    if (
+        system_info is None
+        or not callable(original_fetch)
+        or getattr(system_info, "_omarchy_login_user_hardened", False)
+    ):
+        return system_info
+
+    def fetch_with_console_user(self):
+        result = original_fetch(self)
+        console_user = read_user()
+        if console_user is not None:
+            self.login_user = console_user
+        elif getattr(self, "boot_mode", None) == "macOS":
+            current = getattr(self, "login_user", None)
+            if not current or current in _IGNORED_CONSOLE_USERS:
+                env = os.environ if environment is None else environment
+                owner = env.get("OMARCHY_MACHINE_OWNER", "")
+                if (
+                    isinstance(owner, str)
+                    and MACHINE_OWNER_PATTERN.fullmatch(owner) is not None
+                ):
+                    self.login_user = owner
+        return result
+
+    system_info.fetch = fetch_with_console_user
+    system_info._omarchy_login_user_hardened = True
+    return system_info
 
 
 def harden_diskutil_partition_lookup(
@@ -830,21 +976,6 @@ def install_esp_board_layout(device_class, members, esp_root, *, common_allowed=
             os.unlink(copied_path)
 
 
-class _WithoutRecoveryMount:
-    """subprocess for stub, minus attaching or detaching its recovery image."""
-
-    def __init__(self, module):
-        self._module = module
-
-    def __getattr__(self, name):
-        return getattr(self._module, name)
-
-    def run(self, command, *args, **kwargs):
-        if command[:1] == ["hdiutil"] and "recovery" in command:
-            return self._module.CompletedProcess(command, 0)
-        return self._module.run(command, *args, **kwargs)
-
-
 class _WithDecryptedImage:
     """subprocess for stub, attaching IMAGE's decrypted copy in its place."""
 
@@ -860,28 +991,86 @@ class _WithDecryptedImage:
         return self._module.run(command, *args, **kwargs)
 
 
-class _WithNeoFirmwareArchive(_WithoutRecoveryMount):
-    """Preserve the newer camera daemon and raw ALS input in fallback data."""
+_UPSTREAM_H13_ARCHIVE_ARGS = ["-C", "../../usr/sbin", "appleh13camerad"]
 
-    def __init__(self, module, raw_directory):
-        super().__init__(module)
-        self.raw_directory = raw_directory
+
+class _WithFallbackFirmwareArchive:
+    """Update camera daemon args and append extra inputs to all_firmware.tar.gz."""
+
+    def __init__(self, module, *, include_camera_daemon=False, extra_files=()):
+        self._module = module
+        self._include_camera_daemon = include_camera_daemon
+        self._extra_files = tuple(extra_files)
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
 
     def run(self, command, *args, **kwargs):
         if command[:3] == ["tar", "czf", "all_firmware.tar.gz"]:
             command = list(command)
-            camera_directory = os.path.abspath("recovery/usr/sbin")
-            if os.path.isfile(os.path.join(camera_directory, "appleh16camerad")):
-                command += ["-C", camera_directory, "appleh16camerad"]
-            command += ["-C", self.raw_directory, "j700-exbright-LSCI.bin"]
-        # Mount handling remains delegated to the original stub module (or
-        # the encrypted-Recovery wrapper), not suppressed by this wrapper.
+            if self._include_camera_daemon:
+                at = next(
+                    (
+                        i
+                        for i in range(len(command) - 2)
+                        if command[i : i + 3] == _UPSTREAM_H13_ARCHIVE_ARGS
+                    ),
+                    None,
+                )
+                if at is not None:
+                    h13 = omarchy_isp.find_daemon("recovery", "appleh13camerad")
+                    if h13 is not None:
+                        command[at : at + 3] = ["-C", str(h13.parent), h13.name]
+                    else:
+                        del command[at : at + 3]
+                h16 = omarchy_isp.find_daemon("recovery", "appleh16camerad")
+                if h16 is not None:
+                    command += ["-C", str(h16.parent), h16.name]
+            for directory, filename in self._extra_files:
+                command += ["-C", directory, filename]
         return self._module.run(command, *args, **kwargs)
 
 
 @contextlib.contextmanager
+def _camera_firmware_collectors():
+    """Extend ISP extraction and archive appleh16camerad on every Mac.
+
+    macOS 26+ camera daemons can live in recovery/usr/sbin or
+    recovery/usr/libexec, and M4/M5/Neo boards carry sensors whose setfiles
+    live in appleh16camerad. Keep Neo-only ALS and required-sensor assertions
+    strictly gated on j700ap in _neo_peripheral_collectors.
+    """
+    upstream = getattr(asahi_firmware, "isp", None)
+    has_isp = upstream is not None and hasattr(stub, "ISPFWCollection")
+    has_process = hasattr(stub, "subprocess")
+    if not has_isp and not has_process:
+        yield
+        return
+    old_isp = stub.ISPFWCollection if has_isp else None
+    old_process = stub.subprocess if has_process else None
+    try:
+        if has_isp:
+            stub.ISPFWCollection = omarchy_isp.collection_class(upstream)
+        if has_process:
+            stub.subprocess = _WithFallbackFirmwareArchive(
+                old_process,
+                include_camera_daemon=True,
+            )
+        yield
+    except omarchy_isp.IspError as error:
+        raise AsahiAdapterError(
+            f"Camera firmware collection failed: {error}"
+        ) from error
+    finally:
+        if has_isp:
+            stub.ISPFWCollection = old_isp
+        if has_process:
+            stub.subprocess = old_process
+
+
+@contextlib.contextmanager
 def _neo_peripheral_collectors(installer):
-    """Patch only the Neo's collectors; retain the inherited legacy paths."""
+    """Patch only the Neo's ALS, required-sensor assertions, and raw ALS archive."""
     if getattr(getattr(installer, "sysinfo", None), "device_class", "") != "j700ap":
         yield
         return
@@ -910,13 +1099,21 @@ def _neo_peripheral_collectors(installer):
                 raise AsahiAdapterError("MacBook Neo camera firmware is missing: " + ", ".join(sorted(missing)))
 
     old_als, old_isp, old_process = stub.AlsFWCollection, stub.ISPFWCollection, stub.subprocess
+    already_archives_camera = (
+        isinstance(old_process, _WithFallbackFirmwareArchive)
+        and old_process._include_camera_daemon
+    )
     with tempfile.TemporaryDirectory(prefix="omarchy-neo-firmware-") as directory:
         with open(os.path.join(directory, "j700-exbright-LSCI.bin"), "wb") as output:
             output.write(raw)
         try:
             stub.AlsFWCollection = NeoAlsCollection
             stub.ISPFWCollection = NeoIspCollection
-            stub.subprocess = _WithNeoFirmwareArchive(old_process, directory)
+            stub.subprocess = _WithFallbackFirmwareArchive(
+                old_process,
+                include_camera_daemon=not already_archives_camera,
+                extra_files=((directory, "j700-exbright-LSCI.bin"),),
+            )
             yield
         except omarchy_isp.IspError as error:
             raise AsahiAdapterError(f"MacBook Neo camera firmware collection failed: {error}") from error
@@ -964,7 +1161,8 @@ def stub_installer(sysinfo, dutil, osinfo):
     collect_firmware = installer.collect_firmware
 
     def collect_firmware_from_an_encrypted_recovery(pkg):
-        with _newer_trackpad_keys(), _neo_peripheral_collectors(installer), \
+        with _newer_trackpad_keys(), _camera_firmware_collectors(), \
+                _neo_peripheral_collectors(installer), \
                 _installed_macos_wifi(installer) as radios:
             result = _collect_firmware(pkg)
             if radios is not None:
@@ -1685,7 +1883,8 @@ class AsahiStage1Adapter:
             raise AsahiAdapterError("removal requires a replace candidate")
         if not plan.candidate_identity_digest:
             raise AsahiAdapterError("replace plan carries no identity")
-        self.installer.check_cur_os()
+        with self._authorized_login_user():
+            self.installer.check_cur_os()
 
         os_label = self.template.get("default_os_name")
         candidates = omarchy_planner.collect_existing_installs(
@@ -1816,6 +2015,49 @@ class AsahiStage1Adapter:
             )
         return tuple(rows)
 
+    def _effective_authorized_owner(self):
+        owner = self.authorized_owner
+        if owner is None:
+            owner = os.environ.get("OMARCHY_MACHINE_OWNER")
+        if (
+            isinstance(owner, str)
+            and MACHINE_OWNER_PATTERN.fullmatch(owner) is not None
+        ):
+            return owner
+        return None
+
+    @contextlib.contextmanager
+    def _authorized_login_user(self):
+        """Align sysinfo.login_user with the helper-authenticated machine owner
+        around check_cur_os() so Preboot checks match the owner used for bless
+        and Recovery without weakening preboot_may_mutate safety."""
+        sysinfo = getattr(self.installer, "sysinfo", None)
+        owner = self._effective_authorized_owner()
+        if (
+            sysinfo is None
+            or getattr(sysinfo, "boot_mode", None) != "macOS"
+            or owner is None
+        ):
+            yield
+            return
+        had_login_user = hasattr(sysinfo, "login_user")
+        previous = getattr(sysinfo, "login_user", None)
+        if had_login_user and previous == owner:
+            yield
+            return
+        try:
+            setattr(sysinfo, "login_user", owner)
+        except (AttributeError, TypeError):
+            yield
+            return
+        try:
+            yield
+        finally:
+            if had_login_user:
+                setattr(sysinfo, "login_user", previous)
+            else:
+                delattr(sysinfo, "login_user")
+
     def _check_cur_os_may_mutate_preboot(self):
         """Return True when upstream Installer.check_cur_os() might run updatePreboot."""
         cur_os = getattr(self.installer, "cur_os", None)
@@ -1937,10 +2179,12 @@ class AsahiStage1Adapter:
         self._clean_abort = None
         preflight_snapshot = self._prepared_target_preflight
         self._prepared_target_preflight = None
-        preboot_may_mutate = self._check_cur_os_may_mutate_preboot()
+        preboot_may_mutate = True
         mutation_attempted = False
         try:
-            self.installer.check_cur_os()
+            with self._authorized_login_user():
+                preboot_may_mutate = self._check_cur_os_may_mutate_preboot()
+                self.installer.check_cur_os()
             # Always re-read live partition geometry and APFS container ceilings
             # after check_cur_os() and immediately before any disk mutation.
             self._refresh_parts()
@@ -1983,7 +2227,7 @@ class AsahiStage1Adapter:
             self.target_part = target_part
             self.installer.part = self.target_part
             return self._target_evidence(plan)
-        except Exception as exc:
+        except BaseException as exc:
             if (
                 not isinstance(exc, _GeometryConflictError)
                 and plan.candidate_kind != "replace"
@@ -2492,27 +2736,6 @@ class AsahiStage1Adapter:
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-
-    def _verify_raw_image(self, image, info):
-        if (
-            PARTITION_PATTERN.fullmatch(info.name) is None
-            or not isinstance(info.size, int)
-        ):
-            raise AsahiAdapterError("installed partition identity changed")
-        member = self.osins.pkg.getinfo(image)
-        if member.file_size <= 0 or member.file_size > info.size:
-            raise AsahiAdapterError("installed image does not fit partition")
-        try:
-            with self.osins.pkg.open(member) as source:
-                with self.raw_partition_opener(info.name) as target:
-                    digest = self._matching_stream_digest(
-                        source,
-                        target,
-                        member.file_size,
-                    )
-        except (OSError, KeyError, zipfile.BadZipFile) as error:
-            raise AsahiAdapterError("installed image read-back failed") from error
-        return member.file_size, digest
 
     def _verify_installed_file(self, member_name, target_path):
         try:
