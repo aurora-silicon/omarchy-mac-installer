@@ -886,6 +886,79 @@
           .systemFirmwareOlderThanMacOS("26.6.2")
         )
       }
+
+      // 4. Equal-stub-size IPSW restriction on J700 (`26.6` vs `26.6.2` both 6 GB)
+      //    also fails closed on Python fallback.
+      let j700Host = HostFirmwareProfile(
+        deviceClass: "j700ap",
+        chipID: 0x8140,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
+      )
+      let ipsw266URL = try XCTUnwrap(
+        URL(
+          string:
+            "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-65618/10445B26-DE2C-43EC-9149-0A831602E74B/UniversalMac_26.6_25G72_Restore.ipsw"
+        )
+      )
+      let ipsw2662URL = try XCTUnwrap(
+        URL(
+          string:
+            "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"
+        )
+      )
+      let j700Restrict2662 = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j700",
+        profile: BoardHardwareProfile(
+          deviceIdentifier: "apple,j700",
+          displayName: "MacBook Neo",
+          chipIdentifier: "0x8140",
+          minMacOSVersion: "26.6"
+        ),
+        chip: ChipHardwareProfile(chipIdentifier: "0x8140", minMacOSVersion: "26.6"),
+        ipsws: [
+          IPSWDescriptor(
+            version: "26.6",
+            minMacOSVersion: "26.0",
+            minIBootVersion: "mBoot-18000.161.9",
+            minSFRVersion: "25.7.72.0.0,0",
+            expertOnly: false,
+            deviceIdentifiers: ["apple,j700"],
+            url: ipsw266URL
+          ),
+          IPSWDescriptor(
+            version: "26.6.2",
+            minMacOSVersion: "26.0",
+            minIBootVersion: "mBoot-18000.161.10",
+            minSFRVersion: "25.7.83.0.0,0",
+            expertOnly: true,
+            deviceIdentifiers: ["apple,j700"],
+            url: ipsw2662URL
+          ),
+        ],
+        allowsCustomBootArguments: true
+      )
+      let j700DualMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["26.6", "26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
+          firmware: j700Host,
+          stagedMetadata: j700DualMeta,
+          signedHardwareProfile: j700Restrict2662
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? NativePlanningError,
+          .signedProfileFirmwareSelectionDivergence(
+            compiledVersion: "26.6.2",
+            profileVersion: "26.6"
+          )
+        )
+      }
     }
   }
 

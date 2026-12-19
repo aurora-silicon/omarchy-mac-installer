@@ -753,6 +753,59 @@
       )
     }
 
+    /// Validates that a signed Schema-5 `ResolvedBoardHardwareProfile` agrees
+    /// with this compiled execution catalog on firmware eligibility, selected
+    /// default IPSW (`available.last`), and stub size — preventing Python
+    /// execution from installing an IPSW restricted by the signed profile or
+    /// selecting a different stub size.
+    public func validateSignedHardwareProfileCompatibility(
+      host: HostFirmwareProfile,
+      supportedFirmware: [String]?,
+      signedHardwareProfile: ResolvedBoardHardwareProfile?,
+      compiledAvailable: [FirmwareIPSWEntry]
+    ) throws {
+      guard let signedHardwareProfile else {
+        return
+      }
+      let tightenedCatalog = applying(signedHardwareProfile)
+      guard tightenedCatalog.isSupported(host: host, expert: false) else {
+        throw FirmwareEligibilityError.unsupportedDevice(host.deviceClass)
+      }
+      let (profileMinver, profileAvailable) = try tightenedCatalog.availableIPSWs(
+        host: host,
+        supportedFirmware: supportedFirmware,
+        expert: false
+      )
+      try tightenedCatalog.requireAvailable(
+        minver: profileMinver,
+        available: profileAvailable
+      )
+      let compiledStub = stubSizeBytes(
+        host: host,
+        supportedFirmware: supportedFirmware
+      )
+      let profileStub = tightenedCatalog.stubSizeBytes(
+        host: host,
+        supportedFirmware: supportedFirmware
+      )
+      guard compiledStub == profileStub else {
+        throw NativePlanningError.signedProfileStubSizeDivergence(
+          compiledBytes: compiledStub,
+          profileBytes: profileStub
+        )
+      }
+      guard let compiledDefault = compiledAvailable.last,
+        let profileDefault = profileAvailable.last,
+        compiledDefault.version == profileDefault.version,
+        compiledDefault.url == profileDefault.url
+      else {
+        throw NativePlanningError.signedProfileFirmwareSelectionDivergence(
+          compiledVersion: compiledAvailable.last?.version ?? "none",
+          profileVersion: profileAvailable.last?.version ?? "none"
+        )
+      }
+    }
+
     private static func higherVersion(_ lhs: String, _ rhs: String) -> String {
       guard let left = try? FirmwareVersionKey(lhs),
         let right = try? FirmwareVersionKey(rhs),
@@ -1014,6 +1067,7 @@
     case unreadableOSContainerPermissionDenied(partitionIdentifier: String)
     case metadataDriftOnFallback(detail: String)
     case signedProfileStubSizeDivergence(compiledBytes: UInt64, profileBytes: UInt64)
+    case signedProfileFirmwareSelectionDivergence(compiledVersion: String, profileVersion: String)
     case incompleteExistingInstall(String)
     case invalidPlanRequest(String)
   }
@@ -1155,6 +1209,14 @@
             summary:
               "omarchy_planner.PlanningError: signed hardware profile stub size (\(profileBytes)B) diverges from compiled execution engine (\(compiledBytes)B)"
           )
+        case .signedProfileFirmwareSelectionDivergence(let compiledVersion, let profileVersion):
+          return EngineFailureNotice(
+            reason: .unclassified,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary:
+              "omarchy_planner.PlanningError: signed hardware profile firmware selection (\(profileVersion)) diverges from compiled execution engine (\(compiledVersion))"
+          )
         default:
           return nil
         }
@@ -1210,39 +1272,12 @@
           expert: false
         )
         try firmwareCatalog.requireAvailable(minver: minver, available: available)
-
-        if let signedHardwareProfile {
-          let tightenedCatalog = firmwareCatalog.applying(signedHardwareProfile)
-          guard tightenedCatalog.isSupported(host: firmware, expert: false) else {
-            throw FirmwareEligibilityError.unsupportedDevice(firmware.deviceClass)
-          }
-          let (profileMinver, profileAvailable) = try tightenedCatalog.availableIPSWs(
-            host: firmware,
-            supportedFirmware: metadata.supportedFirmware,
-            expert: false
-          )
-          try tightenedCatalog.requireAvailable(
-            minver: profileMinver,
-            available: profileAvailable
-          )
-          // While Python remains the execution engine, fail closed if a signed
-          // profile's tighter floor would select a different stub size than
-          // the compiled execution catalog.
-          let compiledStub = firmwareCatalog.stubSizeBytes(
-            host: firmware,
-            supportedFirmware: metadata.supportedFirmware
-          )
-          let profileStub = tightenedCatalog.stubSizeBytes(
-            host: firmware,
-            supportedFirmware: metadata.supportedFirmware
-          )
-          guard compiledStub == profileStub else {
-            throw NativePlanningError.signedProfileStubSizeDivergence(
-              compiledBytes: compiledStub,
-              profileBytes: profileStub
-            )
-          }
-        }
+        try firmwareCatalog.validateSignedHardwareProfileCompatibility(
+          host: firmware,
+          supportedFirmware: metadata.supportedFirmware,
+          signedHardwareProfile: signedHardwareProfile,
+          compiledAvailable: available
+        )
       }
 
       guard let topology else {

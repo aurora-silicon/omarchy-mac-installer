@@ -1841,17 +1841,17 @@
             "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"
         )
       )
-      // 1. Uncompiled board (`apple,j575d`) and uncompiled chip MUST stay refused
-      //    even when present in a signed Schema-5 `hardwareProfiles` block.
+      // 1. Uncompiled board (`apple,j575d`) and uncompiled chip (`0x6032`) MUST
+      //    stay refused even when present in a signed Schema-5 `hardwareProfiles` block.
       let j575dProfile = ResolvedBoardHardwareProfile(
         deviceIdentifier: "apple,j575d",
         profile: BoardHardwareProfile(
           deviceIdentifier: "apple,j575d",
           displayName: "Mac Studio (M3 Ultra, 2025)",
-          chipIdentifier: "0x6041",
+          chipIdentifier: "0x6032",
           minMacOSVersion: "26.6.2"
         ),
-        chip: ChipHardwareProfile(chipIdentifier: "0x6041", minMacOSVersion: "26.6"),
+        chip: ChipHardwareProfile(chipIdentifier: "0x6032", minMacOSVersion: "26.6"),
         ipsws: [
           IPSWDescriptor(
             version: "26.6.2",
@@ -1868,7 +1868,7 @@
       let afterUncompiled = FirmwareCatalog.current.applying(j575dProfile)
       let j575dHost = HostFirmwareProfile(
         deviceClass: "j575dap",
-        chipID: 0x6041,
+        chipID: 0x6032,
         systemFirmwareVersion: "mBoot-18000.161.10",
         macOSVersion: "26.6.2",
         sfrRestoreVersion: "25.7.83.0.0,0"
@@ -1876,6 +1876,7 @@
       XCTAssertFalse(FirmwareCatalog.current.isSupported(host: j575dHost))
       XCTAssertFalse(afterUncompiled.isSupported(host: j575dHost))
       XCTAssertNil(afterUncompiled.devices["j575dap"])
+      XCTAssertNil(afterUncompiled.chipMinimumVersions[0x6032])
       XCTAssertEqual(afterUncompiled, FirmwareCatalog.current)
 
       // 2. Compiled board floor can only be tightened, never weakened.
@@ -1976,6 +1977,78 @@
         requireFirmwareEligibility: true
       )
       XCTAssertEqual(output.stubSizeBytes, FirmwareCatalog.macOS26StubSizeBytes)
+
+      // 4. Equal-stub-size IPSW exclusion (J700 with `["26.6", "26.6.2"]` where
+      //    signed profile marks `26.6.2` `expertOnly: true`): both stub sizes
+      //    are `6 GB`, yet compiled Python would install `26.6.2` while the
+      //    signed profile restricts it to `26.6`. MUST fail closed!
+      let j700Host = HostFirmwareProfile(
+        deviceClass: "j700ap",
+        chipID: 0x8140,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
+      )
+      let ipsw266URL = try XCTUnwrap(
+        URL(
+          string:
+            "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-65618/10445B26-DE2C-43EC-9149-0A831602E74B/UniversalMac_26.6_25G72_Restore.ipsw"
+        )
+      )
+      let j700Restrict2662Profile = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j700",
+        profile: BoardHardwareProfile(
+          deviceIdentifier: "apple,j700",
+          displayName: "MacBook Neo",
+          chipIdentifier: "0x8140",
+          minMacOSVersion: "26.6"
+        ),
+        chip: ChipHardwareProfile(chipIdentifier: "0x8140", minMacOSVersion: "26.6"),
+        ipsws: [
+          IPSWDescriptor(
+            version: "26.6",
+            minMacOSVersion: "26.0",
+            minIBootVersion: "mBoot-18000.161.9",
+            minSFRVersion: "25.7.72.0.0,0",
+            expertOnly: false,
+            deviceIdentifiers: ["apple,j700"],
+            url: ipsw266URL
+          ),
+          IPSWDescriptor(
+            version: "26.6.2",
+            minMacOSVersion: "26.0",
+            minIBootVersion: "mBoot-18000.161.10",
+            minSFRVersion: "25.7.83.0.0,0",
+            expertOnly: true,
+            deviceIdentifiers: ["apple,j700"],
+            url: ipswURL
+          ),
+        ],
+        allowsCustomBootArguments: true
+      )
+      let j700DualMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["26.6", "26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      let j700Planner = NativeInstallPlanner(signedHardwareProfile: j700Restrict2662Profile)
+      XCTAssertThrowsError(
+        try j700Planner.inspect(
+          topology: j613Topology,
+          firmware: j700Host,
+          metadata: j700DualMeta,
+          requireFirmwareEligibility: true
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? NativePlanningError,
+          .signedProfileFirmwareSelectionDivergence(
+            compiledVersion: "26.6.2",
+            profileVersion: "26.6"
+          )
+        )
+        XCTAssertNotNil(NativeInstallPlanner.engineFailureNotice(for: error))
+      }
     }
   }
 

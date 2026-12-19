@@ -1070,23 +1070,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       minver: compiledMinver,
       available: compiledAvailable
     )
+    try firmwareCatalog.validateSignedHardwareProfileCompatibility(
+      host: firmware,
+      supportedFirmware: stagedMetadata.supportedFirmware,
+      signedHardwareProfile: signedHardwareProfile,
+      compiledAvailable: compiledAvailable
+    )
 
     let tightenedCatalog = firmwareCatalog.applying(signedHardwareProfile)
-    if signedHardwareProfile != nil {
-      guard tightenedCatalog.isSupported(host: firmware) else {
-        throw FirmwareEligibilityError.unsupportedDevice(firmware.deviceClass)
-      }
-      let (profileMinver, profileAvailable) = try tightenedCatalog.availableIPSWs(
-        host: firmware,
-        supportedFirmware: stagedMetadata.supportedFirmware,
-        expert: false
-      )
-      try tightenedCatalog.requireAvailable(
-        minver: profileMinver,
-        available: profileAvailable
-      )
-    }
-
     let bundled = InstallerPayloadMetadata.bundledDefault
     let compiledStagedStubSize = FirmwareCatalog.current.stubSizeBytes(
       host: firmware,
