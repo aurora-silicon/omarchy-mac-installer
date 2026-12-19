@@ -380,11 +380,9 @@
       let summary: String
       if let final {
         summary = EngineStandardErrorRedactor.summary(from: final.line, secrets: secrets)
-      } else if redactedStderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-        let upstreamSummary = EngineStandardErrorRedactor.upstreamStandardOutputSummary(
-          in: redactedStdout
-        )
-      {
+      } else if let upstreamSummary = EngineStandardErrorRedactor.upstreamStandardOutputSummary(
+        in: redactedStdout
+      ) {
         summary = EngineStandardErrorRedactor.summary(from: upstreamSummary, secrets: secrets)
       } else {
         summary = ""
