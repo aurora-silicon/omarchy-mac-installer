@@ -736,6 +736,84 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
             any("repairManifestDigest without repairManifestArtifact" in e for e in supported_models.destination_errors(dict(base, installer=self._installer(), models=orphan_digest), "edge", path=self.path))
         )
 
+    def test_schema_5_hardware_profiles_validation_matches_swift(self) -> None:
+        valid_profiles = {
+            "chips": {"0x8132": {"minMacOSVersion": "15.1"}},
+            "boards": {
+                "apple,j715": {
+                    "displayName": "MacBook Air (15-inch, M4)",
+                    "chipIdentifier": "0x8132",
+                    "minMacOSVersion": "15.3",
+                    "cameraDaemons": ["appleh13camerad", "appleh16camerad"],
+                    "ispSetfiles": [
+                        {
+                            "sensorID": 1,
+                            "configVersion": 0,
+                            "fileNameTag": "imx958_j715",
+                            "sizeBytes": 4096,
+                        }
+                    ],
+                }
+            },
+            "ipsws": [
+                {
+                    "version": "15.3.1",
+                    "minMacOSVersion": "15.3",
+                    "minIBootVersion": "iBoot-11881.81.4",
+                    "minSFRVersion": "24.4.120,2",
+                    "expertOnly": False,
+                    "deviceIdentifiers": ["apple,j715"],
+                    "url": "https://updates.cdn-apple.com/2025/UniversalMac_15.3.1_Restore.ipsw",
+                }
+            ],
+        }
+        base = {
+            "schemaVersion": 5,
+            "channel": "edge",
+            "sequence": 10,
+            "installer": self._installer(),
+            "models": self._edge_models(),
+            "hardwareProfiles": valid_profiles,
+        }
+        self.assertEqual(supported_models.catalog_errors(base, path=self.path), [])
+        self.assertEqual(supported_models.destination_errors(base, "edge", path=self.path), [])
+
+        # Every invalid mutation must be rejected by BOTH catalog_errors and destination_errors.
+        bad_cases: list[tuple[str, dict]] = []
+
+        def mutate(name: str, fn) -> None:
+            doc = json.loads(json.dumps(base))
+            fn(doc)
+            bad_cases.append((name, doc))
+
+        mutate("unknown_camera_daemon", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["cameraDaemons"].append("appleh99camerad"))
+        mutate("duplicate_camera_daemon", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["cameraDaemons"].append("appleh13camerad"))
+        mutate("non_apple_ipsw_host", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("url", "https://downloads.example.invalid/Restore.ipsw"))
+        mutate("ipsw_query_string", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("url", "https://updates.cdn-apple.com/Restore.ipsw?sig=1"))
+        mutate("ipsw_path_traversal", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("url", "https://updates.cdn-apple.com/../Restore.ipsw"))
+        mutate("ipsw_non_ipsw_suffix", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("url", "https://updates.cdn-apple.com/Restore.zip"))
+        mutate("bad_chip_id", lambda d: d["hardwareProfiles"]["chips"].__setitem__("0xZZZZ", {"minMacOSVersion": "15.1"}))
+        mutate("bad_board_key", lambda d: d["hardwareProfiles"]["boards"].__setitem__("invalid_board", d["hardwareProfiles"]["boards"]["apple,j715"]))
+        mutate("oversized_isp_setfile", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["ispSetfiles"][0].__setitem__("sizeBytes", 16 * 1024 * 1024 + 1))
+        mutate("zero_sensor_id", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["ispSetfiles"][0].__setitem__("sensorID", 0))
+        mutate("bad_filename_tag", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["ispSetfiles"][0].__setitem__("fileNameTag", "bad-tag!"))
+        mutate("bad_iboot_version", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("minIBootVersion", "uBoot-1.2"))
+        mutate("bad_sfr_version", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("minSFRVersion", "24"))
+        mutate("bool_expert_only", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("expertOnly", "false"))
+        mutate("duplicate_ipsw_device", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("deviceIdentifiers", ["apple,j715", "apple,j715"]))
+        mutate("forbidden_manifest_key", lambda d: d.__setitem__("allowCustomBootArguments", True))
+        mutate("forbidden_model_key", lambda d: d["models"][0].__setitem__("bputilFlags", "-a"))
+        mutate("forbidden_profiles_key", lambda d: d["hardwareProfiles"].__setitem__("bypassQualification", True))
+        mutate("forbidden_board_key", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"].__setitem__("customBootArguments", "x"))
+        mutate("forbidden_setfile_key", lambda d: d["hardwareProfiles"]["boards"]["apple,j715"]["ispSetfiles"][0].__setitem__("bootPolicyOverride", True))
+        mutate("forbidden_ipsw_key", lambda d: d["hardwareProfiles"]["ipsws"][0].__setitem__("securityPolicyOverride", True))
+        mutate("non_object_profiles", lambda d: d.__setitem__("hardwareProfiles", []))
+
+        for name, doc in bad_cases:
+            with self.subTest(name):
+                self.assertTrue(supported_models.catalog_errors(doc, path=self.path), name)
+                self.assertTrue(supported_models.destination_errors(doc, "edge", path=self.path), name)
+
 
 if __name__ == "__main__":
     unittest.main()
