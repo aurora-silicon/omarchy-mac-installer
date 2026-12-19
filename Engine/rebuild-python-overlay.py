@@ -14,7 +14,7 @@ import hashlib
 import importlib.util
 import io
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import subprocess
 import tarfile
 import tempfile
@@ -119,60 +119,9 @@ def canonical_member(member):
     return member
 
 
-def _matches_excluded_path(name, excluded_set):
-    if name in excluded_set:
-        return True
-    candidate = PurePosixPath(name)
-    for excl in excluded_set:
-        if not excl.endswith('.py'):
-            continue
-        ep = PurePosixPath(excl)
-        parent = ep.parent
-        stem = ep.stem
-        if parent == PurePosixPath('.'):
-            legacy = (f'{stem}.pyc', f'{stem}.pyo')
-            cache_dir = PurePosixPath('__pycache__')
-        else:
-            legacy = (f'{parent}/{stem}.pyc', f'{parent}/{stem}.pyo')
-            cache_dir = parent / '__pycache__'
-        if name in legacy:
-            return True
-        if (
-            candidate.parent == cache_dir
-            and candidate.name.startswith(stem + '.')
-            and candidate.name.endswith(('.pyc', '.pyo'))
-        ):
-            return True
-    return False
-
-
 def should_exclude_member(member_name, excluded_members):
-    """Return True if MEMBER_NAME should be stripped by EXCLUDED_MEMBERS.
-
-    Excluding `foo/bar.py` strips `./foo/bar.py` (and `foo/bar.py`), matching
-    bytecode caches (`foo/__pycache__/bar.*.pyc`, `foo/__pycache__/bar.*.pyo`,
-    `foo/bar.pyc`, `foo/bar.pyo`), and their AppleDouble (`._`) metadata files,
-    without touching unrelated directories or similarly prefixed modules.
-    """
-    if not excluded_members:
-        return False
-    excluded_set = (
-        excluded_members if isinstance(excluded_members, (set, frozenset)) else frozenset(excluded_members)
-    )
-    name = member_name.removeprefix('./')
-    if _matches_excluded_path(name, excluded_set):
-        return True
-    candidate = PurePosixPath(name)
-    if candidate.name.startswith('._') and len(candidate.name) > 2:
-        companion_name = candidate.name[2:]
-        companion = (
-            companion_name
-            if candidate.parent == PurePosixPath('.')
-            else f'{candidate.parent}/{companion_name}'
-        )
-        if _matches_excluded_path(companion, excluded_set):
-            return True
-    return False
+    """Delegate exclusion matching to verify-source-lock.py so rules stay unified."""
+    return VERIFY.should_exclude_member(member_name, excluded_members)
 
 
 def resolve_exclude_members(
@@ -194,7 +143,7 @@ def resolve_exclude_members(
     if not combined:
         return frozenset()
     for macho in sorted(macho_set):
-        if should_exclude_member(macho, combined):
+        if VERIFY.should_exclude_member(macho, combined):
             raise ValueError('exclude_members cannot exclude native Mach-O: ' + macho)
     overlay_conflict = sorted(combined & set(overlay_names))
     if overlay_conflict:
@@ -227,21 +176,28 @@ def repack_archive(
     )
     with tarfile.open(fileobj=io.BytesIO(base_bytes), mode='r:gz') as archive:
         output.parent.mkdir(parents=True, exist_ok=True)
+        # Open with 'xb' before arming cleanup so FileExistsError never deletes an existing output.
+        raw = output.open('xb')
+        created_output = True
         try:
-            with output.open('xb') as raw, gzip.GzipFile(
+            with raw, gzip.GzipFile(
                 filename='', mode='wb', fileobj=raw, mtime=0, compresslevel=9
             ) as gz:
                 with tarfile.open(fileobj=gz, mode='w|', format=tarfile.PAX_FORMAT) as result:
                     for member in archive.getmembers():
+                        if excluded:
+                            canon = VERIFY.canonicalize_archive_member(member.name)
+                            if VERIFY.should_exclude_member(canon, excluded) or VERIFY.link_targets_excluded(
+                                member, excluded
+                            ):
+                                if member.isfile():
+                                    header = archive.extractfile(member).read(4)
+                                    if MACHO.is_macho(header):
+                                        raise ValueError(
+                                            'exclude_members cannot exclude native Mach-O: ' + canon
+                                        )
+                                continue
                         name = member.name.removeprefix('./')
-                        if should_exclude_member(name, excluded):
-                            if member.isfile():
-                                header = archive.extractfile(member).read(4)
-                                if MACHO.is_macho(header):
-                                    raise ValueError(
-                                        'exclude_members cannot exclude native Mach-O: ' + name
-                                    )
-                            continue
                         if name in overlay or (name.startswith('._') and name[2:] in overlay):
                             continue
                         if '__pycache__' in name and any(Path(p).stem in name for p in overlay):
@@ -257,12 +213,20 @@ def repack_archive(
                         member.size = len(content)
                         result.addfile(member, io.BytesIO(content))
         except BaseException:
-            output.unlink(missing_ok=True)
+            if created_output:
+                output.unlink(missing_ok=True)
             raise
+    if excluded:
+        exclusion_findings = VERIFY.verify_archive_exclusions(output, sorted(excluded))
+        if exclusion_findings:
+            output.unlink(missing_ok=True)
+            raise ValueError(
+                'excluded archive members survived repack: ' + '; '.join(exclusion_findings)
+            )
     if verify_macho:
         findings = MACHO.verify(output, pinned=macho_dict)
         if findings:
-            output.unlink()
+            output.unlink(missing_ok=True)
             raise ValueError(
                 'engine native code differs from the authenticated runtime: '
                 + '; '.join(findings)

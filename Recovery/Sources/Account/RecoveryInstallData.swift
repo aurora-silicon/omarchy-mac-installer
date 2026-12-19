@@ -155,32 +155,45 @@ public enum RecoveryInstallData {
 
   public static func appInventory(at appURL: URL) throws -> RecoveryAppInventory {
     let rootPath = stripTrailingSlashes(appURL.path)
-    var rootInfo = stat()
-    guard lstat(rootPath, &rootInfo) == 0, (rootInfo.st_mode & S_IFMT) == S_IFDIR else {
+    var rootLstat = stat()
+    guard lstat(rootPath, &rootLstat) == 0, (rootLstat.st_mode & S_IFMT) == S_IFDIR else {
       throw AccountSetupFailure("native Recovery app template is missing")
     }
-    var files: [String: RecoveryAppInventoryEntry] = [:]
-    try walkAppInventory(directoryPath: rootPath, relativePrefix: "", files: &files)
-    return RecoveryAppInventory(schema: 1, buildMode: "recovery", files: files)
+    let rootFD = open(rootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    guard rootFD >= 0 else {
+      throw AccountSetupFailure("native Recovery app template is missing")
+    }
+    defer { close(rootFD) }
+    var rootFstat = stat()
+    guard fstat(rootFD, &rootFstat) == 0,
+      (rootFstat.st_mode & S_IFMT) == S_IFDIR,
+      rootFstat.st_dev == rootLstat.st_dev,
+      rootFstat.st_ino == rootLstat.st_ino
+    else {
+      throw AccountSetupFailure("native Recovery app template changed while inspecting")
+    }
+    var records: [RecoveryAppInventoryRecord] = []
+    try walkAppInventory(dirFD: rootFD, relativePrefix: "", records: &records)
+    records.sort { $0.path.unicodeScalars.lexicographicallyPrecedes($1.path.unicodeScalars) }
+    return RecoveryAppInventory(schema: 1, buildMode: "recovery", orderedFiles: records)
   }
 
   public static func encodeAppInventoryJSON(_ inventory: RecoveryAppInventory) -> Data {
     var lines: [String] = []
     lines.append("{")
     lines.append("  \"buildMode\": \(jsonEscapeASCII(inventory.buildMode)),")
-    let sortedPaths = inventory.files.keys.sorted {
-      $0.unicodeScalars.lexicographicallyPrecedes($1.unicodeScalars)
+    let sortedRecords = inventory.orderedFiles.sorted {
+      $0.path.unicodeScalars.lexicographicallyPrecedes($1.path.unicodeScalars)
     }
-    if sortedPaths.isEmpty {
+    if sortedRecords.isEmpty {
       lines.append("  \"files\": {},")
     } else {
       lines.append("  \"files\": {")
-      for (index, relativePath) in sortedPaths.enumerated() {
-        let entry = inventory.files[relativePath]!
-        let suffix = index + 1 == sortedPaths.count ? "" : ","
-        lines.append("    \(jsonEscapeASCII(relativePath)): {")
-        lines.append("      \"bytes\": \(entry.bytes),")
-        lines.append("      \"sha256\": \(jsonEscapeASCII(entry.sha256))")
+      for (index, record) in sortedRecords.enumerated() {
+        let suffix = index + 1 == sortedRecords.count ? "" : ","
+        lines.append("    \(jsonEscapeASCII(record.path)): {")
+        lines.append("      \"bytes\": \(record.bytes),")
+        lines.append("      \"sha256\": \(jsonEscapeASCII(record.sha256))")
         lines.append("    }\(suffix)")
       }
       lines.append("  },")
@@ -223,22 +236,39 @@ public enum RecoveryInstallData {
     return trimmed
   }
 
+  static func decodeStrictUTF8(_ bytes: [UInt8]) throws -> String {
+    var decoder = UTF8()
+    var iterator = bytes.makeIterator()
+    var scalars = String.UnicodeScalarView()
+    scalars.reserveCapacity(bytes.count)
+    while true {
+      switch decoder.decode(&iterator) {
+      case .scalarValue(let scalar):
+        scalars.append(scalar)
+      case .emptyInput:
+        return String(scalars)
+      case .error:
+        throw AccountSetupFailure("native Recovery app contains a non-UTF-8 entry")
+      }
+    }
+  }
+
   private static func walkAppInventory(
-    directoryPath: String,
+    dirFD: Int32,
     relativePrefix: String,
-    files: inout [String: RecoveryAppInventoryEntry]
+    records: inout [RecoveryAppInventoryRecord]
   ) throws {
-    let fd = open(directoryPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-    guard fd >= 0 else {
+    let scanFD = dup(dirFD)
+    guard scanFD >= 0 else {
       throw AccountSetupFailure("native Recovery app template is incomplete")
     }
-    guard let directory = fdopendir(fd) else {
-      close(fd)
+    guard let directory = fdopendir(scanFD) else {
+      close(scanFD)
       throw AccountSetupFailure("native Recovery app template is incomplete")
     }
     defer { closedir(directory) }
 
-    var names: [String] = []
+    var entries: [(rawBytes: [UInt8], name: String)] = []
     while true {
       errno = 0
       guard let entry = readdir(directory) else {
@@ -247,60 +277,127 @@ public enum RecoveryInstallData {
         }
         break
       }
-      let name = withUnsafePointer(to: entry.pointee.d_name) { pointer in
-        pointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cString in
-          String(cString: cString)
+      let nameLength = min(Int(entry.pointee.d_namlen), Int(MAXNAMLEN))
+      let rawBytes: [UInt8] = withUnsafePointer(to: entry.pointee.d_name) { pointer in
+        pointer.withMemoryRebound(to: UInt8.self, capacity: Int(MAXNAMLEN) + 1) { bytes in
+          var out: [UInt8] = []
+          out.reserveCapacity(nameLength)
+          for index in 0..<nameLength {
+            let byte = bytes[index]
+            if byte == 0 { break }
+            out.append(byte)
+          }
+          return out
         }
       }
-      if name == "." || name == ".." {
+      if rawBytes == [0x2E] || rawBytes == [0x2E, 0x2E] {
         continue
       }
-      names.append(name)
+      let name = try decodeStrictUTF8(rawBytes)
+      entries.append((rawBytes: rawBytes, name: name))
     }
 
-    names.sort { $0.unicodeScalars.lexicographicallyPrecedes($1.unicodeScalars) }
+    entries.sort { $0.name.unicodeScalars.lexicographicallyPrecedes($1.name.unicodeScalars) }
 
-    for name in names {
-      let childPath = directoryPath == "/" ? "/" + name : directoryPath + "/" + name
-      let relativePath = relativePrefix.isEmpty ? name : relativePrefix + "/" + name
+    for item in entries {
+      let relativePath = relativePrefix.isEmpty ? item.name : relativePrefix + "/" + item.name
       var info = stat()
-      guard lstat(childPath, &info) == 0 else {
+      let statResult = item.rawBytes.withUnsafeBufferPointer { buffer -> Int32 in
+        var cName = Array(buffer)
+        cName.append(0)
+        return cName.withUnsafeBufferPointer { ptr in
+          ptr.baseAddress!.withMemoryRebound(to: CChar.self, capacity: cName.count) { cStr in
+            fstatat(dirFD, cStr, &info, AT_SYMLINK_NOFOLLOW)
+          }
+        }
+      }
+      guard statResult == 0 else {
         throw AccountSetupFailure("native Recovery app template is incomplete")
       }
       switch info.st_mode & S_IFMT {
       case S_IFDIR:
-        try walkAppInventory(directoryPath: childPath, relativePrefix: relativePath, files: &files)
+        let childFD = openAt(
+          dirFD: dirFD,
+          nameBytes: item.rawBytes,
+          flags: O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard childFD >= 0 else {
+          throw AccountSetupFailure("native Recovery app template is incomplete")
+        }
+        defer { close(childFD) }
+        var openedInfo = stat()
+        guard fstat(childFD, &openedInfo) == 0,
+          (openedInfo.st_mode & S_IFMT) == S_IFDIR,
+          openedInfo.st_dev == info.st_dev,
+          openedInfo.st_ino == info.st_ino
+        else {
+          throw AccountSetupFailure("native Recovery app contains a non-regular entry")
+        }
+        try walkAppInventory(dirFD: childFD, relativePrefix: relativePath, records: &records)
       case S_IFREG:
-        if isAppleDoubleSidecar(path: childPath, name: name, parentPath: directoryPath) {
+        if isAppleDoubleSidecar(dirFD: dirFD, nameBytes: item.rawBytes, expectedStat: info) {
           continue
         }
-        let bytes = try readRegularFile(at: childPath)
-        files[relativePath] = RecoveryAppInventoryEntry(
-          bytes: bytes.count, sha256: RecoveryDigest.sha256(bytes))
+        let bytes = try readRegularFile(dirFD: dirFD, nameBytes: item.rawBytes, expectedStat: info)
+        records.append(
+          RecoveryAppInventoryRecord(
+            path: relativePath, bytes: bytes.count, sha256: RecoveryDigest.sha256(bytes)))
       default:
         throw AccountSetupFailure("native Recovery app contains a non-regular entry")
       }
     }
   }
 
-  private static func isAppleDoubleSidecar(path: String, name: String, parentPath: String) -> Bool {
-    guard name.hasPrefix("._"), name != "._" else { return false }
-    let companionPath: String
-    if name == "._." {
-      companionPath = parentPath
-    } else if name == "._.." {
+  private static func openAt(dirFD: Int32, nameBytes: [UInt8], flags: Int32) -> Int32 {
+    var cName = nameBytes
+    cName.append(0)
+    return cName.withUnsafeBufferPointer { ptr in
+      ptr.baseAddress!.withMemoryRebound(to: CChar.self, capacity: cName.count) { cStr in
+        openat(dirFD, cStr, flags)
+      }
+    }
+  }
+
+  private static func fstatAt(dirFD: Int32, nameBytes: [UInt8], info: inout stat) -> Int32 {
+    var cName = nameBytes
+    cName.append(0)
+    return cName.withUnsafeBufferPointer { ptr in
+      ptr.baseAddress!.withMemoryRebound(to: CChar.self, capacity: cName.count) { cStr in
+        fstatat(dirFD, cStr, &info, AT_SYMLINK_NOFOLLOW)
+      }
+    }
+  }
+
+  private static func isAppleDoubleSidecar(
+    dirFD: Int32,
+    nameBytes: [UInt8],
+    expectedStat: stat
+  ) -> Bool {
+    guard nameBytes.count > 2, nameBytes[0] == 0x2E, nameBytes[1] == 0x5F else { return false }
+    let companionBytes: [UInt8]
+    if nameBytes == [0x2E, 0x5F, 0x2E] {
+      // "._." holds attributes of its containing directory.
+      companionBytes = [0x2E]
+    } else if nameBytes == [0x2E, 0x5F, 0x2E, 0x2E] {
       return false
     } else {
-      let companionName = String(name.dropFirst(2))
-      companionPath = parentPath == "/" ? "/" + companionName : parentPath + "/" + companionName
+      companionBytes = Array(nameBytes.dropFirst(2))
     }
     var companionInfo = stat()
-    guard lstat(companionPath, &companionInfo) == 0 else { return false }
-    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard fstatAt(dirFD: dirFD, nameBytes: companionBytes, info: &companionInfo) == 0 else {
+      return false
+    }
+    let fd = openAt(
+      dirFD: dirFD,
+      nameBytes: nameBytes,
+      flags: O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { return false }
     defer { close(fd) }
     var fileInfo = stat()
-    guard fstat(fd, &fileInfo) == 0, (fileInfo.st_mode & S_IFMT) == S_IFREG else { return false }
+    guard fstat(fd, &fileInfo) == 0,
+      (fileInfo.st_mode & S_IFMT) == S_IFREG,
+      fileInfo.st_dev == expectedStat.st_dev,
+      fileInfo.st_ino == expectedStat.st_ino
+    else { return false }
     var header = [UInt8](repeating: 0, count: appleDoubleMagic.count)
     let expectedCount = header.count
     var totalRead = 0
@@ -318,14 +415,25 @@ public enum RecoveryInstallData {
     return header == appleDoubleMagic
   }
 
-  private static func readRegularFile(at path: String) throws -> Data {
-    let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+  private static func readRegularFile(
+    dirFD: Int32,
+    nameBytes: [UInt8],
+    expectedStat: stat
+  ) throws -> Data {
+    let fd = openAt(
+      dirFD: dirFD,
+      nameBytes: nameBytes,
+      flags: O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else {
       throw AccountSetupFailure("native Recovery app template is incomplete")
     }
     defer { close(fd) }
     var info = stat()
-    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+    guard fstat(fd, &info) == 0,
+      (info.st_mode & S_IFMT) == S_IFREG,
+      info.st_dev == expectedStat.st_dev,
+      info.st_ino == expectedStat.st_ino
+    else {
       throw AccountSetupFailure("native Recovery app contains a non-regular entry")
     }
     var data = Data()
@@ -404,18 +512,63 @@ public struct RecoveryAppInventoryEntry: Equatable, Sendable {
   }
 }
 
+public struct RecoveryAppInventoryRecord: Equatable, Sendable {
+  public let path: String
+  public let bytes: Int
+  public let sha256: String
+
+  public init(path: String, bytes: Int, sha256: String) {
+    self.path = path
+    self.bytes = bytes
+    self.sha256 = sha256
+  }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    Array(lhs.path.utf8) == Array(rhs.path.utf8)
+      && lhs.bytes == rhs.bytes
+      && lhs.sha256 == rhs.sha256
+  }
+}
+
 public struct RecoveryAppInventory: Equatable, Sendable {
   public let schema: Int
   public let buildMode: String
+  public let orderedFiles: [RecoveryAppInventoryRecord]
   public let files: [String: RecoveryAppInventoryEntry]
+
+  public init(
+    schema: Int = 1,
+    buildMode: String = "recovery",
+    orderedFiles: [RecoveryAppInventoryRecord]
+  ) {
+    self.schema = schema
+    self.buildMode = buildMode
+    self.orderedFiles = orderedFiles
+    var mapped: [String: RecoveryAppInventoryEntry] = [:]
+    mapped.reserveCapacity(orderedFiles.count)
+    for record in orderedFiles {
+      mapped[record.path] = RecoveryAppInventoryEntry(bytes: record.bytes, sha256: record.sha256)
+    }
+    self.files = mapped
+  }
 
   public init(
     schema: Int = 1,
     buildMode: String = "recovery",
     files: [String: RecoveryAppInventoryEntry]
   ) {
-    self.schema = schema
-    self.buildMode = buildMode
-    self.files = files
+    let ordered = files.keys
+      .sorted { $0.unicodeScalars.lexicographicallyPrecedes($1.unicodeScalars) }
+      .map { key in
+        let entry = files[key]!
+        return RecoveryAppInventoryRecord(path: key, bytes: entry.bytes, sha256: entry.sha256)
+      }
+    self.init(schema: schema, buildMode: buildMode, orderedFiles: ordered)
+  }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.schema == rhs.schema
+      && lhs.buildMode == rhs.buildMode
+      && lhs.orderedFiles == rhs.orderedFiles
   }
 }

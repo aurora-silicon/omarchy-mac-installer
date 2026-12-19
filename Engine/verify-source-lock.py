@@ -7,9 +7,11 @@ import argparse
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import subprocess
+import tarfile
 
 
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -155,6 +157,25 @@ def require_upstream_delta(delta: dict, patch: str, base_patch: str) -> None:
             raise ValueError("unpatched upstream delta digests differ: " + path)
 
 
+PROTECTED_BASE_MEMBERS = frozenset(
+    {
+        "osinstall.py",
+        "osenum.py",
+        "installer_data.json",
+        "logo.icns",
+        "version.tag",
+        "engine-capabilities.json",
+    }
+)
+PROTECTED_EXCLUDE_PREFIXES = (
+    "Frameworks/",
+    "step2/",
+    "m1n1/",
+    "boot/",
+    "bin/",
+)
+
+
 def load_runtime_macho_paths(engine_root: Path) -> set[str]:
     macho_path = engine_root / "runtime-macho.json"
     document = json.loads(macho_path.read_text(encoding="utf-8"))
@@ -162,6 +183,104 @@ def load_runtime_macho_paths(engine_root: Path) -> set[str]:
     if not isinstance(files, dict) or not files:
         raise ValueError("invalid runtime Mach-O inventory")
     return set(files)
+
+
+def canonicalize_archive_member(raw_name: str) -> str:
+    """Normalize a tar member path to a canonical relative POSIX path without './'."""
+    if not isinstance(raw_name, str) or not raw_name or "\x00" in raw_name or "\\" in raw_name:
+        raise ValueError(f"invalid archive member path: {raw_name!r}")
+    if raw_name.startswith("/"):
+        raise ValueError(f"absolute archive member path: {raw_name!r}")
+    if ".." in PurePosixPath(raw_name).parts:
+        raise ValueError(f"escaping archive member path: {raw_name!r}")
+    normalized = posixpath.normpath(raw_name)
+    if normalized == ".":
+        return ""
+    if normalized == ".." or normalized.startswith("../") or normalized.startswith("/"):
+        raise ValueError(f"escaping archive member path: {raw_name!r}")
+    return normalized
+
+
+def _matches_excluded_path(name: str, excluded_set: frozenset[str] | set[str]) -> bool:
+    if not name:
+        return False
+    if name in excluded_set:
+        return True
+    candidate = PurePosixPath(name)
+    for excl in excluded_set:
+        if not excl.endswith(".py"):
+            continue
+        ep = PurePosixPath(excl)
+        parent = ep.parent
+        stem = ep.stem
+        if parent == PurePosixPath("."):
+            legacy = (f"{stem}.pyc", f"{stem}.pyo")
+            cache_dir = PurePosixPath("__pycache__")
+        else:
+            legacy = (f"{parent}/{stem}.pyc", f"{parent}/{stem}.pyo")
+            cache_dir = parent / "__pycache__"
+        if name in legacy:
+            return True
+        if candidate.parent == cache_dir and re.fullmatch(
+            re.escape(stem) + r"\.[A-Za-z0-9_-]+(?:\.opt-[12])?\.py[co]",
+            candidate.name,
+        ):
+            return True
+    return False
+
+
+def should_exclude_member(
+    member_name: str,
+    excluded_members: frozenset[str] | set[str] | tuple[str, ...] | list[str],
+) -> bool:
+    """Return True if MEMBER_NAME (including aliases, bytecode, or ._ sidecars) is excluded."""
+    if not excluded_members:
+        return False
+    excluded_set = (
+        excluded_members
+        if isinstance(excluded_members, (set, frozenset))
+        else frozenset(excluded_members)
+    )
+    name = canonicalize_archive_member(member_name)
+    if _matches_excluded_path(name, excluded_set):
+        return True
+    candidate = PurePosixPath(name)
+    if candidate.name.startswith("._") and len(candidate.name) > 2:
+        companion_name = candidate.name[2:]
+        companion = (
+            companion_name
+            if candidate.parent == PurePosixPath(".")
+            else f"{candidate.parent}/{companion_name}"
+        )
+        if _matches_excluded_path(companion, excluded_set):
+            return True
+    return False
+
+
+def link_targets_excluded(
+    member: tarfile.TarInfo,
+    excluded_members: frozenset[str] | set[str] | tuple[str, ...] | list[str],
+) -> bool:
+    """Return True if a tar hardlink or symlink targets any excluded member."""
+    if not excluded_members or not (member.islnk() or member.issym()):
+        return False
+    linkname = member.linkname
+    if not isinstance(linkname, str) or not linkname:
+        return False
+    if member.islnk():
+        try:
+            target = canonicalize_archive_member(linkname)
+        except ValueError:
+            return False
+        return should_exclude_member(target, excluded_members)
+    # Symlink: resolve relative target against member's canonical directory.
+    if linkname.startswith("/") or "\\" in linkname or "\x00" in linkname:
+        return False
+    member_canon = canonicalize_archive_member(member.name)
+    joined = posixpath.normpath(posixpath.join(posixpath.dirname(member_canon), linkname))
+    if joined in (".", "..") or joined.startswith("../") or joined.startswith("/"):
+        return False
+    return should_exclude_member(joined, excluded_members)
 
 
 def validate_exclude_member_paths(
@@ -191,6 +310,12 @@ def validate_exclude_member_paths(
             raise ValueError(f"duplicate exclude_members path: {raw}")
         if macho_paths is not None and raw in macho_paths:
             raise ValueError(f"exclude_members cannot exclude native Mach-O: {raw}")
+        if raw in PROTECTED_BASE_MEMBERS:
+            raise ValueError(f"exclude_members cannot exclude protected runtime member: {raw}")
+        if any(raw.startswith(prefix) for prefix in PROTECTED_EXCLUDE_PREFIXES):
+            raise ValueError(f"exclude_members cannot exclude protected runtime path: {raw}")
+        if not raw.endswith(".py"):
+            raise ValueError(f"exclude_members must name Python (.py) modules only: {raw}")
         seen.add(raw)
         validated.append(raw)
     return tuple(validated)
@@ -234,6 +359,28 @@ def require_exclude_members(
             "exclude_members overlaps upstream_delta: " + ", ".join(delta_conflict)
         )
     return excluded
+
+
+def verify_archive_exclusions(archive_path: Path, exclude_members: tuple[str, ...] | list[str] | frozenset[str]) -> list[str]:
+    """Return findings if ARCHIVE_PATH still contains any excluded member, bytecode, or link."""
+    excluded = frozenset(validate_exclude_member_paths(list(exclude_members)))
+    if not excluded:
+        return []
+    findings: list[str] = []
+    with tarfile.open(archive_path, mode="r:*") as archive:
+        for member in archive.getmembers():
+            try:
+                canon = canonicalize_archive_member(member.name)
+            except ValueError as error:
+                findings.append(str(error))
+                continue
+            if should_exclude_member(canon, excluded):
+                findings.append(f"excluded member survived in archive: {member.name}")
+            elif link_targets_excluded(member, excluded):
+                findings.append(
+                    f"link targeting excluded member survived in archive: {member.name} -> {member.linkname}"
+                )
+    return findings
 
 
 def verify_upstream(engine_root: Path, lock: dict, checkout: Path) -> None:

@@ -307,27 +307,44 @@ class CanonicalArchiveHeaderTests(unittest.TestCase):
                          "53ba00026f5c20a4a0f58bce194f9287225a029fc5d0a76c8668643d1feff007")
 
 
-def gzipped_tar_with(files):
+def gzipped_tar_with(files, *, links=()):
     raw = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
         with tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as archive:
             for name, content in files.items():
-                tar_name = name if name.startswith("./") else "./" + name
-                member = tarfile.TarInfo(tar_name)
+                member = tarfile.TarInfo(name)
                 member.mode = 0o644
                 member.mtime = 1786436181
                 member.size = len(content)
                 archive.addfile(member, io.BytesIO(content))
+            for name, kind, target in links:
+                member = tarfile.TarInfo(name)
+                member.type = kind
+                member.linkname = target
+                member.mtime = 1786436181
+                archive.addfile(member)
     return raw.getvalue()
 
 
-def tar_member_map(path):
+def tar_member_records(path):
+    """Return all archive members (preserving duplicates, hardlinks, and symlinks)."""
+    records = []
     with tarfile.open(path, mode="r:gz") as archive:
-        return {
-            member.name.removeprefix("./"): archive.extractfile(member).read()
-            for member in archive.getmembers()
-            if member.isfile()
-        }
+        for member in archive.getmembers():
+            data = archive.extractfile(member).read() if member.isfile() else None
+            records.append((member.name, member.type, member.linkname, data))
+    return records
+
+
+def tar_member_map(path):
+    records = tar_member_records(path)
+    names = [name.removeprefix("./") for name, _, _, _ in records]
+    assert len(names) == len(set(names)), f"duplicate archive members found: {names}"
+    return {
+        name.removeprefix("./"): data
+        for name, kind, _, data in records
+        if kind == tarfile.REGTYPE
+    }
 
 
 class ExcludeMembersRepackTests(unittest.TestCase):
@@ -340,26 +357,30 @@ class ExcludeMembersRepackTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.macho_pin = {self.MACHO_PATH: digest(self.MACHO_BYTES)}
         self.base_files = {
-            "omarchy_planner.py": b"stale planner\n",
-            "omarchy_planner.pyc": b"stale legacy pyc",
-            "omarchy_planner.pyo": b"stale legacy pyo",
-            "._omarchy_planner.py": b"appledouble",
-            "__pycache__/omarchy_planner.cpython-313.pyc": b"stale pycache",
-            "__pycache__/omarchy_planner.cpython-313.opt-1.pyc": b"stale opt pycache",
-            "__pycache__/._omarchy_planner.cpython-313.pyc": b"appledouble pyc",
-            "omarchy_planner_v2.py": b"keep sibling\n",
-            "__pycache__/omarchy_planner_v2.cpython-313.pyc": b"keep sibling pyc",
-            "pkg/obsolete.py": b"stale nested\n",
-            "pkg/obsolete.pyc": b"stale nested pyc",
-            "pkg/._obsolete.py": b"appledouble nested",
-            "pkg/__pycache__/obsolete.cpython-313.pyc": b"stale nested pycache",
-            "other/obsolete.py": b"keep other dir\n",
-            "other/__pycache__/obsolete.cpython-313.pyc": b"keep other dir pyc",
-            "stub.py": b"keep stub\n",
-            "__pycache__/stub.cpython-313.pyc": b"keep stub pyc",
-            self.MACHO_PATH: self.MACHO_BYTES,
+            "./omarchy_planner.py": b"stale planner\n",
+            "./omarchy_planner.pyc": b"stale legacy pyc",
+            "./omarchy_planner.pyo": b"stale legacy pyo",
+            "./._omarchy_planner.py": b"appledouble",
+            "./__pycache__/omarchy_planner.cpython-313.pyc": b"stale pycache",
+            "./__pycache__/omarchy_planner.cpython-313.opt-1.pyc": b"stale opt pycache",
+            "./__pycache__/._omarchy_planner.cpython-313.pyc": b"appledouble pyc",
+            "./__pycache__/omarchy_planner.extra.cpython-313.pyc": b"keep dotted sibling pyc",
+            "./omarchy_planner_v2.py": b"keep sibling\n",
+            "./__pycache__/omarchy_planner_v2.cpython-313.pyc": b"keep sibling pyc",
+            "./pkg/obsolete.py": b"stale nested\n",
+            "./pkg/obsolete.pyc": b"stale nested pyc",
+            "./pkg/._obsolete.py": b"appledouble nested",
+            "./pkg/__pycache__/obsolete.cpython-313.pyc": b"stale nested pycache",
+            "./other/obsolete.py": b"keep other dir\n",
+            "./other/__pycache__/obsolete.cpython-313.pyc": b"keep other dir pyc",
+            "./stub.py": b"keep stub\n",
+            "./__pycache__/stub.cpython-313.pyc": b"keep stub pyc",
+            "./" + self.MACHO_PATH: self.MACHO_BYTES,
         }
-        self.base_bytes = gzipped_tar_with(self.base_files)
+        self.base_links = (
+            ("./Frameworks/Python.framework/Versions/Current", tarfile.SYMTYPE, "3.13"),
+        )
+        self.base_bytes = gzipped_tar_with(self.base_files, links=self.base_links)
 
     def test_excluded_python_and_pycache_members_are_stripped_surgically(self):
         output = self.root / "repacked.tar.gz"
@@ -371,6 +392,7 @@ class ExcludeMembersRepackTests(unittest.TestCase):
             exclude_members=["omarchy_planner.py", "pkg/obsolete.py"],
             macho_paths=self.macho_pin,
         )
+        records = tar_member_records(output)
         members = tar_member_map(output)
         # All excluded .py, .pyc/.pyo, __pycache__/*.pyc, and ._ sidecars are stripped.
         for stripped in (
@@ -388,8 +410,10 @@ class ExcludeMembersRepackTests(unittest.TestCase):
         ):
             self.assertNotIn(stripped, members)
 
-        # Unrelated siblings, same-stem files in other dirs, stub, Mach-O, and overlay stay intact.
+        # Unrelated siblings, dotted sibling bytecode, same-stem files in other dirs,
+        # framework symlinks, Mach-O, and overlay stay intact.
         for kept in (
+            "__pycache__/omarchy_planner.extra.cpython-313.pyc",
             "omarchy_planner_v2.py",
             "__pycache__/omarchy_planner_v2.cpython-313.pyc",
             "other/obsolete.py",
@@ -400,8 +424,78 @@ class ExcludeMembersRepackTests(unittest.TestCase):
             "omarchy_stub_worker.py",
         ):
             self.assertIn(kept, members)
-        self.assertEqual(members[self.MACHO_PATH], self.MACHO_BYTES)
-        self.assertEqual(members["omarchy_stub_worker.py"], b"new worker\n")
+        self.assertTrue(
+            any(
+                name == "./Frameworks/Python.framework/Versions/Current"
+                and kind == tarfile.SYMTYPE
+                and target == "3.13"
+                for name, kind, target, _ in records
+            )
+        )
+        self.assertEqual(
+            REBUILD.VERIFY.verify_archive_exclusions(
+                output, ["omarchy_planner.py", "pkg/obsolete.py"]
+            ),
+            [],
+        )
+
+    def test_t1_existing_output_file_is_preserved_on_file_exists_error(self):
+        existing = self.root / "already-exists.tar.gz"
+        existing.write_bytes(b"preserve-existing-artifact")
+        with self.assertRaises(FileExistsError):
+            REBUILD.repack_archive(
+                self.base_bytes,
+                {},
+                existing,
+                exclude_members=["omarchy_planner.py"],
+                macho_paths=self.macho_pin,
+            )
+        self.assertTrue(existing.exists())
+        self.assertEqual(existing.read_bytes(), b"preserve-existing-artifact")
+
+    def test_t3_non_canonical_aliases_and_links_targeting_excluded_members_are_stripped(self):
+        aliased_base = gzipped_tar_with(
+            {
+                **self.base_files,
+                "./pkg/./obsolete.py": b"alias dot\n",
+                "pkg//obsolete.py": b"alias slash\n",
+            },
+            links=(
+                *self.base_links,
+                ("./alias_hard.py", tarfile.LNKTYPE, "./pkg/./obsolete.py"),
+                ("./pkg/alias_sym.py", tarfile.SYMTYPE, "obsolete.py"),
+                ("./top_alias_sym.py", tarfile.SYMTYPE, "pkg/obsolete.py"),
+            ),
+        )
+        output = self.root / "stripped-aliases.tar.gz"
+        REBUILD.repack_archive(
+            aliased_base,
+            {},
+            output,
+            exclude_members=["pkg/obsolete.py"],
+            macho_paths=self.macho_pin,
+        )
+        records = tar_member_records(output)
+        all_names = [name for name, _, _, _ in records]
+        for forbidden in (
+            "./pkg/obsolete.py",
+            "./pkg/./obsolete.py",
+            "pkg//obsolete.py",
+            "./alias_hard.py",
+            "./pkg/alias_sym.py",
+            "./top_alias_sym.py",
+        ):
+            self.assertNotIn(forbidden, all_names)
+        self.assertEqual(
+            REBUILD.VERIFY.verify_archive_exclusions(output, ["pkg/obsolete.py"]),
+            [],
+        )
+
+        # verify_archive_exclusions catches surviving aliases and links on unstripped archives.
+        unstripped = self.root / "unstripped.tar.gz"
+        unstripped.write_bytes(aliased_base)
+        findings = REBUILD.VERIFY.verify_archive_exclusions(unstripped, ["pkg/obsolete.py"])
+        self.assertGreaterEqual(len(findings), 5)
 
     def test_empty_exclude_members_preserves_exact_legacy_output_bytes(self):
         out_default = self.root / "legacy-default.tar.gz"
@@ -422,7 +516,7 @@ class ExcludeMembersRepackTests(unittest.TestCase):
         self.assertIn("omarchy_planner.py", members)
         self.assertIn("__pycache__/omarchy_planner.cpython-313.pyc", members)
 
-    def test_overlay_delta_traversal_and_macho_conflicts_fail_closed(self):
+    def test_t2_t4_protected_runtime_non_python_overlay_delta_and_macho_conflicts_fail_closed(self):
         # Conflict with overlay
         with self.assertRaisesRegex(ValueError, "conflicts with overlay"):
             REBUILD.repack_archive(
@@ -443,8 +537,19 @@ class ExcludeMembersRepackTests(unittest.TestCase):
                 macho_paths=set(self.macho_pin),
             )
 
-        # Traversal, absolute, non-canonical, and duplicate paths fail closed
+        # T2 & T4: protected runtime paths, Frameworks/, step2/, non-.py, traversal, duplicates
         for bad_list in (
+            ["Frameworks/Python.framework/Versions/Current"],
+            ["Frameworks/Python.framework/Versions/3.13/lib/python3.13/os.py"],
+            ["step2/step2.sh"],
+            ["installer_data.json"],
+            ["logo.icns"],
+            ["osinstall.py"],
+            ["osenum.py"],
+            ["version.tag"],
+            ["engine-capabilities.json"],
+            ["m1n1/data/bootlogo_48.bin"],
+            ["notes.txt"],
             ["../omarchy_planner.py"],
             ["pkg/../omarchy_planner.py"],
             ["/omarchy_planner.py"],
@@ -473,12 +578,13 @@ class ExcludeMembersRepackTests(unittest.TestCase):
                 macho_paths=self.macho_pin,
             )
 
-        # Excluding an unpinned Mach-O inside the archive also fails closed and cleans up output
+        # Excluding an unpinned Mach-O disguised with a .py name fails closed and cleans up output
         base_with_extra_macho = gzipped_tar_with(
             {
                 **self.base_files,
-                "unpinned.so": b"\xce\xfa\xed\xfe" + b"macho",
-            }
+                "./unpinned.py": b"\xce\xfa\xed\xfe" + b"macho",
+            },
+            links=self.base_links,
         )
         unpinned_output = self.root / "unpinned-macho.tar.gz"
         with self.assertRaisesRegex(ValueError, "native Mach-O"):
@@ -486,16 +592,18 @@ class ExcludeMembersRepackTests(unittest.TestCase):
                 base_with_extra_macho,
                 {},
                 unpinned_output,
-                exclude_members=["unpinned.so"],
+                exclude_members=["unpinned.py"],
                 macho_paths=self.macho_pin,
             )
         self.assertFalse(unpinned_output.exists())
 
-    def test_should_exclude_member_handles_dot_slash_and_bare_paths(self):
+    def test_should_exclude_member_handles_dot_slash_bare_and_pep3147_pycache(self):
         excluded = frozenset({"omarchy_planner.py", "pkg/obsolete.py"})
         for name in (
             "./omarchy_planner.py",
             "omarchy_planner.py",
+            "./pkg/./obsolete.py",
+            "pkg//obsolete.py",
             "./__pycache__/omarchy_planner.cpython-313.pyc",
             "__pycache__/omarchy_planner.cpython-313.pyc",
             "./pkg/obsolete.py",
@@ -509,6 +617,7 @@ class ExcludeMembersRepackTests(unittest.TestCase):
         for kept in (
             "./omarchy_planner_extra.py",
             "./__pycache__/omarchy_planner_extra.cpython-313.pyc",
+            "./__pycache__/omarchy_planner.extra.cpython-313.pyc",
             "./other/__pycache__/obsolete.cpython-313.pyc",
             "./stub.py",
         ):
@@ -536,7 +645,7 @@ class ExcludeMembersRepackTests(unittest.TestCase):
         REBUILD.VERIFY.require_validation_artifact(current_lock["validation_artifact"])
         REBUILD.VERIFY.require_m1n1_branding_overlay(current_lock["downstream_overlay"]["files"])
 
-        # Adding a non-overlapping obsolete member passes lock validation.
+        # Adding a non-overlapping obsolete .py module passes lock validation.
         lock_with_exclude = {
             **current_lock,
             "incremental_build": {
@@ -549,11 +658,20 @@ class ExcludeMembersRepackTests(unittest.TestCase):
             ("obsolete_removed_module.py",),
         )
 
-        # Overlapping downstream_overlay, upstream_delta, Mach-O, or bad type fails closed.
+        # T2 & T4: protected runtime/hook members, Frameworks, non-.py, overlay/delta/Mach-O overlaps fail closed.
         for bad_excludes, pattern in (
             (["omarchy_planner.py"], "overlaps downstream_overlay"),
             (["main.py"], "overlaps upstream_delta"),
             (["asahi_firmware/bluetooth.py"], "overlaps upstream_delta"),
+            (["osinstall.py"], "protected runtime member"),
+            (["osenum.py"], "protected runtime member"),
+            (["version.tag"], "protected runtime member"),
+            (["engine-capabilities.json"], "protected runtime member"),
+            (["installer_data.json"], "protected runtime member"),
+            (["logo.icns"], "protected runtime member"),
+            (["Frameworks/Python.framework/Versions/Current"], "protected runtime path"),
+            (["step2/step2.sh"], "protected runtime path"),
+            (["readme.txt"], "Python \\(\\.py\\) modules only"),
             ([next(iter(macho_paths))], "native Mach-O"),
             ("omarchy_planner.py", "must be a list"),
             (["../escape.py"], "non-canonical"),

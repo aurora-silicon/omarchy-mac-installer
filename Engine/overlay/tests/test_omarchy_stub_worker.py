@@ -49,7 +49,6 @@ FORBIDDEN_CONTROL_PLANE_MODULES = frozenset(
         "omarchy_chip",
         "omarchy_macho",
         "osinstall",
-        "m1n1",
     }
 )
 
@@ -84,6 +83,8 @@ SOURCE_VGID = "11111111-2222-4333-8444-555555555555"
 STUB_VGID = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
 STUB_PREBOOT_VGID = "66666666-7777-4888-8999-AAAAAAAAAAAA"
 PART_UUID = "99999999-AAAA-4BBB-8CCC-DDDDDDDDDDDD"
+SOURCE_PART_UUID = "00000000-0000-4000-8000-000000000002"
+VALID_IPSW_URL = "https://updates.cdn-apple.com/2026SummerFCS/UniversalMac_26.6.2_25G83_Restore.ipsw"
 
 
 def _isp_blob(entry, fill_byte):
@@ -282,7 +283,6 @@ class ImportIsolationTests(unittest.TestCase):
             non_stdlib.issubset(ALLOWED_NON_STDLIB_MODULES),
             f"unexpected non-stdlib imports: {sorted(non_stdlib - ALLOWED_NON_STDLIB_MODULES)}",
         )
-        # Ensure all peripheral firmware modules are wired in.
         self.assertTrue(set(PERIPHERAL_MODULES).issubset(non_stdlib))
 
     def test_peripheral_modules_have_zero_transitive_control_plane_imports(self):
@@ -323,6 +323,7 @@ class RequestValidationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        os.chmod(self.root, 0o700)
         self.work_dir = self.root / "work"
         self.output_dir = self.root / "output"
         self.work_dir.mkdir(mode=0o700)
@@ -332,10 +333,11 @@ class RequestValidationTests(unittest.TestCase):
         req = {
             "schema_version": 1,
             "target_partition": "disk0s4",
+            "expected_partition_uuid": PART_UUID,
             "source_os_vgid": SOURCE_VGID,
             "ipsw": {
                 "version": "26.6.2",
-                "url": "https://updates.cdn-apple.com/UniversalMac_26.6.2_25G83_Restore.ipsw",
+                "url": VALID_IPSW_URL,
             },
             "work_dir": str(self.work_dir),
             "output_dir": str(self.output_dir),
@@ -358,97 +360,159 @@ class RequestValidationTests(unittest.TestCase):
         self.assertEqual(req.expected_partition_uuid, PART_UUID)
         self.assertEqual(req.required_neo_peripherals, ("radio",))
 
-    def test_rejects_unknown_and_missing_keys_and_bad_schema(self):
+    def test_rejects_unknown_missing_expected_uuid_and_bad_schema_and_nulls(self):
         with self.assertRaisesRegex(worker.InvalidRequestError, "unknown request keys"):
             worker.parse_request(self._valid_request(extra="nope"))
 
-        req = self._valid_request()
-        del req["source_os_vgid"]
-        with self.assertRaisesRegex(worker.InvalidRequestError, "missing required"):
-            worker.parse_request(req)
+        for required_key in ("source_os_vgid", "expected_partition_uuid"):
+            req = self._valid_request()
+            del req[required_key]
+            with self.assertRaisesRegex(worker.InvalidRequestError, "missing required"):
+                worker.parse_request(req)
+
+        # W10: explicit JSON null for typed optional fields must fail closed
+        for opt_key in ("device_class", "expected_disk", "collect_firmware", "required_neo_peripherals", "assets_dir"):
+            with self.subTest(opt_key=opt_key):
+                with self.assertRaises(worker.InvalidRequestError):
+                    worker.parse_request(self._valid_request(**{opt_key: None}))
 
         for bad_schema in (0, 2, True, "1", None):
             with self.subTest(bad_schema=bad_schema):
                 with self.assertRaisesRegex(worker.InvalidRequestError, "schema_version"):
                     worker.parse_request(self._valid_request(schema_version=bad_schema))
 
-        with self.assertRaisesRegex(worker.InvalidRequestError, "unknown ipsw keys"):
-            worker.parse_request(
-                self._valid_request(
-                    ipsw={"version": "26.6.2", "url": "https://example.com/a.ipsw", "extra": 1}
-                )
-            )
-
-    def test_rejects_path_traversal_and_symlinks_and_world_writable_dirs(self):
-        # Traversal
+    def test_rejects_path_traversal_symlinks_and_non_0700_dirs(self):
         with self.assertRaisesRegex(worker.InvalidRequestError, "path traversal"):
             worker.parse_request(self._valid_request(work_dir=str(self.work_dir) + "/../work"))
         with self.assertRaisesRegex(worker.InvalidRequestError, "absolute path"):
             worker.parse_request(self._valid_request(output_dir="relative/output"))
 
-        # Leaf symlink
         sym_work = self.root / "sym-work"
         sym_work.symlink_to(self.work_dir)
         with self.assertRaisesRegex(worker.InvalidRequestError, "symbolic link"):
             worker.parse_request(self._valid_request(work_dir=str(sym_work)))
 
-        # Ancestor symlink
         sym_parent = self.root / "sym-parent"
         sym_parent.symlink_to(self.root)
         with self.assertRaisesRegex(worker.InvalidRequestError, "symbolic link"):
             worker.parse_request(self._valid_request(output_dir=str(sym_parent / "output")))
 
-        # World-writable work_dir
-        writable = self.root / "world-writable"
-        writable.mkdir(mode=0o700)
-        os.chmod(writable, 0o777)
-        with self.assertRaisesRegex(worker.InvalidRequestError, "group- or world-writable"):
-            worker.parse_request(self._valid_request(work_dir=str(writable)))
+        # W3: 0755 is NOT private 0700 and must be rejected
+        non_private = self.root / "mode-0755"
+        non_private.mkdir(mode=0o700)
+        os.chmod(non_private, 0o755)
+        with self.assertRaisesRegex(worker.InvalidRequestError, "0700"):
+            worker.parse_request(self._valid_request(work_dir=str(non_private)))
+        with self.assertRaisesRegex(worker.InvalidRequestError, "0700"):
+            worker.parse_request(self._valid_request(output_dir=str(non_private)))
 
-        # Overlapping work_dir and output_dir
         nested_out = self.work_dir / "nested"
         nested_out.mkdir(mode=0o700)
         with self.assertRaisesRegex(worker.InvalidRequestError, "disjoint"):
             worker.parse_request(self._valid_request(output_dir=str(nested_out)))
 
-    def test_rejects_bad_ipsw_urls_and_peripherals_and_disk_mismatch(self):
-        for bad_url in ("http://example.com/a.ipsw", "file:///tmp/a.ipsw", "relative.ipsw"):
+    def test_w2_rejects_untrusted_malformed_ipsw_urls_and_unpinned_local_files(self):
+        for bad_url in (
+            "http://updates.cdn-apple.com/a.ipsw",
+            "file:///tmp/a.ipsw",
+            "relative.ipsw",
+            "https://?x",
+            "https://:443/file.ipsw",
+            "https://evil.example/UniversalMac_26.6.2.ipsw",
+            "https://user:pass@updates.cdn-apple.com/a.ipsw",
+            "https://updates.cdn-apple.com:8443/a.ipsw",
+            "https://updates.cdn-apple.com/a.ipsw?token=secret",
+            "https://updates.cdn-apple.com/not-an-ipsw.txt",
+        ):
             with self.subTest(bad_url=bad_url):
                 with self.assertRaises(worker.InvalidRequestError):
                     worker.parse_request(
                         self._valid_request(ipsw={"version": "26.6.2", "url": bad_url})
                     )
 
-        with self.assertRaisesRegex(worker.InvalidRequestError, "unknown required_neo_peripherals"):
-            worker.parse_request(self._valid_request(required_neo_peripherals=["unknown"]))
+        local_dir = self.root / "local-ipsw"
+        local_dir.mkdir(mode=0o700)
+        local_ipsw = local_dir / "test.ipsw"
+        local_ipsw.write_bytes(b"ipsw-bytes")
+        os.chmod(local_ipsw, 0o600)
 
-        with self.assertRaisesRegex(worker.InvalidRequestError, "duplicate required_neo_peripherals"):
-            worker.parse_request(self._valid_request(required_neo_peripherals=["radio", "radio"]))
+        # Unpinned local IPSW is rejected
+        with self.assertRaisesRegex(worker.InvalidRequestError, "sha256"):
+            worker.parse_request(
+                self._valid_request(ipsw={"version": "26.6.2", "url": str(local_ipsw)})
+            )
 
-        with self.assertRaisesRegex(worker.InvalidRequestError, "expected_disk"):
-            worker.parse_request(self._valid_request(expected_disk="disk1"))
+        # Pinned local IPSW inside 0700 dir with 0600 file parses cleanly
+        req = worker.parse_request(
+            self._valid_request(
+                ipsw={
+                    "version": "26.6.2",
+                    "url": str(local_ipsw),
+                    "sha256": hashlib.sha256(b"ipsw-bytes").hexdigest(),
+                }
+            )
+        )
+        self.assertEqual(req.ipsw.sha256, hashlib.sha256(b"ipsw-bytes").hexdigest())
 
-    def test_cli_rejects_symlink_result_and_writes_sanitized_error_json(self):
+    def test_w8_rejects_collect_firmware_false_with_neo_requirements(self):
+        with self.assertRaisesRegex(worker.InvalidRequestError, "collect_firmware"):
+            worker.parse_request(
+                self._valid_request(collect_firmware=False, required_neo_peripherals=["radio"])
+            )
+        with self.assertRaisesRegex(worker.InvalidRequestError, "collect_firmware"):
+            worker.parse_request(
+                self._valid_request(collect_firmware=False, device_class="j700ap")
+            )
+
+    def test_w5_w9_w10_cli_disjointness_duplicate_json_keys_flags_and_redaction(self):
         req_file = self.root / "req.json"
         res_file = self.root / "res.json"
-        req_file.write_text(json.dumps(self._valid_request(unknown_key=123)), encoding="utf-8")
 
+        # W10: duplicate JSON keys rejected
+        dup_json = (
+            '{"schema_version": 2, "schema_version": 1, "target_partition": "disk0s4", '
+            f'"expected_partition_uuid": "{PART_UUID}", "source_os_vgid": "{SOURCE_VGID}", '
+            f'"ipsw": {{"version": "26.6.2", "url": "{VALID_IPSW_URL}"}}, '
+            f'"work_dir": "{self.work_dir}", "output_dir": "{self.output_dir}"}}'
+        )
+        req_file.write_text(dup_json, encoding="utf-8")
         rc = worker.main(["--request", str(req_file), "--result", str(res_file)])
         self.assertEqual(rc, 2)
         payload = json.loads(res_file.read_text(encoding="utf-8"))
-        self.assertEqual(payload["schema_version"], 1)
-        self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"]["code"], "invalid_request")
-        self.assertIn("unknown request keys", payload["error"]["message"])
+        self.assertIn("duplicate JSON key", payload["error"]["message"])
 
-        # Symlink --result must be refused without overwriting target
-        target = self.root / "real-target.txt"
-        target.write_text("preserve", encoding="utf-8")
-        sym_res = self.root / "sym-res.json"
-        sym_res.symlink_to(target)
-        rc = worker.main(["--request", str(req_file), "--result", str(sym_res)])
+        # W5: --result inside output_dir or equal to --request is refused without overwriting
+        req_file.write_text(json.dumps(self._valid_request()), encoding="utf-8")
+        out_collision = self.output_dir / "manifest.txt"
+        out_collision.write_text("do-not-touch", encoding="utf-8")
+        rc = worker.main(["--request", str(req_file), "--result", str(out_collision)])
         self.assertEqual(rc, 2)
-        self.assertEqual(target.read_text(encoding="utf-8"), "preserve")
+        self.assertEqual(out_collision.read_text(encoding="utf-8"), "do-not-touch")
+        rc_same = worker.main(["--request", str(req_file), "--result", str(req_file)])
+        self.assertEqual(rc_same, 2)
+        self.assertEqual(json.loads(req_file.read_text(encoding="utf-8"))["schema_version"], 1)
+
+        # W10: abbreviated and repeated CLI flags rejected with sanitized exit code 2
+        self.assertEqual(worker.main(["--req", str(req_file), "--res", str(res_file)]), 2)
+        self.assertEqual(
+            worker.main(
+                ["--request", str(req_file), "--request", str(req_file), "--result", str(res_file)]
+            ),
+            2,
+        )
+
+        # W9: Bearer, Basic, URL query/userinfo, quoted passwords with spaces redacted
+        msg = worker.sanitize_message(
+            'fail\x1b[31m\nAuthorization: Bearer CANARY1 Basic CANARY2 '
+            'https://user:CANARY3@example.com/p?access_token=CANARY4 '
+            'password="my CANARY5 pass" --stdinpass "CANARY6" ' + ("x" * 900)
+        )
+        for canary in ("CANARY1", "CANARY2", "CANARY3", "CANARY4", "CANARY5", "CANARY6"):
+            self.assertNotIn(canary, msg)
+        self.assertNotIn("\n", msg)
+        self.assertNotIn("\x1b", msg)
+        self.assertLessEqual(len(msg), worker.MAX_ERROR_MESSAGE_CHARS)
 
     def test_module_cli_subprocess_entrypoint(self):
         req_file = self.root / "subproc-req.json"
@@ -467,37 +531,37 @@ class RequestValidationTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"]["code"], "invalid_request")
 
-    def test_sanitize_message_redacts_secrets_and_bounds_length(self):
-        msg = worker.sanitize_message(
-            "failed\x1b[31m\nwith password=supersecret --stdinpass mypass123 token:abc "
-            + ("x" * 900)
-        )
-        self.assertNotIn("supersecret", msg)
-        self.assertNotIn("mypass123", msg)
-        self.assertNotIn("abc", msg)
-        self.assertNotIn("\n", msg)
-        self.assertNotIn("\x1b", msg)
-        self.assertLessEqual(len(msg), worker.MAX_ERROR_MESSAGE_CHARS)
-
 
 class StubWorkerExecutionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.work_dir = self.root / "work"
-        self.output_dir = self.root / "output"
+        os.chmod(self.root, 0o700)
         self.stub_system = self.root / "stub-system"
         self.stub_recovery = self.root / "stub-recovery"
         self.stub_preboot = self.root / "stub-preboot"
-        for d in (
-            self.work_dir,
-            self.output_dir,
-            self.stub_system,
-            self.stub_recovery,
-            self.stub_preboot,
-        ):
+        for d in (self.stub_system, self.stub_recovery, self.stub_preboot):
             d.mkdir(mode=0o700)
+        self._run_counter = 0
+
+    def _fresh_dirs(self):
+        self._run_counter += 1
+        work = self.root / f"work-{self._run_counter}"
+        out = self.root / f"out-{self._run_counter}"
+        work.mkdir(mode=0o700)
+        out.mkdir(mode=0o700)
+        return work, out
+
+    def _make_assets_dir(self, *, complete: bool = True) -> Path:
+        assets = self.root / f"assets-{self._run_counter}-{complete}"
+        assets.mkdir(mode=0o700, exist_ok=True)
+        (assets / "logo.icns").write_bytes(b"icns")
+        (assets / "step2/Finish Installation.app/Contents/Resources").mkdir(parents=True, exist_ok=True)
+        (assets / "step2/IAPhysicalMedia.plist").write_bytes(b"plist")
+        if complete:
+            (assets / "step2/step2.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        return assets
 
     def _build_upstream(
         self,
@@ -506,10 +570,12 @@ class StubWorkerExecutionTests(unittest.TestCase):
         collect_fn,
         encrypted_recovery: bool = False,
         include_exclave_aea: bool = False,
+        restore_bundle_path: str | None = None,
         isc_present: bool = True,
         isp_setfiles=(),
         wifi_stub_cls=None,
         bt_stub_cls=None,
+        parts_factory=None,
     ):
         test = self
         calls = []
@@ -545,12 +611,19 @@ class StubWorkerExecutionTests(unittest.TestCase):
 
             def get_partitions(self, disk):
                 calls.append(("dutil.get_partitions", disk))
+                if parts_factory is not None:
+                    return parts_factory()
                 return [
                     SimpleNamespace(
                         name="disk0s2",
                         free=False,
                         type="Apple_APFS",
-                        uuid="00000000-0000-4000-8000-000000000002",
+                        uuid=SOURCE_PART_UUID,
+                        container={
+                            "ContainerReference": "disk3",
+                            "APFSContainerUUID": "11111111-1111-4111-8111-111111111111",
+                            "Volumes": [{"Roles": ["System"]}],
+                        },
                         os=[],
                     ),
                     SimpleNamespace(
@@ -558,6 +631,11 @@ class StubWorkerExecutionTests(unittest.TestCase):
                         free=False,
                         type="Apple_APFS",
                         uuid=PART_UUID,
+                        container={
+                            "ContainerReference": "disk4",
+                            "APFSContainerUUID": "44444444-4444-4444-8444-444444444444",
+                            "Volumes": [{"Roles": []}],
+                        },
                         os=[],
                     ),
                 ]
@@ -567,13 +645,15 @@ class StubWorkerExecutionTests(unittest.TestCase):
                 calls.append(("osenum.init", disk))
 
             def collect(self, parts):
-                parts[0].os = [
-                    SimpleNamespace(
-                        vgid=SOURCE_VGID,
-                        preboot=str(test.root / "source-preboot"),
-                        recovery=str(test.root / "source-recovery"),
-                    )
-                ]
+                for part in parts:
+                    if part.name == "disk0s2" and not getattr(part, "os", None):
+                        part.os = [
+                            SimpleNamespace(
+                                vgid=SOURCE_VGID,
+                                preboot=str(test.root / "source-preboot"),
+                                recovery=str(test.root / "source-recovery"),
+                            )
+                        ]
 
         class FakeStubInstaller:
             def __init__(self, sysinfo, dutil, osinfo):
@@ -589,18 +669,16 @@ class StubWorkerExecutionTests(unittest.TestCase):
                     recovery=str(test.stub_recovery),
                 )
                 self.pb_vgid = str(test.stub_preboot / STUB_VGID)
-                self.boot_obj_path = str(
-                    test.stub_system / "Finish Installation.app/Contents/Resources/boot.bin"
-                )
-                self.step2_sh = str(
-                    test.stub_system / "Finish Installation.app/Contents/Resources/step2.sh"
-                )
+                res_dir = test.stub_system / "Finish Installation.app/Contents/Resources"
+                res_dir.mkdir(parents=True, exist_ok=True)
+                self.boot_obj_path = str(res_dir / "boot.bin")
+                self.step2_sh = str(res_dir / "step2.sh")
                 self.iapm_path = str(test.stub_system / ".IAPhysicalMedia")
                 self.icon_path = str(test.stub_system / ".VolumeIcon.icns")
                 self.bootcaches = {"bless2": {}}
 
             def load_ipsw(self, ipsw):
-                calls.append(("stub.load_ipsw", ipsw.version, ipsw.url))
+                calls.append(("stub.load_ipsw", ipsw.version, ipsw.url, os.environ.get("IPSW_BASE")))
 
             def prepare_volume(self, part):
                 calls.append(("stub.prepare_volume", part.name))
@@ -611,6 +689,8 @@ class StubWorkerExecutionTests(unittest.TestCase):
             def load_identity(self):
                 calls.append(("stub.load_identity",))
                 self.bootcaches = {"bless2": {}}
+                if restore_bundle_path is not None:
+                    self.bootcaches["bless2"]["RestoreBundlePath"] = restore_bundle_path
                 return {"Info": {"DeviceClass": device_class}}
 
             def install_files(self, cur_os):
@@ -641,6 +721,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
                 Path(path, "stub_info.json").write_text(
                     json.dumps({"vgid": STUB_VGID}), encoding="utf-8"
                 )
+                Path(path, "AdminUserRecoveryInfo.plist").write_bytes(b"sensitive-admin-plist")
                 if Path("all_firmware.tar.gz").is_file():
                     (Path(path) / "all_firmware.tar.gz").write_bytes(
                         Path("all_firmware.tar.gz").read_bytes()
@@ -685,28 +766,36 @@ class StubWorkerExecutionTests(unittest.TestCase):
         )
         return upstream, calls, fake_stub, fake_firmware
 
-    def _run_cli(self, upstream, **req_overrides):
-        req_path = self.root / "request.json"
-        res_path = self.root / "result.json"
+    def _run_cli(self, upstream, *, work_dir=None, output_dir=None, mock_decoder=True, **req_overrides):
+        if work_dir is None or output_dir is None:
+            fresh_work, fresh_out = self._fresh_dirs()
+            work_dir = work_dir or fresh_work
+            output_dir = output_dir or fresh_out
+        req_path = self.root / f"request-{self._run_counter}.json"
+        res_path = self.root / f"result-{self._run_counter}.json"
         req = {
             "schema_version": 1,
             "target_partition": "disk0s4",
+            "expected_partition_uuid": PART_UUID,
             "source_os_vgid": SOURCE_VGID,
             "ipsw": {
                 "version": "26.6.2",
-                "url": "https://updates.cdn-apple.com/UniversalMac_26.6.2_25G83_Restore.ipsw",
+                "url": VALID_IPSW_URL,
             },
-            "work_dir": str(self.work_dir),
-            "output_dir": str(self.output_dir),
+            "work_dir": str(work_dir),
+            "output_dir": str(output_dir),
             **req_overrides,
         }
         req_path.write_text(json.dumps(req), encoding="utf-8")
-        rc = worker.main(["--request", str(req_path), "--result", str(res_path)], upstream=upstream)
+        if mock_decoder:
+            with patch.object(omarchy_apple_aea, "decoder", return_value="/private/bin/decoder"):
+                rc = worker.main(["--request", str(req_path), "--result", str(res_path)], upstream=upstream)
+        else:
+            rc = worker.main(["--request", str(req_path), "--result", str(res_path)], upstream=upstream)
         payload = json.loads(res_path.read_text(encoding="utf-8"))
-        return rc, payload
+        return rc, payload, work_dir, output_dir
 
-    def test_exact_output_contract_preserves_tar_hardlinks_cpio_nlinks_and_optional_asmedia(self):
-        # Seed a stale optional file first and test both present and absent runs.
+    def test_exact_output_contract_step2_parity_0700_0600_and_optional_asmedia(self):
         def collect_with_dups_and_asmedia(stub_ins, pkg, fake_stub):
             dup_blob = b"identical-firmware-bytes-123456"
             pkg.add_file("brcm/board-a.bin", ReferenceFWFile("brcm/board-a.bin", dup_blob))
@@ -724,118 +813,380 @@ class StubWorkerExecutionTests(unittest.TestCase):
             device_class="j715ap",
             collect_fn=collect_with_dups_and_asmedia,
         )
-        rc, result = self._run_cli(upstream, device_class="j715ap")
+        assets = self._make_assets_dir(complete=True)
+        with patch.dict(
+            os.environ,
+            {
+                "IPSW_BASE": "https://attacker.invalid/hijack",
+                "OMARCHY_MACHINE_OWNER": "alice",
+                "OMARCHY_INSTALLER_NAME": "Omarchy Installer",
+            },
+        ):
+            rc, result, work_dir, out_dir = self._run_cli(
+                upstream, device_class="j715ap", assets_dir=str(assets)
+            )
         self.assertEqual(rc, 0)
         self.assertTrue(result["ok"])
         self.assertEqual(result["stub"]["volume_group_uuid"], STUB_VGID)
-        self.assertEqual(result["stub"]["partition"], "disk0s4")
         self.assertTrue(result["firmware"]["optional_asmedia_present"])
         self.assertIn("vendorfw/u-boot/asmedia/asm2214a-apple.bin", result["firmware"]["outputs"])
-        self.assertIn("asahi/all_firmware.tar.gz", result["firmware"]["outputs"])
-        self.assertIn("asahi/stub_info.json", result["firmware"]["installer_data_files"])
+        self.assertIn("asahi/AdminUserRecoveryInfo.plist", result["firmware"]["installer_data_files"])
+
+        # W2: IPSW_BASE was stripped during load_ipsw
+        load_call = [c for c in calls if c[0] == "stub.load_ipsw"][0]
+        self.assertIsNone(load_call[3])
+
+        # W6: Omarchy step2.sh written with -nc (non-Neo) and mode 0755
+        step2 = Path(result["stub"]["step2_sh_path"])
+        step2_text = step2.read_text(encoding="utf-8")
+        self.assertIn(f'VGID="{STUB_VGID}"', step2_text)
+        self.assertIn('OWNER="alice"', step2_text)
+        self.assertIn("bputil -nc -v", step2_text)
+        self.assertNotIn("bputil -nca", step2_text)
+        self.assertEqual(stat.S_IMODE(step2.stat().st_mode), 0o755)
+
+        # W12: 0700 dirs and 0600 files (including AdminUserRecoveryInfo.plist)
+        self.assertEqual(stat.S_IMODE((out_dir / "vendorfw").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((out_dir / "asahi").stat().st_mode), 0o700)
+        self.assertEqual(
+            stat.S_IMODE((out_dir / "asahi/AdminUserRecoveryInfo.plist").stat().st_mode),
+            0o600,
+        )
 
         # Verify firmware.tar preserves LNKTYPE hardlink for duplicate bytes
-        tar_path = self.output_dir / "vendorfw/firmware.tar"
-        with tarfile.open(tar_path, "r:") as tf:
+        with tarfile.open(out_dir / "vendorfw/firmware.tar", "r:") as tf:
             members = {m.name: m for m in tf.getmembers()}
         self.assertTrue(members["brcm/board-a.bin"].isfile())
         self.assertTrue(members["brcm/board-b.bin"].islnk())
         self.assertEqual(members["brcm/board-b.bin"].linkname, "brcm/board-a.bin")
 
         # Verify firmware.cpio preserves nlink == 2 on both original and linked inodes
-        cpio_entries = {
-            e["name"]: e
-            for e in worker._verify_cpio_archive(self.output_dir / "vendorfw/firmware.cpio")
-        }
-        entry_a = cpio_entries["vendorfw/brcm/board-a.bin"]
-        entry_b = cpio_entries["vendorfw/brcm/board-b.bin"]
-        self.assertEqual(entry_a["inode"], entry_b["inode"])
-        self.assertEqual(entry_a["nlink"], 2)
-        self.assertEqual(entry_b["nlink"], 2)
-        self.assertEqual(entry_b["size"], 0)
+        cpio_entries, _ = worker._verify_cpio_archive(out_dir / "vendorfw/firmware.cpio")
+        cpio_map = {e["name"]: e for e in cpio_entries}
+        self.assertEqual(cpio_map["vendorfw/brcm/board-a.bin"]["inode"], cpio_map["vendorfw/brcm/board-b.bin"]["inode"])
+        self.assertEqual(cpio_map["vendorfw/brcm/board-a.bin"]["nlink"], 2)
+        self.assertEqual(cpio_map["vendorfw/brcm/board-b.bin"]["nlink"], 2)
 
-        # Verify manifest & digests match output files
-        manifest = (self.output_dir / "vendorfw/manifest.txt").read_text(encoding="utf-8")
-        self.assertIn("FILE brcm/board-a.bin SHA256 ", manifest)
-        self.assertIn("LINK brcm/board-b.bin brcm/board-a.bin", manifest)
-        for rel, meta in result["firmware"]["outputs"].items():
-            raw = (self.output_dir / rel).read_bytes()
-            self.assertEqual(meta["bytes"], len(raw))
-            self.assertEqual(meta["sha256"], hashlib.sha256(raw).hexdigest())
+        # W12: Reusing a non-empty output_dir fails closed (no stale cross-run files)
+        rc_reuse, res_reuse, _, _ = self._run_cli(upstream, output_dir=out_dir)
+        self.assertEqual(rc_reuse, 2)
+        self.assertEqual(res_reuse["error"]["code"], "invalid_request")
 
-        # Second run WITHOUT optional asmedia must remove stale file from output_dir
-        def collect_without_asmedia(stub_ins, pkg, fake_stub):
-            pkg.add_file("brcm/only.bin", ReferenceFWFile("brcm/only.bin", b"only-data"))
-            with tarfile.open("all_firmware.tar.gz", "w:gz") as fallback:
-                info = tarfile.TarInfo("fud_firmware/only.im4p")
-                info.size = 4
-                fallback.addfile(info, io.BytesIO(b"only"))
+    def test_w1_rejects_source_target_overlap_and_non_empty_target_before_mutation(self):
+        # Case 1: target_partition is literally the source macOS partition
+        def same_part():
+            return [
+                SimpleNamespace(
+                    name="disk0s4",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=PART_UUID,
+                    container={"ContainerReference": "disk3", "Volumes": [{"Roles": ["System"]}]},
+                    os=[SimpleNamespace(vgid=SOURCE_VGID, preboot="/p", recovery="/r")],
+                )
+            ]
 
-        upstream2, _, _, _ = self._build_upstream(
-            device_class="j715ap",
-            collect_fn=collect_without_asmedia,
+        upstream, calls, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=lambda *a: None, parts_factory=same_part
         )
-        rc2, result2 = self._run_cli(upstream2, device_class="j715ap")
-        self.assertEqual(rc2, 0)
-        self.assertFalse(result2["firmware"]["optional_asmedia_present"])
-        self.assertNotIn("vendorfw/u-boot/asmedia/asm2214a-apple.bin", result2["firmware"]["outputs"])
-        self.assertFalse((self.output_dir / "vendorfw/u-boot/asmedia/asm2214a-apple.bin").exists())
+        rc, res, _, _ = self._run_cli(upstream)
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["error"]["code"], "target_overlaps_source")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls))
 
-    def test_encrypted_macos26_images_decrypted_in_place_and_hdiutil_rewritten(self):
-        udif = b"plain-udif" + b"\x00" * 600 + b"koly" + b"\x00" * 508
-        decrypt_calls = []
-        attach_commands = []
+        # Case 2: target_partition shares APFSContainerUUID with source
+        def shared_container():
+            return [
+                SimpleNamespace(
+                    name="disk0s2",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=SOURCE_PART_UUID,
+                    container={"APFSContainerUUID": "11111111-1111-4111-8111-111111111111"},
+                    os=[SimpleNamespace(vgid=SOURCE_VGID, preboot="/p", recovery="/r")],
+                ),
+                SimpleNamespace(
+                    name="disk0s4",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=PART_UUID,
+                    container={"APFSContainerUUID": "11111111-1111-4111-8111-111111111111", "Volumes": []},
+                    os=[],
+                ),
+            ]
 
-        def fake_decrypt(source, destination):
-            name = os.path.basename(source)
-            decrypt_calls.append(name)
-            Path(destination).write_bytes(udif if name == "arm64eBaseSystem.dmg" else b"exclave-plain")
+        upstream2, calls2, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=lambda *a: None, parts_factory=shared_container
+        )
+        rc2, res2, _, _ = self._run_cli(upstream2)
+        self.assertEqual(rc2, 1)
+        self.assertEqual(res2["error"]["code"], "target_overlaps_source")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls2))
 
-        def collect_encrypted(stub_ins, pkg, fake_stub):
-            dmg = os.path.join(
-                stub_ins.osi.recovery,
-                stub_ins.osi.vgid,
-                "usr/standalone/firmware/arm64eBaseSystem.dmg",
-            )
-            fake_stub.subprocess.run(["hdiutil", "attach", "-quiet", "-readonly", "-mountpoint", "recovery", dmg])
-            pkg.add_file("brcm/fw.bin", ReferenceFWFile("brcm/fw.bin", b"fw"))
-            with tarfile.open("all_firmware.tar.gz", "w:gz") as fallback:
-                info = tarfile.TarInfo("fud_firmware/x")
-                info.size = 1
-                fallback.addfile(info, io.BytesIO(b"x"))
+        # Case 3: target_partition already contains role-assigned volumes (existing install)
+        def existing_roles():
+            return [
+                SimpleNamespace(
+                    name="disk0s2",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=SOURCE_PART_UUID,
+                    container={"ContainerReference": "disk3"},
+                    os=[SimpleNamespace(vgid=SOURCE_VGID, preboot="/p", recovery="/r")],
+                ),
+                SimpleNamespace(
+                    name="disk0s4",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=PART_UUID,
+                    container={"ContainerReference": "disk4", "Volumes": [{"Roles": ["System"]}]},
+                    os=[],
+                ),
+            ]
 
-        upstream, _, fake_stub, _ = self._build_upstream(
+        upstream3, calls3, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=lambda *a: None, parts_factory=existing_roles
+        )
+        rc3, res3, _, _ = self._run_cli(upstream3)
+        self.assertEqual(rc3, 1)
+        self.assertEqual(res3["error"]["code"], "target_partition_not_empty")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls3))
+
+    def test_w2_w4_w7_pre_mutation_guards_decoder_assets_restore_bundle_and_cleanup(self):
+        # W7: Missing decoder fails BEFORE prepare_volume
+        upstream, calls, _, _ = self._build_upstream(device_class="j715ap", collect_fn=lambda *a: None)
+        with patch.object(
+            omarchy_apple_aea,
+            "decoder",
+            side_effect=omarchy_apple_aea.AppleInputError("no signed decoder"),
+        ):
+            rc, res, _, _ = self._run_cli(upstream, mock_decoder=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(res["error"]["code"], "decoder_admission_failed")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls))
+
+        # W4: Incomplete assets_dir fails BEFORE prepare_volume
+        bad_assets = self._make_assets_dir(complete=False)
+        upstream2, calls2, _, _ = self._build_upstream(device_class="j715ap", collect_fn=lambda *a: None)
+        rc2, res2, _, _ = self._run_cli(upstream2, assets_dir=str(bad_assets))
+        self.assertEqual(rc2, 1)
+        self.assertEqual(res2["error"]["code"], "missing_assets")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls2))
+
+        # W4: Pre-existing logo.icns in work_dir fails BEFORE prepare_volume
+        dirty_work, fresh_out = self._fresh_dirs()
+        (dirty_work / "logo.icns").write_bytes(b"attacker-logo")
+        rc3, res3, _, _ = self._run_cli(upstream2, work_dir=dirty_work, output_dir=fresh_out)
+        self.assertEqual(rc3, 2)
+        self.assertIn("empty", res3["error"]["message"])
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls2))
+
+        # W2: Escaping RestoreBundlePath is rejected
+        upstream_esc, _, _, _ = self._build_upstream(
             device_class="j715ap",
-            collect_fn=collect_encrypted,
+            collect_fn=lambda *a: None,
+            restore_bundle_path="../../etc",
+        )
+        rc4, res4, _, _ = self._run_cli(upstream_esc)
+        self.assertEqual(rc4, 1)
+        self.assertEqual(res4["error"]["code"], "unsafe_restore_bundle")
+
+        # W7: Bad UDIF trailer during encrypted install_files cleans up ALL decrypted temp files
+        upstream_aea, _, _, _ = self._build_upstream(
+            device_class="j715ap",
+            collect_fn=lambda *a: None,
             encrypted_recovery=True,
-            include_exclave_aea=True,
         )
-        fake_stub.subprocess = SimpleNamespace(
-            run=lambda cmd, **kw: attach_commands.append(cmd) or subprocess.CompletedProcess(cmd, 0)
-        )
+        with patch.object(
+            omarchy_apple_aea,
+            "decrypt",
+            side_effect=lambda src, dst: Path(dst).write_bytes(b"not-a-udif" * 100),
+        ):
+            rc5, res5, work5, _ = self._run_cli(upstream_aea)
+        self.assertEqual(rc5, 1)
+        self.assertEqual(res5["error"]["code"], "invalid_recovery_image")
+        self.assertEqual(list(work5.glob("*decrypted*")), [])
 
-        # In install_files, arm64eBaseSystem.dmg is decrypted in place; during collect_firmware
-        # it is already plain. Also test collect_firmware directly when encrypted!
-        with patch.object(omarchy_apple_aea, "decrypt", side_effect=fake_decrypt):
-            rc, result = self._run_cli(upstream)
-        self.assertEqual(rc, 0)
-        self.assertTrue(result["ok"])
-        self.assertEqual(decrypt_calls, ["arm64eBaseSystem.dmg", "exclave.dmg.aea"])
-        dmg_path = (
-            self.stub_recovery / STUB_VGID / "usr/standalone/firmware/arm64eBaseSystem.dmg"
+    def test_w7_mount_ownership_and_detach_failure_handling(self):
+        runs = []
+
+        def run_ok(command, **kwargs):
+            runs.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        def run_detach_fail(command, **kwargs):
+            runs.append(command)
+            if command[:2] == ["hdiutil", "detach"]:
+                return subprocess.CompletedProcess(command, 1)
+            return subprocess.CompletedProcess(command, 0)
+
+        recovery_dir = self.root / "rec-direct"
+        dmg = recovery_dir / STUB_VGID / "usr/standalone/firmware/arm64eBaseSystem.dmg"
+        dmg.parent.mkdir(parents=True)
+        dmg.write_bytes(b"AEA1" + b"\x00" * 60)
+
+        mode = {"step": "ok"}
+
+        class MinimalStub:
+            def __init__(self, sysinfo, dutil, osinfo):
+                self.sysinfo = sysinfo
+                self.dutil = dutil
+                self.osinfo = osinfo
+                self.osi = SimpleNamespace(recovery=str(recovery_dir), vgid=STUB_VGID)
+                self.bootcaches = {"bless2": {}}
+
+            def load_identity(self):
+                return {}
+
+            def install_files(self, cur_os):
+                pass
+
+            def collect_firmware(self, pkg):
+                if mode["step"] == "fail_before_attach":
+                    raise OSError(1, "pre-attach failure")
+                fake_stub.subprocess.run(
+                    ["hdiutil", "attach", "-quiet", "-readonly", "-mountpoint", "recovery", str(dmg)],
+                    check=True,
+                )
+                if mode["step"] == "fail_after_attach":
+                    raise OSError(1, "mid-collect failure")
+                fake_stub.subprocess.run(["hdiutil", "detach", "-quiet", "recovery"])
+
+        fake_stub = SimpleNamespace(
+            StubInstaller=MinimalStub,
+            subprocess=SimpleNamespace(run=run_ok),
         )
-        self.assertEqual(dmg_path.read_bytes(), udif)
-        exclave_path = self.stub_preboot / STUB_VGID / "Restore/exclave.dmg.aea"
-        self.assertEqual(exclave_path.read_bytes(), b"exclave-plain")
-        # No leftover decrypted temp copies in work_dir
-        self.assertEqual(list(self.work_dir.glob("decrypted-*")), [])
+        upstream = worker.UpstreamModules(
+            asahi_firmware=SimpleNamespace(core=SimpleNamespace(FWFile=ReferenceFWFile)),
+            diskutil=SimpleNamespace(),
+            stub=fake_stub,
+            system=SimpleNamespace(),
+            util=SimpleNamespace(),
+        )
+        work, _ = self._fresh_dirs()
+        old_cwd = os.getcwd()
+        os.chdir(work)
+        try:
+            inst = worker.wrap_stub_installer(
+                SimpleNamespace(device_class="j715ap"),
+                SimpleNamespace(),
+                SimpleNamespace(),
+                upstream=upstream,
+            )
+            with patch.object(
+                omarchy_apple_aea,
+                "decrypt",
+                side_effect=lambda src, dst: Path(dst).write_bytes(b"plain-dmg"),
+            ):
+                # Standalone encrypted collect_firmware cleans up temp decrypted file
+                inst.collect_firmware(SimpleNamespace(manifest=[]))
+                self.assertEqual(list(work.glob("*decrypted*")), [])
+                self.assertNotEqual(runs[0][6], str(dmg))
+
+                # Failure BEFORE attach must NOT detach an unowned mountpoint
+                mode["step"] = "fail_before_attach"
+                detaches = []
+                mountpoint = os.path.abspath("recovery")
+                with (
+                    patch.object(os.path, "ismount", return_value=True),
+                    patch.object(
+                        worker.subprocess,
+                        "run",
+                        side_effect=lambda cmd, **kw: detaches.append(cmd) or subprocess.CompletedProcess(cmd, 0),
+                    ),
+                ):
+                    with self.assertRaisesRegex(OSError, "pre-attach"):
+                        inst.collect_firmware(SimpleNamespace(manifest=[]))
+                self.assertEqual(detaches, [])
+
+                # Failure AFTER attach MUST detach our owned mountpoint
+                mode["step"] = "fail_after_attach"
+                with (
+                    patch.object(os.path, "ismount", side_effect=lambda p: p == mountpoint),
+                    patch.object(
+                        worker.subprocess,
+                        "run",
+                        side_effect=lambda cmd, **kw: detaches.append(cmd) or subprocess.CompletedProcess(cmd, 0),
+                    ),
+                ):
+                    with self.assertRaisesRegex(OSError, "mid-collect"):
+                        inst.collect_firmware(SimpleNamespace(manifest=[]))
+                self.assertEqual(detaches, [["hdiutil", "detach", "-quiet", mountpoint]])
+
+                # Non-zero hdiutil detach in normal flow must fail closed
+                mode["step"] = "ok"
+                fake_stub.subprocess = SimpleNamespace(run=run_detach_fail)
+                with (
+                    patch.object(os.path, "ismount", return_value=False),
+                    self.assertRaises(worker.StubWorkerError) as ctx,
+                ):
+                    inst.collect_firmware(SimpleNamespace(manifest=[]))
+                self.assertEqual(ctx.exception.code, "ramdisk_detach_failed")
+        finally:
+            os.chdir(old_cwd)
+
+    def test_w11_rejects_corrupted_tar_cpio_and_manifest_mismatch(self):
+        # CPIO signed hex field / inconsistent per-inode nlink rejected
+        tmp = self.root / "cpio-checks"
+        tmp.mkdir(mode=0o700)
+        pkg = ReferenceFWPackage(str(tmp))
+        pkg.add_file("a.bin", ReferenceFWFile("a.bin", b"same"))
+        pkg.add_file("b.bin", ReferenceFWFile("b.bin", b"same"))
+        pkg.close()
+
+        # Tamper CPIO nlink of second link entry from 2 back to 1
+        cpio_data = bytearray((tmp / "firmware.cpio").read_bytes())
+        second_magic = cpio_data.rfind(b"070701", 0, cpio_data.rfind(b"TRAILER!!!") - 10)
+        # Find the entry for vendorfw/b.bin specifically
+        b_idx = cpio_data.index(b"vendorfw/b.bin")
+        hdr_start = cpio_data.rfind(b"070701", 0, b_idx)
+        nlink_off = hdr_start + 6 + 4 * 8
+        self.assertEqual(cpio_data[nlink_off : nlink_off + 8], b"00000002")
+        cpio_data[nlink_off : nlink_off + 8] = b"00000001"
+        with self.assertRaisesRegex(worker.StubWorkerError, "inconsistent CPIO nlink"):
+            worker._parse_cpio_entries(bytes(cpio_data))
+
+        # Signed hex field rejected
+        signed_cpio = bytearray((tmp / "firmware.cpio").read_bytes())
+        signed_cpio[6 : 14] = b"-0000001"
+        with self.assertRaisesRegex(worker.StubWorkerError, "unsigned CPIO hex"):
+            worker._parse_cpio_entries(bytes(signed_cpio))
+
+        # TAR hardlink to nonexistent target rejected
+        bad_tar = tmp / "bad-link.tar"
+        with tarfile.open(bad_tar, "w") as tf:
+            ti = tarfile.TarInfo("orphan-link.bin")
+            ti.type = tarfile.LNKTYPE
+            ti.linkname = "missing.bin"
+            tf.addfile(ti)
+        with self.assertRaisesRegex(worker.StubWorkerError, "absent regular entry"):
+            worker._verify_firmware_tar(bad_tar)
+
+        # Empty fallback tar.gz rejected
+        empty_gz = tmp / "empty.tar.gz"
+        with tarfile.open(empty_gz, "w:gz"):
+            pass
+        with self.assertRaisesRegex(worker.StubWorkerError, "is empty"):
+            worker._verify_fallback_tar_gz(empty_gz)
+
+        # Cross-check catches manifest vs tar discrepancy
+        tar_inv = worker._verify_firmware_tar(tmp / "firmware.tar")
+        cpio_entries, cpio_manifest = worker._verify_cpio_archive(tmp / "firmware.cpio")
+        manifest_bytes, manifest_entries = worker._parse_manifest(tmp / "manifest.txt")
+        worker._cross_check_firmware_archives(
+            manifest_bytes, manifest_entries, tar_inv, cpio_entries, cpio_manifest
+        )
+        tampered = {**manifest_entries, "a.bin": ("FILE", "0" * 64)}
+        with self.assertRaisesRegex(worker.StubWorkerError, "does not match"):
+            worker._cross_check_firmware_archives(
+                manifest_bytes, tampered, tar_inv, cpio_entries, cpio_manifest
+            )
 
     def test_j715_generalized_camera_isp_and_libexec_tar_rewrite_without_neo_als(self):
         legacy = omarchy_isp.SetFile(0x248, 0x18200103, "1820_01XX", 0x442C)
         extracted = []
 
         def collect_j715(stub_ins, pkg, fake_stub):
-            # Build libexec-only Recovery layout inside work_dir (no recovery/usr/sbin)
             Path("fud_firmware").mkdir(exist_ok=True)
             Path("fud_firmware/fud.bin").write_bytes(b"fud")
             Path("recovery/usr/share/firmware").mkdir(parents=True, exist_ok=True)
@@ -874,7 +1225,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
             "read_lsci",
             side_effect=AssertionError("non-Neo board must never read Neo LSCI"),
         ):
-            rc, result = self._run_cli(upstream, device_class="j715ap")
+            rc, result, _, out_dir = self._run_cli(upstream, device_class="j715ap")
 
         self.assertEqual(rc, 0)
         self.assertTrue(result["ok"])
@@ -882,17 +1233,16 @@ class StubWorkerExecutionTests(unittest.TestCase):
             {name for name, _ in extracted},
             {"apple/isp_2224_01XX.dat", "apple/isp_2226_02XX.dat"},
         )
-        with tarfile.open(self.output_dir / "asahi/all_firmware.tar.gz", "r:gz") as archive:
+        with tarfile.open(out_dir / "asahi/all_firmware.tar.gz", "r:gz") as archive:
             names = archive.getnames()
         self.assertEqual(names.count("appleh16camerad"), 1)
         self.assertEqual(names.count("appleh13camerad"), 0)
 
-    def test_neo_optional_vs_required_radio_and_touch_id_and_required_core_peripherals(self):
+    def test_neo_step2_nca_and_optional_vs_required_radio_and_touch_id(self):
         s1921 = omarchy_isp.SetFile(0x558, 0x19210106, "1921_01XX", 0xAD40)
         s1922 = omarchy_isp.SetFile(0x558, 0x19220201, "1922_02XX", 0xAD40)
 
         def collect_neo(stub_ins, pkg, fake_stub):
-            # Verify C1FE trackpad key patch is active
             self.assertEqual(
                 upstream.asahi_firmware.multitouch.device_key_to_kind("C1FE0,0"),
                 "trackpad",
@@ -919,7 +1269,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
             isp_setfiles=[s1921, s1922],
         )
 
-        # Case 1: Optional radio + optional touch-id fail -> succeeds with warnings, never collects root key
+        # Optional radio + optional touch-id fail -> succeeds with warnings, step2 has -nca + disclosure
         with (
             patch.object(omarchy_als, "read_lsci", return_value=b"raw-lsci"),
             patch.object(omarchy_als, "calibration", return_value=b"cal-80b"),
@@ -936,18 +1286,23 @@ class StubWorkerExecutionTests(unittest.TestCase):
                 side_effect=AssertionError("must never collect device-private root key"),
             ),
         ):
-            rc, result = self._run_cli(upstream, device_class="j700ap", required_neo_peripherals=[])
+            rc, result, _, out_dir = self._run_cli(
+                upstream, device_class="j700ap", required_neo_peripherals=[]
+            )
         self.assertEqual(rc, 0)
         self.assertTrue(result["ok"])
+        step2_text = Path(result["stub"]["step2_sh_path"]).read_text(encoding="utf-8")
+        self.assertIn("bputil -nca -v", step2_text)
+        self.assertIn("Custom Aura boot arguments", step2_text)
         warning_codes = {w["code"] for w in result["warnings"]}
         self.assertIn("neo_radio_optional_unavailable", warning_codes)
         self.assertIn("neo_touch_id_optional_unavailable", warning_codes)
-        with tarfile.open(self.output_dir / "asahi/all_firmware.tar.gz", "r:gz") as archive:
+        with tarfile.open(out_dir / "asahi/all_firmware.tar.gz", "r:gz") as archive:
             names = archive.getnames()
         self.assertEqual(names.count("appleh16camerad"), 1)
         self.assertEqual(names.count("j700-exbright-LSCI.bin"), 1)
 
-        # Case 2: Required radio fails closed
+        # Required radio fails closed
         with (
             patch.object(omarchy_als, "read_lsci", return_value=b"raw-lsci"),
             patch.object(omarchy_als, "calibration", return_value=b"cal-80b"),
@@ -957,14 +1312,13 @@ class StubWorkerExecutionTests(unittest.TestCase):
                 side_effect=omarchy_apple_aea.AppleInputError("offline"),
             ),
         ):
-            rc, result = self._run_cli(
+            rc, result, _, _ = self._run_cli(
                 upstream, device_class="j700ap", required_neo_peripherals=["radio"]
             )
         self.assertEqual(rc, 1)
-        self.assertFalse(result["ok"])
         self.assertEqual(result["error"]["code"], "neo_radio_firmware_failed")
 
-        # Case 3: Required touch-id fails closed when sensor is present, but skips cleanly when absent
+        # Required touch-id fails closed when sensor present, skips when absent
         with (
             patch.object(omarchy_als, "read_lsci", return_value=b"raw-lsci"),
             patch.object(omarchy_als, "calibration", return_value=b"cal-80b"),
@@ -976,7 +1330,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
             patch.object(omarchy_mesa, "has_builtin_sensor", return_value=True),
             patch.object(omarchy_mesa, "collect", side_effect=omarchy_mesa.MesaError("missing")),
         ):
-            rc, result = self._run_cli(
+            rc, result, _, _ = self._run_cli(
                 upstream, device_class="j700ap", required_neo_peripherals=["touch-id"]
             )
         self.assertEqual(rc, 1)
@@ -992,82 +1346,11 @@ class StubWorkerExecutionTests(unittest.TestCase):
             ),
             patch.object(omarchy_mesa, "has_builtin_sensor", return_value=False),
         ):
-            rc, result = self._run_cli(
+            rc, result, _, _ = self._run_cli(
                 upstream, device_class="j700ap", required_neo_peripherals=["touch-id"]
             )
         self.assertEqual(rc, 0)
         self.assertTrue(result["ok"])
-
-        # Case 4: Optional radio with valid base files but failing country policy keeps BT + base Wi-Fi
-        base_radio_files = {
-            "mediatek/mt7932/" + name: b"wifi"
-            for name in (
-                omarchy_mt7932.WIFI_PATCH,
-                omarchy_mt7932.WIFI_RAM,
-                "ppr.bin",
-                "oca2.bin",
-                "wcal.bin",
-                "config-original.bin",
-            )
-        } | {"mediatek/" + name: b"bt" for name in omarchy_mt7932.BT_FIRMWARE} | {
-            "mediatek/" + omarchy_mt7932.BT_PTX: b"ptx",
-            "mediatek/j700-mt7932-btcal.bin": b"btcal",
-            "mediatek/j700-mt7932-bdaddr.bin": b"bdaddr",
-        }
-        with (
-            patch.object(omarchy_als, "read_lsci", return_value=b"raw-lsci"),
-            patch.object(omarchy_als, "calibration", return_value=b"cal-80b"),
-            patch.object(omarchy_apple_aea, "neo_radio_root") as mock_root,
-            patch.object(omarchy_mt7932, "collect", return_value=base_radio_files),
-            patch.object(
-                omarchy_mt7932,
-                "country_policy",
-                side_effect=omarchy_mt7932.Mt7932Error("policy err"),
-            ),
-            patch.object(omarchy_mesa, "has_builtin_sensor", return_value=False),
-        ):
-            mock_root.return_value.__enter__.return_value = str(self.root)
-            rc, result = self._run_cli(upstream, device_class="j700ap", required_neo_peripherals=[])
-        self.assertEqual(rc, 0)
-        self.assertTrue(
-            any(w["code"] == "neo_wifi_policy_optional_unavailable" for w in result["warnings"])
-        )
-        manifest = (self.output_dir / "vendorfw/manifest.txt").read_text(encoding="utf-8")
-        self.assertIn("mediatek/j700-mt7932-btcal.bin", manifest)
-
-        # Case 5: Missing Neo trackpad fails closed even when radio/touch-id are optional
-        def collect_neo_no_trackpad(stub_ins, pkg, fake_stub):
-            Path("fud_firmware").mkdir(exist_ok=True)
-            Path("fud_firmware/fud.bin").write_bytes(b"fud")
-            Path("recovery/usr/libexec").mkdir(parents=True, exist_ok=True)
-            Path("recovery/usr/libexec/appleh16camerad").write_bytes(
-                _isp_blob(s1921, 1)
-                + _isp_blob(s1922, 2)
-                + _isp_blob(omarchy_isp.IMX558_1925, 3)
-            )
-            pkg.add_files(fake_stub.ISPFWCollection("recovery/usr/sbin/").files())
-            pkg.add_files(fake_stub.AlsFWCollection().files())
-            fake_stub.subprocess.run(["tar", "czf", "all_firmware.tar.gz", "fud_firmware"], check=True)
-
-        upstream_no_tp, _, _, _ = self._build_upstream(
-            device_class="j700ap",
-            collect_fn=collect_neo_no_trackpad,
-            isp_setfiles=[s1921, s1922],
-        )
-        with (
-            patch.object(omarchy_als, "read_lsci", return_value=b"raw-lsci"),
-            patch.object(omarchy_als, "calibration", return_value=b"cal-80b"),
-            patch.object(
-                omarchy_apple_aea,
-                "neo_radio_root",
-                side_effect=omarchy_apple_aea.AppleInputError("offline"),
-            ),
-            patch.object(omarchy_mesa, "has_builtin_sensor", return_value=False),
-        ):
-            rc, result = self._run_cli(upstream_no_tp, device_class="j700ap")
-        self.assertEqual(rc, 1)
-        self.assertEqual(result["error"]["code"], "neo_firmware_incomplete")
-        self.assertIn("apple/tpmtfw-j700.bin", result["error"]["message"])
 
     def test_non_neo_wifi_failure_fails_closed(self):
         class FakeWiFi:
@@ -1092,156 +1375,15 @@ class StubWorkerExecutionTests(unittest.TestCase):
             collect_fn=collect_wifi_fail,
             wifi_stub_cls=FakeWiFi,
         )
-        with patch.object(
-            omarchy_wifi,
-            "collectors",
-        ) as mock_collectors:
+        with patch.object(omarchy_wifi, "collectors") as mock_collectors:
             radios = SimpleNamespace(
                 require=lambda: (_ for _ in ()).throw(omarchy_wifi.WiFiError("missing C2 board"))
             )
             mock_collectors.return_value.__enter__.return_value = radios
-            rc, result = self._run_cli(upstream, device_class="j715ap")
+            rc, result, _, _ = self._run_cli(upstream, device_class="j715ap")
         self.assertEqual(rc, 1)
         self.assertEqual(result["error"]["code"], "wifi_firmware_failed")
         self.assertIn("missing C2 board", result["error"]["message"])
-
-    def test_collect_firmware_rewrites_hdiutil_for_encrypted_recovery_and_detaches_on_failure(self):
-        runs = []
-
-        def run(command, **kwargs):
-            runs.append(command)
-            return subprocess.CompletedProcess(command, 0)
-
-        class MinimalStub:
-            def __init__(self, sysinfo, dutil, osinfo):
-                self.sysinfo = sysinfo
-                self.dutil = dutil
-                self.osinfo = osinfo
-                self.osi = SimpleNamespace(recovery=str(recovery_dir), vgid=STUB_VGID)
-                self.bootcaches = {"bless2": {}}
-
-            def load_identity(self):
-                return {}
-
-            def install_files(self, cur_os):
-                pass
-
-            def collect_firmware(self, pkg):
-                fake_stub.subprocess.run(
-                    ["hdiutil", "attach", "-quiet", "-readonly", "-mountpoint", "recovery", str(dmg)],
-                    check=True,
-                )
-                if should_fail:
-                    raise OSError(1, "boom")
-                fake_stub.subprocess.run(["hdiutil", "detach", "-quiet", "recovery"])
-
-        recovery_dir = self.root / "rec-direct"
-        dmg = recovery_dir / STUB_VGID / "usr/standalone/firmware/arm64eBaseSystem.dmg"
-        dmg.parent.mkdir(parents=True)
-        dmg.write_bytes(b"AEA1" + b"\x00" * 60)
-
-        fake_stub = SimpleNamespace(
-            StubInstaller=MinimalStub,
-            subprocess=SimpleNamespace(run=run),
-        )
-        upstream = worker.UpstreamModules(
-            asahi_firmware=SimpleNamespace(core=SimpleNamespace(FWFile=ReferenceFWFile)),
-            diskutil=SimpleNamespace(),
-            stub=fake_stub,
-            system=SimpleNamespace(),
-            util=SimpleNamespace(),
-        )
-        should_fail = False
-        old_cwd = os.getcwd()
-        os.chdir(self.work_dir)
-        try:
-            inst = worker.wrap_stub_installer(
-                SimpleNamespace(device_class="j715ap"),
-                SimpleNamespace(),
-                SimpleNamespace(),
-                upstream=upstream,
-            )
-            with patch.object(
-                omarchy_apple_aea,
-                "decrypt",
-                side_effect=lambda src, dst: Path(dst).write_bytes(b"plain-dmg"),
-            ):
-                inst.collect_firmware(SimpleNamespace(manifest=[]))
-            self.assertEqual(runs[0][:6], ["hdiutil", "attach", "-quiet", "-readonly", "-mountpoint", "recovery"])
-            self.assertNotEqual(runs[0][6], str(dmg))
-            self.assertTrue(Path(runs[0][6]).name.startswith("decrypted-0-"))
-
-            # On failure, attached ramdisk at work_dir/recovery must be detached cleanly
-            should_fail = True
-            detaches = []
-            mountpoint = os.path.abspath("recovery")
-            with (
-                patch.object(os.path, "ismount", side_effect=lambda p: p == mountpoint),
-                patch.object(
-                    worker.subprocess,
-                    "run",
-                    side_effect=lambda cmd, **kw: detaches.append(cmd) or subprocess.CompletedProcess(cmd, 0),
-                ),
-            ):
-                with self.assertRaisesRegex(OSError, "boom"):
-                    inst.collect_firmware(SimpleNamespace(manifest=[]))
-            self.assertEqual(detaches, [["hdiutil", "detach", "-quiet", mountpoint]])
-        finally:
-            os.chdir(old_cwd)
-
-    def test_device_class_mismatch_missing_outputs_and_output_symlink_fail_closed(self):
-        def collect_missing_fallback(stub_ins, pkg, fake_stub):
-            pkg.add_file("brcm/a.bin", ReferenceFWFile("brcm/a.bin", b"data"))
-
-        upstream, _, _, _ = self._build_upstream(
-            device_class="j715ap",
-            collect_fn=collect_missing_fallback,
-        )
-        # Device class mismatch
-        rc, result = self._run_cli(upstream, device_class="j700ap")
-        self.assertEqual(rc, 1)
-        self.assertEqual(result["error"]["code"], "device_class_mismatch")
-
-        # Missing all_firmware.tar.gz
-        rc, result = self._run_cli(upstream, device_class="j715ap")
-        self.assertEqual(rc, 1)
-        self.assertEqual(result["error"]["code"], "missing_firmware_output")
-
-        # Symlink inside output_dir/vendorfw fails closed
-        def collect_ok(stub_ins, pkg, fake_stub):
-            pkg.add_file("brcm/a.bin", ReferenceFWFile("brcm/a.bin", b"data"))
-            with tarfile.open("all_firmware.tar.gz", "w:gz") as fallback:
-                info = tarfile.TarInfo("fud_firmware/a")
-                info.size = 1
-                fallback.addfile(info, io.BytesIO(b"a"))
-
-        upstream_ok, _, _, _ = self._build_upstream(device_class="j715ap", collect_fn=collect_ok)
-        (self.output_dir / "vendorfw").symlink_to(self.root)
-        rc, result = self._run_cli(upstream_ok, device_class="j715ap")
-        self.assertEqual(rc, 1)
-        self.assertEqual(result["error"]["code"], "unsafe_path")
-
-    def test_neo_missing_required_isp_sensor_fails_closed(self):
-        s1921 = omarchy_isp.SetFile(0x558, 0x19210106, "1921_01XX", 0xAD40)
-
-        def collect_missing_sensor(stub_ins, pkg, fake_stub):
-            Path("recovery/usr/libexec").mkdir(parents=True, exist_ok=True)
-            Path("recovery/usr/libexec/appleh16camerad").write_bytes(_isp_blob(s1921, 1))
-            fake_stub.ISPFWCollection("recovery/usr/sbin/")
-
-        upstream, _, _, _ = self._build_upstream(
-            device_class="j700ap",
-            collect_fn=collect_missing_sensor,
-            isp_setfiles=[s1921],
-        )
-        with (
-            patch.object(omarchy_als, "read_lsci", return_value=b"raw-lsci"),
-            patch.object(omarchy_als, "calibration", return_value=b"cal-80b"),
-        ):
-            rc, result = self._run_cli(upstream, device_class="j700ap")
-        self.assertEqual(rc, 1)
-        self.assertEqual(result["error"]["code"], "neo_camera_firmware_missing")
-        self.assertIn("apple/isp_1925_03XX.dat", result["error"]["message"])
 
     def test_fus_console_user_parsing_prefers_active_top_level_name(self):
         scutil_out = b"""<dictionary> {

@@ -66,12 +66,28 @@ codesign --verify --deep --strict "$APP"
 xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation Tests/BundleLookupCheck.m -o "$OUT/bundle-lookup-check"
 "$OUT/bundle-lookup-check" "$(cd "$APP" && pwd)"
 if [[ "$MODE" == "recovery" ]]; then
-  abs_app=$(cd -- "$APP" && pwd -P)
-  abs_out="$(cd -- "$OUT" && pwd -P)/omarchy-recovery-app.json"
-  if [[ -x "../.build/release/RecoveryAccountQualification" ]]; then
-    "../.build/release/RecoveryAccountQualification" --app-inventory "$abs_app" "$abs_out"
-  else
-    xcrun swift run --package-path .. RecoveryAccountQualification --app-inventory "$abs_app" "$abs_out"
+  if [[ -L "$OUT" || ! -d "$OUT" || -L "$APP" || ! -d "$APP" ]]; then
+    echo 'Recovery app bundle or output directory is missing or a symbolic link' >&2
+    exit 1
+  fi
+  abs_out_dir=$(cd -- "$OUT" && pwd -P)
+  abs_app="$abs_out_dir/Omarchy Installer.app"
+  abs_out="$abs_out_dir/omarchy-recovery-app.json"
+  if [[ -L "$abs_app" || ! -d "$abs_app" ]]; then
+    echo 'Recovery app bundle must not be a symbolic link' >&2
+    exit 1
+  fi
+  if [[ -L "$abs_out" ]]; then
+    echo 'Recovery app inventory output path must not be a symbolic link' >&2
+    exit 1
+  fi
+  rm -f -- "$abs_out"
+  build_jobs="${OMARCHY_BUILD_JOBS:-10}"
+  xcrun swift run --package-path .. --jobs "$build_jobs" RecoveryAccountQualification \
+    --app-inventory "$abs_app" "$abs_out"
+  if [[ -L "$abs_out" || ! -f "$abs_out" || ! -s "$abs_out" ]]; then
+    echo 'Recovery app inventory output is missing or empty' >&2
+    exit 1
   fi
 fi
 printf 'Built %s\n' "$APP"

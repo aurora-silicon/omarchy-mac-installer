@@ -1,7 +1,7 @@
 #if os(macOS)
   import Darwin
   import Foundation
-  import RecoveryAccountCore
+  @testable import RecoveryAccountCore
   import XCTest
 
   final class RecoveryAppInventoryTests: XCTestCase {
@@ -220,13 +220,56 @@
       XCTAssertNotEqual(try pythonAppInventoryJSON(for: regular).status, 0)
     }
 
+    func testUnicodeEdgeCasesStrictUTF8CombiningAppleDoubleAndDistinctNFCNFD() throws {
+      // R1(a): Malformed UTF-8 bytes fail closed instead of silently decoding U+FFFD.
+      XCTAssertThrowsError(try RecoveryInstallData.decodeStrictUTF8([0x61, 0xFF, 0xFE, 0x62]))
+      XCTAssertEqual(try RecoveryInstallData.decodeStrictUTF8(Array("ok".utf8)), "ok")
+
+      // R1(b): Distinct NFC and NFD keys stay distinct in scalar-exact sorted JSON output.
+      let nfc = "Contents/Resources/caf\u{00E9}.txt"
+      let nfd = "Contents/Resources/cafe\u{0301}.txt"
+      let inventory = RecoveryAppInventory(
+        orderedFiles: [
+          RecoveryAppInventoryRecord(
+            path: nfc, bytes: 3, sha256: String(repeating: "a", count: 64)),
+          RecoveryAppInventoryRecord(
+            path: nfd, bytes: 4, sha256: String(repeating: "b", count: 64)),
+        ])
+      let encoded = String(
+        decoding: RecoveryInstallData.encodeAppInventoryJSON(inventory), as: UTF8.self)
+      // 'e' (U+0065) sorts before U+00E9 in Python code-point order; both entries must appear.
+      let nfdRange = try XCTUnwrap(encoded.range(of: "cafe\\u0301.txt"))
+      let nfcRange = try XCTUnwrap(encoded.range(of: "caf\\u00e9.txt"))
+      XCTAssertLessThan(nfdRange.lowerBound, nfcRange.lowerBound)
+      XCTAssertEqual(inventory.orderedFiles.count, 2)
+
+      // R1(c): Combining mark immediately after "._" matches Python byte/scalar prefix slicing.
+      let app = try makeValidAppBundle(named: "Combining.app")
+      let combiningName = "\u{0301}mark.txt"
+      let appleDouble = Data([0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00])
+      try Data("mark".utf8).write(
+        to: app.appendingPathComponent("Contents/Resources/\(combiningName)"))
+      try appleDouble.write(
+        to: app.appendingPathComponent("Contents/Resources/._\(combiningName)"))
+
+      let swiftData = try RecoveryInstallData.appInventoryJSON(at: app)
+      let pythonResult = try pythonAppInventoryJSON(for: app)
+      XCTAssertEqual(pythonResult.status, 0)
+      XCTAssertEqual(swiftData, pythonResult.stdout)
+      let parsed = try RecoveryInstallData.appInventory(at: app)
+      XCTAssertFalse(
+        parsed.orderedFiles.contains {
+          Array($0.path.utf8).contains(0x5F) && $0.path.contains("._")
+        })
+    }
+
     func testRecoveryAccountQualificationCLIGeneratesByteIdenticalInventoryAndFailsClosed() throws {
       let debugBinary = repositoryRoot().appendingPathComponent(
         ".build/debug/RecoveryAccountQualification")
-      guard FileManager.default.isExecutableFile(atPath: debugBinary.path) else {
-        // Only runs when RecoveryAccountQualification has been built in the package build directory.
-        return
-      }
+      try XCTSkipUnless(
+        FileManager.default.isExecutableFile(atPath: debugBinary.path),
+        "RecoveryAccountQualification debug binary not built at \(debugBinary.path)")
+
       let app = try makeValidAppBundle()
       let outputURL = temporaryRoot.appendingPathComponent("cli-inventory.json")
 
@@ -234,9 +277,13 @@
         let process = Process()
         process.executableURL = debugBinary
         process.arguments = arguments
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
         try process.run()
+        _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        _ = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return process.terminationStatus
       }
