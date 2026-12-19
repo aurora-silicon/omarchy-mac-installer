@@ -527,6 +527,58 @@
       }
     }
 
+    func testMixedStreamWarningOnStderrPreservesAllowlistedStdoutSummary() async throws {
+      let stdout = "Your login user bob is not a machine admin.\n"
+      let warningStderr =
+        "omarchy_wifi.py:276: DeprecationWarning: 'maxsplit' is passed as positional argument\n"
+      let warningFixture = try makeFixture(
+        exitCode: 1,
+        transcript: readOnlyJournal(),
+        standardOutput: Data(stdout.utf8),
+        standardError: Data(warningStderr.utf8)
+      )
+      defer { try? FileManager.default.removeItem(at: warningFixture.root) }
+
+      await assertThrowsErrorAsync(
+        try await rootExecutor().execute(
+          warningFixture.package,
+          authorization: try machineOwnerAuthorization()
+        )
+      ) {
+        guard
+          case .engineFailed(let report) = $0 as? PinnedAsahiEngineExecutionError
+        else {
+          return XCTFail("Expected engineFailed, got \($0)")
+        }
+        XCTAssertEqual(report.notice.summary, "Login user is not a machine admin.")
+        XCTAssertTrue(report.redactedStandardErrorTail.contains("DeprecationWarning"))
+      }
+
+      let exceptionStderr =
+        "Traceback (most recent call last):\nRuntimeError: disk layout changed\n"
+      let exceptionFixture = try makeFixture(
+        exitCode: 1,
+        transcript: readOnlyJournal(),
+        standardOutput: Data(stdout.utf8),
+        standardError: Data(exceptionStderr.utf8)
+      )
+      defer { try? FileManager.default.removeItem(at: exceptionFixture.root) }
+
+      await assertThrowsErrorAsync(
+        try await rootExecutor().execute(
+          exceptionFixture.package,
+          authorization: try machineOwnerAuthorization()
+        )
+      ) {
+        guard
+          case .engineFailed(let report) = $0 as? PinnedAsahiEngineExecutionError
+        else {
+          return XCTFail("Expected engineFailed, got \($0)")
+        }
+        XCTAssertEqual(report.notice.summary, "RuntimeError: disk layout changed")
+      }
+    }
+
     func testLargeEngineStandardOutputIsDrainedBoundedAndUnlistedStdoutDoesNotCrossXPC()
       async throws
     {
