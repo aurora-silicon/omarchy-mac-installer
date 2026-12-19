@@ -56,6 +56,31 @@
       reply: @escaping @Sendable (Data?, NSError?) -> Void
     )
 
+    /// Direct-FD authenticated handoff: large artifacts (`engine`, `metadata`,
+    /// `payload`, optional `repairManifest`) arrive as readable descriptors
+    /// cloned once by the helper, alongside the signed `HelperCatalogEnvelope`
+    /// verified independently against the helper's compiled-in trust root.
+    @objc optional func submitAuthenticated(
+      controlDirectory: FileHandle,
+      engineFile: FileHandle,
+      metadataFile: FileHandle,
+      payloadFile: FileHandle,
+      repairManifestFile: FileHandle?,
+      catalogEnvelope: Data,
+      operation: String,
+      machineOwner: String,
+      password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    )
+
+    /// Advisory reconnect/attach: replays the durable root-owned journal for
+    /// `bindingDigest` from offset 0 and streams live typed progress if the
+    /// run is still active.
+    @objc optional func attachProgress(
+      bindingDigest: String,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    )
+
     func writeInstallConf(
       document: Data,
       storeIdentifier: String,
@@ -90,6 +115,33 @@
     /// The request was never handed to the helper: it didn't answer before
     /// sending, or no connection could be made. Nothing started.
     case notSubmitted
+    /// Versioned (`schemaVersion: 1`), bounded typed helper error payload
+    /// (for catalog authentication, hardened payload import, ENOSPC, etc.).
+    case typedHelperError(TypedHelperErrorPayload)
+  }
+
+  /// Live handle for a reconnected advisory progress stream. Dropping or
+  /// calling `detach()` cleanly invalidates the client XPC connection without
+  /// affecting the helper's durable execution journal.
+  public final class TypedHelperProgressAttachment: Sendable {
+    public let reply: TypedHelperAttachReply
+    private let detachAction: @Sendable () -> Void
+
+    init(
+      reply: TypedHelperAttachReply,
+      detachAction: @escaping @Sendable () -> Void
+    ) {
+      self.reply = reply
+      self.detachAction = detachAction
+    }
+
+    public func detach() {
+      detachAction()
+    }
+
+    deinit {
+      detachAction()
+    }
   }
 
   public struct AuthenticatedEngineXPCSubmitter:
@@ -98,6 +150,7 @@
     private let machServiceName: String
     private let helperCodeSigningRequirement: String
     private let journalProgress: (@Sendable (Data) -> Void)?
+    private let typedProgress: (@Sendable (TypedHelperProgressEvent) -> Void)?
     private let requireDirectRemovalEndpoint: Bool
     private let connectionFactory: (@Sendable () -> NSXPCConnection)?
 
@@ -105,12 +158,14 @@
       machServiceName: String,
       helperCodeSigningRequirement: String,
       journalProgress: (@Sendable (Data) -> Void)? = nil,
+      typedProgress: (@Sendable (TypedHelperProgressEvent) -> Void)? = nil,
       requireDirectRemovalEndpoint: Bool = false
     ) throws {
       try self.init(
         machServiceName: machServiceName,
         helperCodeSigningRequirement: helperCodeSigningRequirement,
         journalProgress: journalProgress,
+        typedProgress: typedProgress,
         requireDirectRemovalEndpoint: requireDirectRemovalEndpoint,
         connectionFactory: nil
       )
@@ -120,6 +175,7 @@
       machServiceName: String,
       helperCodeSigningRequirement: String,
       journalProgress: (@Sendable (Data) -> Void)? = nil,
+      typedProgress: (@Sendable (TypedHelperProgressEvent) -> Void)? = nil,
       requireDirectRemovalEndpoint: Bool = false,
       connectionFactory: (@Sendable () -> NSXPCConnection)?
     ) throws {
@@ -136,6 +192,7 @@
       self.machServiceName = machServiceName
       self.helperCodeSigningRequirement = helperCodeSigningRequirement
       self.journalProgress = journalProgress
+      self.typedProgress = typedProgress
       self.requireDirectRemovalEndpoint = requireDirectRemovalEndpoint
       self.connectionFactory = connectionFactory
     }
@@ -678,6 +735,7 @@
       authorization: MachineOwnerAuthorization,
       operation: EngineHandoffOperation
     ) async throws -> Data {
+      try Task.checkCancellation()
       let descriptor = Darwin.open(
         handoff.packageURL.path,
         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
@@ -699,66 +757,222 @@
         fileDescriptor: descriptor,
         closeOnDealloc: true
       )
-      let connection = makeConnection()
-      let connectionHandle = SendableXPCConnection(connection)
-      if let journalProgress {
-        connection.exportedInterface = NSXPCInterface(
-          with: ClosedEngineProgressClient.self
-        )
-        connection.exportedObject = EngineProgressClientRelay(
-          handler: journalProgress
-        )
+      let encodedCatalogEnvelope: Data?
+      if handoff.artifactDescriptors != nil {
+        guard let envelope = handoff.catalogEnvelope else {
+          throw EngineXPCSubmissionError.unsafeHandoffPackage
+        }
+        encodedCatalogEnvelope = try HelperCatalogEnvelopeCodec.encode(envelope)
+      } else {
+        encodedCatalogEnvelope = nil
       }
 
-      return try await withCheckedThrowingContinuation { continuation in
-        let gate = EngineXPCReplyGate(continuation: continuation)
-        connection.interruptionHandler = {
-          gate.resume(
-            throwing: EngineXPCSubmissionError.connectionFailed
-          )
-        }
-        connection.invalidationHandler = {
-          gate.resume(
-            throwing: EngineXPCSubmissionError.connectionFailed
-          )
-        }
-        connection.activate()
+      let connection = makeConnection()
+      let connectionHandle = SendableXPCConnection(connection)
+      // Always export the advisory progress relay on submit connections, even
+      // when both handlers are nil: NSXPCConnection invalidates a connection
+      // that receives a remote callback without an exported object.
+      connection.exportedInterface = NSXPCInterface(
+        with: ClosedEngineTypedProgressClient.self
+      )
+      connection.exportedObject = TypedEngineProgressClientRelay(
+        journalHandler: journalProgress,
+        typedHandler: typedProgress
+      )
 
-        guard
-          let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+      let gate = EngineXPCReplyGate()
+      return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+          guard !Task.isCancelled, gate.begin(continuation: continuation) else {
+            continuation.resume(throwing: CancellationError())
+            connectionHandle.invalidate()
+            return
+          }
+          connection.interruptionHandler = {
+            gate.resume(
+              throwing: EngineXPCSubmissionError.connectionFailed
+            )
+          }
+          connection.invalidationHandler = {
+            gate.resume(
+              throwing: EngineXPCSubmissionError.connectionFailed
+            )
+          }
+          connection.activate()
+
+          guard
+            let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+              if Self.isCodeSigningFailure(error) {
+                gate.resume(throwing: EngineXPCSubmissionError.peerCodeSigningMismatch)
+              } else {
+                gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+              }
+              connectionHandle.invalidate()
+            }) as? ClosedEngineXPCService
+          else {
             gate.resume(
               throwing: EngineXPCSubmissionError.connectionFailed
             )
             connectionHandle.invalidate()
-          }) as? ClosedEngineXPCService
-        else {
-          gate.resume(
-            throwing: EngineXPCSubmissionError.connectionFailed
-          )
-          connectionHandle.invalidate()
-          return
-        }
+            return
+          }
 
-        proxy.submit(
-          packageDirectory: directoryHandle,
-          operation: operation.rawValue,
-          machineOwner: authorization.username,
-          password: authorization.password
-        ) { response, error in
-          defer { connectionHandle.invalidate() }
-          if let error {
-            gate.resume(
-              throwing: EngineXPCErrorBridge.submissionError(error)
+          let handleReply: @Sendable (Data?, NSError?) -> Void = { response, error in
+            defer { connectionHandle.invalidate() }
+            if let error {
+              gate.resume(
+                throwing: EngineXPCErrorBridge.submissionError(error)
+              )
+            } else if let response, !response.isEmpty {
+              gate.resume(returning: response)
+            } else {
+              gate.resume(
+                throwing: EngineXPCSubmissionError.emptyResponse
+              )
+            }
+          }
+
+          if let descriptors = handoff.artifactDescriptors,
+            let encodedCatalogEnvelope
+          {
+            guard proxy.submitAuthenticated != nil else {
+              gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+              connectionHandle.invalidate()
+              return
+            }
+            proxy.submitAuthenticated?(
+              controlDirectory: directoryHandle,
+              engineFile: descriptors.engine,
+              metadataFile: descriptors.metadata,
+              payloadFile: descriptors.payload,
+              repairManifestFile: descriptors.repairManifest,
+              catalogEnvelope: encodedCatalogEnvelope,
+              operation: operation.rawValue,
+              machineOwner: authorization.username,
+              password: authorization.password,
+              reply: handleReply
             )
-          } else if let response, !response.isEmpty {
-            gate.resume(returning: response)
           } else {
-            gate.resume(
-              throwing: EngineXPCSubmissionError.emptyResponse
+            proxy.submit(
+              packageDirectory: directoryHandle,
+              operation: operation.rawValue,
+              machineOwner: authorization.username,
+              password: authorization.password,
+              reply: handleReply
             )
           }
         }
+      } onCancel: {
+        gate.resume(throwing: CancellationError())
+        connectionHandle.invalidate()
       }
+    }
+
+    /// Reconnects to an active or completed run's durable root-owned execution
+    /// journal, replaying from offset 0 and streaming live advisory events
+    /// while the run stays active.
+    public func attachProgress(
+      bindingDigest: String,
+      onEvent: @escaping @Sendable (TypedHelperProgressEvent) -> Void,
+      onJournalChunk: (@Sendable (Data) -> Void)? = nil,
+      onDisconnect: (@Sendable () -> Void)? = nil,
+      timeout: Duration = .seconds(8)
+    ) async throws -> TypedHelperProgressAttachment {
+      try Task.checkCancellation()
+      guard SHA256Digest(rawValue: bindingDigest) != nil else {
+        throw EngineXPCSubmissionError.unsafeHandoffPackage
+      }
+      let connection = makeConnection()
+      let connectionHandle = SendableXPCConnection(connection)
+      let relay = TypedEngineProgressClientRelay(
+        journalHandler: onJournalChunk,
+        typedHandler: onEvent,
+        deferLiveDelivery: true
+      )
+      connection.exportedInterface = NSXPCInterface(
+        with: ClosedEngineTypedProgressClient.self
+      )
+      connection.exportedObject = relay
+      let gate = EngineXPCReplyGate()
+      let disconnectNotified = EngineXPCFlag()
+      let notifyDisconnect: @Sendable () -> Void = {
+        if !disconnectNotified.isSet {
+          disconnectNotified.set()
+          onDisconnect?()
+        }
+      }
+      let timer = Task<Void, Never> {
+        do { try await Task.sleep(for: timeout) } catch { return }
+        gate.resume(throwing: EngineXPCSubmissionError.helperUnresponsive)
+        connectionHandle.invalidate()
+      }
+      defer { timer.cancel() }
+
+      let data: Data = try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+          guard !Task.isCancelled, gate.begin(continuation: continuation) else {
+            continuation.resume(throwing: CancellationError())
+            connectionHandle.invalidate()
+            return
+          }
+          connection.interruptionHandler = {
+            gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+            notifyDisconnect()
+          }
+          connection.invalidationHandler = {
+            gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+            notifyDisconnect()
+          }
+          connection.activate()
+          guard
+            let proxy = connection.remoteObjectProxyWithErrorHandler({ error in
+              if Self.isCodeSigningFailure(error) {
+                gate.resume(throwing: EngineXPCSubmissionError.peerCodeSigningMismatch)
+              } else {
+                gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+              }
+              connectionHandle.invalidate()
+            }) as? ClosedEngineXPCService,
+            proxy.attachProgress != nil
+          else {
+            gate.resume(throwing: EngineXPCSubmissionError.connectionFailed)
+            connectionHandle.invalidate()
+            return
+          }
+          proxy.attachProgress?(bindingDigest: bindingDigest) { response, error in
+            if let error {
+              gate.resume(throwing: EngineXPCErrorBridge.submissionError(error))
+              connectionHandle.invalidate()
+            } else if let response, !response.isEmpty {
+              gate.resume(returning: response)
+            } else {
+              gate.resume(throwing: EngineXPCSubmissionError.emptyResponse)
+              connectionHandle.invalidate()
+            }
+          }
+        }
+      } onCancel: {
+        gate.resume(throwing: CancellationError())
+        connectionHandle.invalidate()
+      }
+
+      let attachReply: TypedHelperAttachReply
+      do {
+        attachReply = try TypedHelperProgressCodec.decodeAttachReply(data)
+      } catch {
+        connectionHandle.invalidate()
+        throw EngineXPCSubmissionError.emptyResponse
+      }
+      relay.deliverInlineReplayAndRelease(reply: attachReply)
+      if !attachReply.isActive,
+        attachReply.replayedJournalLines != nil || !attachReply.hasDurableJournal
+      {
+        connectionHandle.invalidate()
+      }
+      return TypedHelperProgressAttachment(
+        reply: attachReply,
+        detachAction: { connectionHandle.invalidate() }
+      )
     }
 
     public func writeInstallConf(
@@ -888,6 +1102,12 @@
     static let exitStatusKey = "exitStatus"
     static let diskUnchangedKey = "diskUnchanged"
     static let summaryKey = "summary"
+    // Skew-safe domain carrying a versioned JSON `TypedHelperErrorPayload` for
+    // helper catalog authentication, hardened payload import, and ENOSPC errors.
+    // Older apps see `helperRejected`.
+    static let typedErrorDomain = InstallerProductIdentity.appIdentifier + ".typed-helper-error"
+    static let typedErrorCode = 1
+    static let typedErrorPayloadKey = "typedPayload"
 
     static func serviceError(for error: any Error) -> NSError {
       if let executionError = error as? PinnedAsahiEngineExecutionError,
@@ -923,6 +1143,21 @@
           userInfo: [:]
         )
       }
+      if error is HelperCatalogAuthError || error is HardenedPayloadImportError
+        || {
+          if case .insufficientDiskSpace = error as? EngineHandoffImportError { return true }
+          return false
+        }()
+      {
+        let payload = TypedHelperErrorPayload.from(error)
+        if let encoded = try? TypedHelperProgressCodec.encodeError(payload) {
+          return NSError(
+            domain: typedErrorDomain,
+            code: typedErrorCode,
+            userInfo: [typedErrorPayloadKey: encoded]
+          )
+        }
+      }
       return error as NSError
     }
 
@@ -953,6 +1188,12 @@
             summary: error.userInfo[summaryKey] as? String ?? ""
           )
         )
+      }
+      if error.domain == typedErrorDomain,
+        let encoded = error.userInfo[typedErrorPayloadKey] as? Data,
+        let payload = try? TypedHelperProgressCodec.decodeError(encoded)
+      {
+        return .typedHelperError(payload)
       }
       return .helperRejected(
         domain: error.domain,
@@ -1067,10 +1308,21 @@
 
   private final class EngineXPCReplyGate: @unchecked Sendable {
     private let lock = NSLock()
+    private var completed = false
     private var continuation: CheckedContinuation<Data, any Error>?
+
+    init() {}
 
     init(continuation: CheckedContinuation<Data, any Error>) {
       self.continuation = continuation
+    }
+
+    func begin(continuation: CheckedContinuation<Data, any Error>) -> Bool {
+      lock.withLock {
+        guard !completed else { return false }
+        self.continuation = continuation
+        return true
+      }
     }
 
     func resume(returning data: Data) {
@@ -1084,6 +1336,7 @@
     private func takeContinuation() -> CheckedContinuation<Data, any Error>? {
       lock.lock()
       defer { lock.unlock() }
+      completed = true
       let candidate = continuation
       continuation = nil
       return candidate

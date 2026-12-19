@@ -3,6 +3,35 @@
   import Darwin
   import Foundation
 
+  /// Open read-only descriptors for staged artifacts passed directly from the
+  /// app to the privileged helper so the helper can `fclonefileat` them once
+  /// into its private `0700` directory without an intermediate 3.5 GB app copy.
+  public struct DirectHandoffArtifactDescriptors: Sendable {
+    public let engine: FileHandle
+    public let metadata: FileHandle
+    public let payload: FileHandle
+    public let repairManifest: FileHandle?
+
+    public init(
+      engine: FileHandle,
+      metadata: FileHandle,
+      payload: FileHandle,
+      repairManifest: FileHandle? = nil
+    ) {
+      self.engine = engine
+      self.metadata = metadata
+      self.payload = payload
+      self.repairManifest = repairManifest
+    }
+
+    public func closeAll() {
+      try? engine.close()
+      try? metadata.close()
+      try? payload.close()
+      try? repairManifest?.close()
+    }
+  }
+
   public struct ImportedEngineHandoffPackage: Sendable {
     public let packageURL: URL
     public let manifestURL: URL
@@ -21,6 +50,10 @@
     public let planDigest: String
     public let deviceIdentifier: String
     public let storeIdentifier: String
+    /// Digests and sizes verified on the helper's private imported clones.
+    public let verifiedArtifacts: VerifiedImportedArtifacts?
+    public let parsedRequest: HelperExecutionRequest?
+    public let parsedIdentity: HelperExecutionIdentity?
 
     public init(
       packageURL: URL,
@@ -36,7 +69,10 @@
       bindingDigest: String,
       planDigest: String,
       deviceIdentifier: String,
-      storeIdentifier: String
+      storeIdentifier: String,
+      verifiedArtifacts: VerifiedImportedArtifacts? = nil,
+      parsedRequest: HelperExecutionRequest? = nil,
+      parsedIdentity: HelperExecutionIdentity? = nil
     ) {
       self.packageURL = packageURL
       self.manifestURL = manifestURL
@@ -52,6 +88,9 @@
       self.planDigest = planDigest
       self.deviceIdentifier = deviceIdentifier
       self.storeIdentifier = storeIdentifier
+      self.verifiedArtifacts = verifiedArtifacts
+      self.parsedRequest = parsedRequest
+      self.parsedIdentity = parsedIdentity
     }
   }
 
@@ -65,26 +104,59 @@
     case unsafeFile(String)
     case sizeMismatch(String)
     case digestMismatch(String)
+    case insufficientDiskSpace(String)
   }
 
   public struct EngineHandoffPackageImporter: Sendable {
     private static let maximumControlFileBytes = 65_536
 
-    private let readArtifactChunk: @Sendable (String, FileHandle, Int) throws -> Data?
+    private let payloadImporter: HardenedPayloadImporter
 
     public init() {
-      readArtifactChunk = { _, handle, limit in try handle.read(upToCount: limit) }
+      payloadImporter = HardenedPayloadImporter()
+    }
+
+    init(payloadImporter: HardenedPayloadImporter) {
+      self.payloadImporter = payloadImporter
     }
 
     init(readArtifactChunk: @escaping @Sendable (String, FileHandle, Int) throws -> Data?) {
-      self.readArtifactChunk = readArtifactChunk
+      payloadImporter = HardenedPayloadImporter(readChunk: readArtifactChunk)
     }
 
     public func prepare(
       from packageDirectory: FileHandle,
       in destinationDirectory: URL
     ) throws -> ImportedEngineHandoffPackage {
-      let sourceDescriptor = packageDirectory.fileDescriptor
+      try preparePackage(
+        controlDirectory: packageDirectory,
+        directArtifacts: nil,
+        in: destinationDirectory
+      )
+    }
+
+    /// Imports a handoff whose large artifacts (`engine`, `metadata`, `payload`,
+    /// optional `repairManifest`) arrive as direct readable FDs while small
+    /// control documents (`manifest.json`, `request.json`, `identity.json`,
+    /// `restore-image`, optional `recovery-template`) live in `controlDirectory`.
+    public func prepare(
+      controlDirectory: FileHandle,
+      artifactDescriptors: DirectHandoffArtifactDescriptors,
+      in destinationDirectory: URL
+    ) throws -> ImportedEngineHandoffPackage {
+      try preparePackage(
+        controlDirectory: controlDirectory,
+        directArtifacts: artifactDescriptors,
+        in: destinationDirectory
+      )
+    }
+
+    private func preparePackage(
+      controlDirectory: FileHandle,
+      directArtifacts: DirectHandoffArtifactDescriptors?,
+      in destinationDirectory: URL
+    ) throws -> ImportedEngineHandoffPackage {
+      let sourceDescriptor = controlDirectory.fileDescriptor
       try validateSourceDirectory(sourceDescriptor)
       try validateDestinationDirectory(destinationDirectory)
 
@@ -108,6 +180,11 @@
         request: request,
         identity: identity
       )
+      if let directArtifacts {
+        guard (manifest.repairManifest != nil) == (directArtifacts.repairManifest != nil) else {
+          throw EngineHandoffImportError.bindingMismatch
+        }
+      }
 
       let identifier = UUID().uuidString.lowercased()
       let package = destinationDirectory.appendingPathComponent(
@@ -126,6 +203,15 @@
         }
       }
 
+      let packageDirFD = Darwin.open(
+        package.path,
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+      )
+      guard packageDirFD >= 0 else {
+        throw EngineHandoffImportError.unsafeDestinationDirectory
+      }
+      defer { Darwin.close(packageDirFD) }
+
       let manifestURL = package.appendingPathComponent("manifest.json")
       let requestURL = package.appendingPathComponent("request.json")
       let identityURL = package.appendingPathComponent("identity.json")
@@ -133,81 +219,193 @@
       try writePrivate(requestData, to: requestURL)
       try writePrivate(identityData, to: identityURL)
 
-      let engineURL = package.appendingPathComponent(manifest.engine.fileName)
-      let metadataURL = package.appendingPathComponent(
-        manifest.metadata.fileName
-      )
-      let payloadURL = package.appendingPathComponent(manifest.payload.fileName)
-      let repairManifestURL = manifest.repairManifest.map {
-        package.appendingPathComponent($0.fileName)
-      }
-      let restoreImageURL = package.appendingPathComponent(
-        manifest.restoreImage.fileName
-      )
-      try copyArtifact(
+      let engineImported = try importHardenedArtifact(
         manifest.engine,
         role: "engine",
-        from: sourceDescriptor,
-        to: engineURL
+        directDescriptor: directArtifacts?.engine,
+        sourceDirectoryFD: sourceDescriptor,
+        destinationDirectory: package,
+        destinationDirectoryFD: packageDirFD,
+        permissions: S_IRUSR
       )
-      try copyArtifact(
+      let metadataImported = try importHardenedArtifact(
         manifest.metadata,
         role: "metadata",
-        from: sourceDescriptor,
-        to: metadataURL
+        directDescriptor: directArtifacts?.metadata,
+        sourceDirectoryFD: sourceDescriptor,
+        destinationDirectory: package,
+        destinationDirectoryFD: packageDirFD,
+        permissions: S_IRUSR
       )
-      try copyArtifact(
+      let payloadImported = try importHardenedArtifact(
         manifest.payload,
         role: "payload",
-        from: sourceDescriptor,
-        to: payloadURL
+        directDescriptor: directArtifacts?.payload,
+        sourceDirectoryFD: sourceDescriptor,
+        destinationDirectory: package,
+        destinationDirectoryFD: packageDirFD,
+        permissions: S_IRUSR
       )
-      if let repairManifest = manifest.repairManifest,
-        let repairManifestURL
-      {
-        try copyArtifact(
+      let repairImported: HardenedImportedArtifact?
+      if let repairManifest = manifest.repairManifest {
+        repairImported = try importHardenedArtifact(
           repairManifest,
           role: "repair-manifest",
-          from: sourceDescriptor,
-          to: repairManifestURL
+          directDescriptor: directArtifacts?.repairManifest,
+          sourceDirectoryFD: sourceDescriptor,
+          destinationDirectory: package,
+          destinationDirectoryFD: packageDirFD,
+          permissions: S_IRUSR
         )
+      } else {
+        repairImported = nil
       }
       // Its signature, checked by the executor before each install, is what
-      // makes it trusted; this copy only keeps it out of the user's reach.
-      try copyArtifact(
+      // makes it trusted; this import keeps a private 0500 copy out of reach.
+      let restoreImageImported = try importHardenedArtifact(
         manifest.restoreImage,
         role: "restore-image",
-        from: sourceDescriptor,
-        to: restoreImageURL
+        directDescriptor: nil,
+        sourceDirectoryFD: sourceDescriptor,
+        destinationDirectory: package,
+        destinationDirectoryFD: packageDirFD,
+        permissions: S_IRUSR | S_IXUSR
       )
-      guard chmod(restoreImageURL.path, S_IRUSR | S_IXUSR) == 0 else {
-        throw EngineHandoffImportError.unsafeFile("restore-image")
+      let recoveryImported: HardenedImportedArtifact?
+      if let artifact = manifest.recoveryTemplate {
+        recoveryImported = try importHardenedArtifact(
+          artifact,
+          role: "recovery-template",
+          directDescriptor: nil,
+          sourceDirectoryFD: sourceDescriptor,
+          destinationDirectory: package,
+          destinationDirectoryFD: packageDirFD,
+          permissions: S_IRUSR
+        )
+      } else {
+        recoveryImported = nil
       }
 
-      let recoveryTemplateURL = manifest.recoveryTemplate.map {
-        package.appendingPathComponent($0.fileName)
-      }
-      if let artifact = manifest.recoveryTemplate, let recoveryTemplateURL {
-        try copyArtifact(
-          artifact, role: "recovery-template", from: sourceDescriptor, to: recoveryTemplateURL)
-      }
+      let verifiedArtifacts = VerifiedImportedArtifacts(
+        engine: VerifiedImportedArtifact(engineImported),
+        metadata: VerifiedImportedArtifact(metadataImported),
+        payload: VerifiedImportedArtifact(payloadImported),
+        repairManifest: repairImported.map(VerifiedImportedArtifact.init)
+      )
+      // Close the verified handles after recording verified metadata; all
+      // artifacts now live inside our root-owned 0700 private package dir.
+      try? engineImported.verifiedFileHandle.close()
+      try? metadataImported.verifiedFileHandle.close()
+      try? payloadImported.verifiedFileHandle.close()
+      try? repairImported?.verifiedFileHandle.close()
+      try? restoreImageImported.verifiedFileHandle.close()
+      try? recoveryImported?.verifiedFileHandle.close()
+
+      let parsedRequest = HelperExecutionRequest(
+        format: request.format,
+        operation: request.operation,
+        planDigest: request.planDigest,
+        deviceIdentifier: request.deviceIdentifier,
+        storeIdentifier: request.storeIdentifier,
+        layoutDigest: request.layoutDigest,
+        candidateKind: request.candidateKind,
+        sourceIdentifier: request.sourceIdentifier,
+        offsetBytes: request.offsetBytes,
+        lengthBytes: request.lengthBytes,
+        engineVersion: request.engineVersion,
+        requiredHumanSteps: request.requiredHumanSteps
+      )
+      let parsedIdentity = HelperExecutionIdentity(
+        format: identity.format,
+        bindingDigest: identity.bindingDigest,
+        trustRootFingerprint: identity.trustRootFingerprint,
+        catalogSequence: identity.catalogSequence,
+        catalogPayloadDigest: identity.catalogPayloadDigest,
+        planDigest: identity.planDigest,
+        engineDigest: identity.engineDigest,
+        metadataDigest: identity.metadataDigest,
+        payloadDigest: identity.payloadDigest,
+        repairManifestDigest: identity.repairManifestDigest
+      )
+
       keepPackage = true
       return ImportedEngineHandoffPackage(
         packageURL: package,
         manifestURL: manifestURL,
         requestURL: requestURL,
         identityURL: identityURL,
-        engineURL: engineURL,
-        metadataURL: metadataURL,
-        payloadURL: payloadURL,
-        repairManifestURL: repairManifestURL,
-        restoreImageURL: restoreImageURL,
-        recoveryTemplateURL: recoveryTemplateURL,
+        engineURL: engineImported.fileURL,
+        metadataURL: metadataImported.fileURL,
+        payloadURL: payloadImported.fileURL,
+        repairManifestURL: repairImported?.fileURL,
+        restoreImageURL: restoreImageImported.fileURL,
+        recoveryTemplateURL: recoveryImported?.fileURL,
         bindingDigest: identity.bindingDigest,
         planDigest: request.planDigest,
         deviceIdentifier: request.deviceIdentifier,
-        storeIdentifier: request.storeIdentifier
+        storeIdentifier: request.storeIdentifier,
+        verifiedArtifacts: verifiedArtifacts,
+        parsedRequest: parsedRequest,
+        parsedIdentity: parsedIdentity
       )
+    }
+
+    private func importHardenedArtifact(
+      _ artifact: ImportedArtifactRecord,
+      role: String,
+      directDescriptor: FileHandle?,
+      sourceDirectoryFD: Int32,
+      destinationDirectory: URL,
+      destinationDirectoryFD: Int32,
+      permissions: mode_t
+    ) throws -> HardenedImportedArtifact {
+      do {
+        if let directDescriptor {
+          return try payloadImporter.importArtifact(
+            from: directDescriptor.fileDescriptor,
+            into: destinationDirectory,
+            destinationDirectoryFD: destinationDirectoryFD,
+            fileName: artifact.fileName,
+            role: role,
+            expectedSizeBytes: artifact.sizeBytes,
+            expectedDigest: artifact.digest,
+            permissions: permissions
+          )
+        }
+        return try payloadImporter.importArtifact(
+          named: artifact.fileName,
+          fromDirectoryFD: sourceDirectoryFD,
+          into: destinationDirectory,
+          destinationDirectoryFD: destinationDirectoryFD,
+          finalFileName: artifact.fileName,
+          role: role,
+          expectedSizeBytes: artifact.sizeBytes,
+          expectedDigest: artifact.digest,
+          permissions: permissions
+        )
+      } catch let error as HardenedPayloadImportError {
+        throw Self.mapHardenedImportError(error, role: role)
+      }
+    }
+
+    private static func mapHardenedImportError(
+      _ error: HardenedPayloadImportError,
+      role: String
+    ) -> EngineHandoffImportError {
+      switch error {
+      case .unsafeDestinationDirectory:
+        return .unsafeDestinationDirectory
+      case .invalidFileName, .invalidExpectedIdentity:
+        return .invalidManifest
+      case .sizeMismatch(let errorRole):
+        return .sizeMismatch(errorRole)
+      case .digestMismatch(let errorRole):
+        return .digestMismatch(errorRole)
+      case .insufficientDiskSpace(let errorRole):
+        return .insufficientDiskSpace(errorRole)
+      default:
+        return .unsafeFile(role)
+      }
     }
 
     private func validateSourceDirectory(_ descriptor: Int32) throws {
@@ -257,92 +455,21 @@
         fileDescriptor: descriptor,
         closeOnDealloc: false
       )
-      guard let data = try handle.readToEnd(),
-        data.count == Int(status.st_size)
-      else {
+      var data = Data()
+      data.reserveCapacity(Int(status.st_size))
+      try streamChunksAutoreleased(
+        readNext: { try handle.read(upToCount: Self.maximumControlFileBytes + 1) },
+        body: { chunk in
+          guard data.count + chunk.count <= Self.maximumControlFileBytes else {
+            throw EngineHandoffImportError.unsafeFile(name)
+          }
+          data.append(chunk)
+        }
+      )
+      guard data.count == Int(status.st_size) else {
         throw EngineHandoffImportError.unsafeFile(name)
       }
       return data
-    }
-
-    private func copyArtifact(
-      _ artifact: ImportedArtifactRecord,
-      role: String,
-      from directoryDescriptor: Int32,
-      to destination: URL
-    ) throws {
-      let source = openat(
-        directoryDescriptor,
-        artifact.fileName,
-        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
-      )
-      guard source >= 0 else {
-        throw EngineHandoffImportError.unsafeFile(role)
-      }
-      defer { Darwin.close(source) }
-
-      var status = stat()
-      guard fstat(source, &status) == 0,
-        (status.st_mode & S_IFMT) == S_IFREG,
-        status.st_mode & 0o022 == 0,
-        status.st_size > 0
-      else {
-        throw EngineHandoffImportError.unsafeFile(role)
-      }
-      guard UInt64(status.st_size) == artifact.sizeBytes else {
-        throw EngineHandoffImportError.sizeMismatch(role)
-      }
-
-      let target = Darwin.open(
-        destination.path,
-        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-        S_IRUSR
-      )
-      guard target >= 0 else {
-        throw EngineHandoffImportError.unsafeFile(role)
-      }
-      var targetOpen = true
-      defer {
-        if targetOpen {
-          Darwin.close(target)
-        }
-      }
-
-      let sourceHandle = FileHandle(
-        fileDescriptor: source,
-        closeOnDealloc: false
-      )
-      let targetHandle = FileHandle(
-        fileDescriptor: target,
-        closeOnDealloc: false
-      )
-      var hasher = SHA256()
-      var size: UInt64 = 0
-      try streamChunksAutoreleased(
-        readNext: { try readArtifactChunk(role, sourceHandle, 1_048_576) },
-        body: { chunk in
-          let (updatedSize, overflow) = size.addingReportingOverflow(
-            UInt64(chunk.count)
-          )
-          guard !overflow, updatedSize <= artifact.sizeBytes else {
-            throw EngineHandoffImportError.sizeMismatch(role)
-          }
-          try targetHandle.write(contentsOf: chunk)
-          hasher.update(data: chunk)
-          size = updatedSize
-        }
-      )
-      try targetHandle.synchronize()
-      try targetHandle.close()
-      targetOpen = false
-
-      guard size == artifact.sizeBytes else {
-        throw EngineHandoffImportError.sizeMismatch(role)
-      }
-      let digest = SHA256Digest.prefixedHex(hasher.finalize())
-      guard digest == artifact.digest else {
-        throw EngineHandoffImportError.digestMismatch(role)
-      }
     }
 
     private func writePrivate(_ data: Data, to url: URL) throws {

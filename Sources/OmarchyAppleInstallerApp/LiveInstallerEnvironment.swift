@@ -864,6 +864,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       let update = journalStream.consume(chunk)
       onChunk(chunk, update)
     }
+    let trackedTypedProgress: @Sendable (TypedHelperProgressEvent) -> Void = { _ in
+      // Strictly advisory typed progress events (helper lifecycle phases,
+      // journal resets, and error notices). Durable root-owned journals and
+      // the authoritative XPC reply remain the sole source of truth.
+    }
     let progress: InstallerExecutionProgress
     do {
       switch operation {
@@ -874,7 +879,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           configuration: configuration,
           handoffDirectory: handoffDirectory,
           machineOwnerAuthorization: authorization,
-          journalProgress: trackedJournal
+          journalProgress: trackedJournal,
+          typedProgress: trackedTypedProgress
         )
       case .retryRecoveryAuthorization:
         progress = try await coordinator.retryRecoveryAuthorization(
@@ -883,7 +889,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           configuration: configuration,
           handoffDirectory: handoffDirectory,
           machineOwnerAuthorization: authorization,
-          journalProgress: trackedJournal
+          journalProgress: trackedJournal,
+          typedProgress: trackedTypedProgress
         )
       }
     } catch let EngineXPCSubmissionError.engineFailed(notice) {

@@ -1,0 +1,1431 @@
+#if os(macOS)
+  import Darwin
+  import Foundation
+
+  /// Versioned (`schemaVersion: 1`), bounded, credential-free error payload
+  /// bridged across the privileged helper XPC seam.
+  public struct TypedHelperErrorPayload: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+    public static let maximumEncodedBytes = 4_096
+    public static let maximumCodeCharacters = 64
+
+    public enum Category: String, Codable, Equatable, Sendable {
+      case catalogAuthentication = "catalog_authentication"
+      case payloadImport = "payload_import"
+      case insufficientDiskSpace = "insufficient_disk_space"
+      case credentialsRejected = "credentials_rejected"
+      case recoveryAuthorizationRequired = "recovery_authorization_required"
+      case engineFailed = "engine_failed"
+      case helperBusy = "helper_busy"
+      case helperRetiring = "helper_retiring"
+      case helperBeingReplaced = "helper_being_replaced"
+      case earlierRemovalBlocked = "earlier_removal_blocked"
+      case bootSessionUnavailable = "boot_session_unavailable"
+      case cancelled = "cancelled"
+      case invalidRequest = "invalid_request"
+      case internalFailure = "internal_failure"
+    }
+
+    public let schemaVersion: Int
+    public let category: Category
+    public let code: String
+    /// True ONLY when helper state or the root-owned journal proves no disk
+    /// mutation began; false makes no claim.
+    public let diskUnchanged: Bool
+    public let exitStatus: Int32?
+    public let engineReasonRawValue: Int?
+    /// Bounded, single-line printable ASCII summary for diagnostics/display
+    /// only. Never trusted for security decisions.
+    public let summary: String
+
+    public init(
+      schemaVersion: Int = TypedHelperErrorPayload.currentSchemaVersion,
+      category: Category,
+      code: String,
+      diskUnchanged: Bool,
+      exitStatus: Int32? = nil,
+      engineReasonRawValue: Int? = nil,
+      summary: String
+    ) {
+      self.schemaVersion = schemaVersion
+      self.category = category
+      self.code = Self.sanitizedCode(code)
+      self.diskUnchanged = diskUnchanged
+      self.exitStatus = exitStatus
+      self.engineReasonRawValue = engineReasonRawValue
+      self.summary = EngineFailureNotice.sanitizedSummary(summary)
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case schemaVersion = "schema_version"
+      case category
+      case code
+      case diskUnchanged = "disk_unchanged"
+      case exitStatus = "exit_status"
+      case engineReasonRawValue = "engine_reason_raw_value"
+      case summary
+    }
+
+    public static func sanitizedCode(_ value: String) -> String {
+      var result = ""
+      for scalar in value.unicodeScalars {
+        if result.count >= maximumCodeCharacters { break }
+        if (scalar.value >= 48 && scalar.value <= 57)
+          || (scalar.value >= 65 && scalar.value <= 90)
+          || (scalar.value >= 97 && scalar.value <= 122)
+          || scalar == "_" || scalar == "-" || scalar == "."
+        {
+          result.unicodeScalars.append(scalar)
+        }
+      }
+      return result.isEmpty ? "unknown" : result
+    }
+
+    public static func from(_ error: any Error) -> TypedHelperErrorPayload {
+      if error is CancellationError {
+        return TypedHelperErrorPayload(
+          category: .cancelled,
+          code: "cancelled",
+          diskUnchanged: false,
+          summary: "Operation was cancelled."
+        )
+      }
+      if let authError = error as? HelperCatalogAuthError {
+        return fromCatalogAuthError(authError)
+      }
+      if let importError = error as? HardenedPayloadImportError {
+        return fromHardenedImportError(importError)
+      }
+      if let handoffError = error as? EngineHandoffImportError {
+        return fromHandoffImportError(handoffError)
+      }
+      if let executionError = error as? PinnedAsahiEngineExecutionError {
+        switch executionError {
+        case .engineFailed(let report):
+          return TypedHelperErrorPayload(
+            category: .engineFailed,
+            code: "engine_\(report.notice.reason.rawValue)",
+            diskUnchanged: report.notice.diskUnchanged,
+            exitStatus: report.notice.exitStatus,
+            engineReasonRawValue: report.notice.reason.rawValue,
+            summary: report.notice.summary
+          )
+        case .recoveryAuthorizationFailed:
+          return TypedHelperErrorPayload(
+            category: .recoveryAuthorizationRequired,
+            code: "recovery_authorization_failed",
+            diskUnchanged: false,
+            summary: "Recovery authorization did not complete."
+          )
+        default:
+          return TypedHelperErrorPayload(
+            category: .internalFailure,
+            code: "engine_execution_failed",
+            diskUnchanged: false,
+            summary: "Pinned engine execution failed."
+          )
+        }
+      }
+      if let helperError = error as? ClosedEngineHelperError {
+        return fromHelperError(helperError)
+      }
+      return TypedHelperErrorPayload(
+        category: .internalFailure,
+        code: "unexpected_error",
+        diskUnchanged: false,
+        summary: "The helper could not complete the request."
+      )
+    }
+
+    private static func fromCatalogAuthError(
+      _ error: HelperCatalogAuthError
+    ) -> TypedHelperErrorPayload {
+      let (code, summary): (String, String) =
+        switch error {
+        case .missingCatalogEnvelope:
+          ("missing_catalog_envelope", "Signed catalog envelope is missing.")
+        case .invalidCatalogEnvelope:
+          ("invalid_catalog_envelope", "Signed catalog envelope is malformed.")
+        case .invalidTrustRoot:
+          ("invalid_trust_root", "Helper trust root is invalid.")
+        case .invalidCatalogSignature:
+          ("invalid_catalog_signature", "Catalog Ed25519 signature failed verification.")
+        case .invalidCatalogPayload:
+          ("invalid_catalog_payload", "Catalog payload failed schema validation.")
+        case .unsupportedCatalogSchema(let schema):
+          ("unsupported_catalog_schema", "Catalog schema \(schema) is unsupported.")
+        case .catalogNotYetValid:
+          ("catalog_not_yet_valid", "Catalog is not yet valid.")
+        case .catalogExpired:
+          ("catalog_expired", "Catalog has expired.")
+        case .missingExpectedChannel:
+          ("missing_expected_channel", "Expected catalog channel is missing.")
+        case .invalidChannel:
+          ("invalid_channel", "Catalog channel is invalid.")
+        case .channelMismatch(let expected, let found):
+          ("channel_mismatch", "Catalog channel \(found) does not match expected \(expected).")
+        case .sealedCatalogNotAllowed:
+          ("sealed_catalog_not_allowed", "Sealed catalog is not permitted by this helper.")
+        case .unsafeRootAcceptanceStore:
+          ("unsafe_root_acceptance_store", "Helper root acceptance store failed safety checks.")
+        case .catalogRollback(let stored, let candidate):
+          ("catalog_rollback", "Catalog sequence \(candidate) is older than accepted \(stored).")
+        case .catalogSequenceReuse(let sequence):
+          ("catalog_sequence_reuse", "Catalog sequence \(sequence) reused with different payload.")
+        case .installerOutdated(let current, let minimum):
+          ("installer_outdated", "Installer \(current) is older than required \(minimum).")
+        case .installerVersionUnavailable:
+          ("installer_version_unavailable", "Installer version could not be verified.")
+        case .unsupportedDevice(let device):
+          ("unsupported_device", "Device \(device) is not admitted by the signed catalog.")
+        case .hardwareCapabilityCeilingViolation(let field):
+          ("capability_ceiling_violation", "Catalog hardware profile violated ceiling (\(field)).")
+        case .operationMismatch:
+          ("operation_mismatch", "Authorized catalog operation does not match request.")
+        case .engineVersionMismatch:
+          ("engine_version_mismatch", "Request engine version does not match catalog.")
+        case .artifactDigestMismatch(let role):
+          ("artifact_digest_mismatch", "Verified \(role) digest does not match catalog.")
+        case .artifactSizeMismatch(let role):
+          ("artifact_size_mismatch", "Verified \(role) size does not match catalog.")
+        case .identityMismatch(let field):
+          ("identity_mismatch", "Handoff identity field \(field) does not match catalog.")
+        case .planDigestMismatch:
+          ("plan_digest_mismatch", "Reconstructed plan digest does not match request.")
+        case .bindingDigestMismatch:
+          ("binding_digest_mismatch", "Reconstructed candidate binding digest does not match.")
+        case .liveGeometryUnavailable:
+          ("live_geometry_unavailable", "Live disk geometry could not be observed.")
+        case .liveDeviceMismatch:
+          ("live_device_mismatch", "Live Mac hardware identity does not match plan.")
+        case .liveStoreMismatch:
+          ("live_store_mismatch", "Live system disk does not match plan.")
+        case .liveLayoutDigestMismatch:
+          ("live_layout_digest_mismatch", "Live disk layout changed after planning.")
+        case .liveCandidateUnavailable:
+          ("live_candidate_unavailable", "Approved install candidate is no longer available.")
+        case .liveExtentMismatch:
+          ("live_extent_mismatch", "Approved disk extent no longer fits live geometry.")
+        }
+      return TypedHelperErrorPayload(
+        category: .catalogAuthentication,
+        code: code,
+        diskUnchanged: true,
+        summary: summary
+      )
+    }
+
+    private static func fromHardenedImportError(
+      _ error: HardenedPayloadImportError
+    ) -> TypedHelperErrorPayload {
+      switch error {
+      case .insufficientDiskSpace(let role):
+        return TypedHelperErrorPayload(
+          category: .insufficientDiskSpace,
+          code: "enospc_\(role)",
+          diskUnchanged: true,
+          summary: "Not enough free space to import \(role)."
+        )
+      case .hardlinkedSource(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "hardlinked_source",
+          diskUnchanged: true,
+          summary: "Rejected hardlinked source artifact for \(role)."
+        )
+      case .nonRegularSource(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "non_regular_source",
+          diskUnchanged: true,
+          summary: "Rejected non-regular source descriptor for \(role)."
+        )
+      case .sizeMismatch(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "size_mismatch",
+          diskUnchanged: true,
+          summary: "Imported \(role) size did not match expected size."
+        )
+      case .digestMismatch(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "digest_mismatch",
+          diskUnchanged: true,
+          summary: "Imported \(role) SHA-256 digest did not match expected digest."
+        )
+      case .xattrSanitizationFailed(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "xattr_sanitization_failed",
+          diskUnchanged: true,
+          summary: "Failed to strip extended attributes on imported \(role)."
+        )
+      case .aclSanitizationFailed(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "acl_sanitization_failed",
+          diskUnchanged: true,
+          summary: "Failed to strip ACLs on imported \(role)."
+        )
+      case .flagSanitizationFailed(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "flag_sanitization_failed",
+          diskUnchanged: true,
+          summary: "Failed to clear BSD flags on imported \(role)."
+        )
+      default:
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "import_failed",
+          diskUnchanged: true,
+          summary: "Hardened artifact import failed."
+        )
+      }
+    }
+
+    private static func fromHandoffImportError(
+      _ error: EngineHandoffImportError
+    ) -> TypedHelperErrorPayload {
+      switch error {
+      case .insufficientDiskSpace(let role):
+        return TypedHelperErrorPayload(
+          category: .insufficientDiskSpace,
+          code: "enospc_\(role)",
+          diskUnchanged: true,
+          summary: "Not enough free space to import \(role)."
+        )
+      case .digestMismatch(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "digest_mismatch",
+          diskUnchanged: true,
+          summary: "Imported \(role) digest did not match handoff manifest."
+        )
+      case .sizeMismatch(let role):
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "size_mismatch",
+          diskUnchanged: true,
+          summary: "Imported \(role) size did not match handoff manifest."
+        )
+      case .bindingMismatch:
+        return TypedHelperErrorPayload(
+          category: .invalidRequest,
+          code: "binding_mismatch",
+          diskUnchanged: true,
+          summary: "Handoff manifest, request, and identity bindings did not match."
+        )
+      default:
+        return TypedHelperErrorPayload(
+          category: .payloadImport,
+          code: "handoff_import_failed",
+          diskUnchanged: true,
+          summary: "Handoff package import failed safety verification."
+        )
+      }
+    }
+
+    private static func fromHelperError(
+      _ error: ClosedEngineHelperError
+    ) -> TypedHelperErrorPayload {
+      switch error {
+      case .busy:
+        return TypedHelperErrorPayload(
+          category: .helperBusy,
+          code: "busy",
+          diskUnchanged: true,
+          summary: "Another privileged helper job is already running."
+        )
+      case .retiring:
+        return TypedHelperErrorPayload(
+          category: .helperRetiring,
+          code: "retiring",
+          diskUnchanged: true,
+          summary: "The helper is retiring after removal."
+        )
+      case .beingReplaced:
+        return TypedHelperErrorPayload(
+          category: .helperBeingReplaced,
+          code: "being_replaced",
+          diskUnchanged: true,
+          summary: "The helper is held for replacement by another build."
+        )
+      case .invalidMachineOwnerCredentials:
+        return TypedHelperErrorPayload(
+          category: .credentialsRejected,
+          code: "invalid_credentials",
+          diskUnchanged: true,
+          summary: "Machine owner credentials were rejected."
+        )
+      case .earlierRemovalUnfinished:
+        return TypedHelperErrorPayload(
+          category: .earlierRemovalBlocked,
+          code: "earlier_removal_unfinished",
+          diskUnchanged: true,
+          summary: "An earlier removal record did not finish."
+        )
+      case .earlierInstallRecordUncleared:
+        return TypedHelperErrorPayload(
+          category: .earlierRemovalBlocked,
+          code: "earlier_install_record_uncleared",
+          diskUnchanged: true,
+          summary: "Earlier installation journals could not be retired."
+        )
+      case .bootSessionUnavailable:
+        return TypedHelperErrorPayload(
+          category: .bootSessionUnavailable,
+          code: "boot_session_unavailable",
+          diskUnchanged: true,
+          summary: "Current boot session UUID could not be recorded."
+        )
+      case .invalidOperation:
+        return TypedHelperErrorPayload(
+          category: .invalidRequest,
+          code: "invalid_operation",
+          diskUnchanged: true,
+          summary: "Invalid helper operation."
+        )
+      default:
+        return TypedHelperErrorPayload(
+          category: .internalFailure,
+          code: "helper_rejected",
+          diskUnchanged: false,
+          summary: "Helper rejected the request."
+        )
+      }
+    }
+  }
+
+  /// Strictly advisory, versioned (`schemaVersion: 1`) progress event emitted
+  /// over XPC from the privileged helper to connected or reconnected clients.
+  ///
+  /// Durable root-owned execution journals remain the sole crash-recovery and
+  /// completion source of truth.
+  public struct TypedHelperProgressEvent: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+    public static let maximumEncodedBytes = 262_144
+    public static let maximumHelperPhaseCharacters = 64
+
+    public enum Kind: String, Codable, Equatable, Sendable {
+      case helperPhase = "helper_phase"
+      case journalAppend = "journal_append"
+      case journalReset = "journal_reset"
+      case reconnectedReplay = "reconnected_replay"
+      case errorNotice = "error_notice"
+    }
+
+    public let schemaVersion: Int
+    public let eventSequence: UInt64
+    public let bindingDigest: String?
+    public let kind: Kind
+    public let helperPhase: String?
+    public let journalLines: Data?
+    public let journalOffsetBytes: UInt64?
+    public let error: TypedHelperErrorPayload?
+    /// Always `true`: typed XPC progress is strictly advisory.
+    public let advisory: Bool
+
+    public init(
+      schemaVersion: Int = TypedHelperProgressEvent.currentSchemaVersion,
+      eventSequence: UInt64,
+      bindingDigest: String?,
+      kind: Kind,
+      helperPhase: String? = nil,
+      journalLines: Data? = nil,
+      journalOffsetBytes: UInt64? = nil,
+      error: TypedHelperErrorPayload? = nil,
+      advisory: Bool = true
+    ) {
+      self.schemaVersion = schemaVersion
+      self.eventSequence = eventSequence
+      self.bindingDigest = bindingDigest
+      self.kind = kind
+      self.helperPhase = helperPhase
+      self.journalLines = journalLines
+      self.journalOffsetBytes = journalOffsetBytes
+      self.error = error
+      self.advisory = advisory
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case schemaVersion = "schema_version"
+      case eventSequence = "event_sequence"
+      case bindingDigest = "binding_digest"
+      case kind
+      case helperPhase = "helper_phase"
+      case journalLines = "journal_lines"
+      case journalOffsetBytes = "journal_offset_bytes"
+      case error
+      case advisory
+    }
+  }
+
+  /// Reply returned when an app attaches/reconnects to an active or completed
+  /// durable journal for a given `bindingDigest`.
+  public struct TypedHelperAttachReply: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+    public static let maximumInlineReplayBytes = 1_048_576
+    public static let maximumEncodedBytes = 2_097_152
+
+    public let schemaVersion: Int
+    public let bindingDigest: String
+    public let isActive: Bool
+    public let hasDurableJournal: Bool
+    public let journalOffsetBytes: UInt64
+    public let currentHelperPhase: String?
+    /// Complete newline-terminated NDJSON snapshot from offset 0 when the
+    /// durable journal fits within `maximumInlineReplayBytes`, ensuring
+    /// deterministic replay delivery over XPC even when `isActive == false`.
+    public let replayedJournalLines: Data?
+    public let advisory: Bool
+
+    public init(
+      schemaVersion: Int = TypedHelperAttachReply.currentSchemaVersion,
+      bindingDigest: String,
+      isActive: Bool,
+      hasDurableJournal: Bool,
+      journalOffsetBytes: UInt64,
+      currentHelperPhase: String?,
+      replayedJournalLines: Data? = nil,
+      advisory: Bool = true
+    ) {
+      self.schemaVersion = schemaVersion
+      self.bindingDigest = bindingDigest
+      self.isActive = isActive
+      self.hasDurableJournal = hasDurableJournal
+      self.journalOffsetBytes = journalOffsetBytes
+      self.currentHelperPhase = currentHelperPhase
+      self.replayedJournalLines = replayedJournalLines
+      self.advisory = advisory
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case schemaVersion = "schema_version"
+      case bindingDigest = "binding_digest"
+      case isActive = "is_active"
+      case hasDurableJournal = "has_durable_journal"
+      case journalOffsetBytes = "journal_offset_bytes"
+      case currentHelperPhase = "current_helper_phase"
+      case replayedJournalLines = "replayed_journal_lines"
+      case advisory
+    }
+  }
+
+  public enum TypedHelperProgressCodecError: Error, Equatable, Sendable {
+    case oversizedPayload
+    case invalidPayload
+    case unsupportedSchema(Int)
+    case nonAdvisoryEvent
+    case invalidField(String)
+  }
+
+  public enum TypedHelperProgressCodec {
+    public static func encode(_ event: TypedHelperProgressEvent) throws -> Data {
+      guard event.schemaVersion == TypedHelperProgressEvent.currentSchemaVersion else {
+        throw TypedHelperProgressCodecError.unsupportedSchema(event.schemaVersion)
+      }
+      guard event.advisory else {
+        throw TypedHelperProgressCodecError.nonAdvisoryEvent
+      }
+      try validate(event)
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+      let data = try encoder.encode(event)
+      guard data.count <= TypedHelperProgressEvent.maximumEncodedBytes else {
+        throw TypedHelperProgressCodecError.oversizedPayload
+      }
+      return data
+    }
+
+    public static func decodeEvent(_ data: Data) throws -> TypedHelperProgressEvent {
+      guard !data.isEmpty, data.count <= TypedHelperProgressEvent.maximumEncodedBytes else {
+        throw TypedHelperProgressCodecError.oversizedPayload
+      }
+      let event: TypedHelperProgressEvent
+      do {
+        event = try JSONDecoder().decode(TypedHelperProgressEvent.self, from: data)
+      } catch {
+        throw TypedHelperProgressCodecError.invalidPayload
+      }
+      guard event.schemaVersion == TypedHelperProgressEvent.currentSchemaVersion else {
+        throw TypedHelperProgressCodecError.unsupportedSchema(event.schemaVersion)
+      }
+      guard event.advisory else {
+        throw TypedHelperProgressCodecError.nonAdvisoryEvent
+      }
+      try validate(event)
+      return event
+    }
+
+    public static func encodeError(_ payload: TypedHelperErrorPayload) throws -> Data {
+      guard payload.schemaVersion == TypedHelperErrorPayload.currentSchemaVersion else {
+        throw TypedHelperProgressCodecError.unsupportedSchema(payload.schemaVersion)
+      }
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+      let data = try encoder.encode(payload)
+      guard data.count <= TypedHelperErrorPayload.maximumEncodedBytes else {
+        throw TypedHelperProgressCodecError.oversizedPayload
+      }
+      return data
+    }
+
+    public static func decodeError(_ data: Data) throws -> TypedHelperErrorPayload {
+      guard !data.isEmpty, data.count <= TypedHelperErrorPayload.maximumEncodedBytes else {
+        throw TypedHelperProgressCodecError.oversizedPayload
+      }
+      let raw: TypedHelperErrorPayload
+      do {
+        raw = try JSONDecoder().decode(TypedHelperErrorPayload.self, from: data)
+      } catch {
+        throw TypedHelperProgressCodecError.invalidPayload
+      }
+      guard raw.schemaVersion == TypedHelperErrorPayload.currentSchemaVersion else {
+        throw TypedHelperProgressCodecError.unsupportedSchema(raw.schemaVersion)
+      }
+      // Re-sanitize on decode so untrusted wire data can never inject control characters.
+      return TypedHelperErrorPayload(
+        schemaVersion: raw.schemaVersion,
+        category: raw.category,
+        code: raw.code,
+        diskUnchanged: raw.diskUnchanged,
+        exitStatus: raw.exitStatus,
+        engineReasonRawValue: raw.engineReasonRawValue,
+        summary: raw.summary
+      )
+    }
+
+    public static func encodeAttachReply(_ reply: TypedHelperAttachReply) throws -> Data {
+      guard reply.schemaVersion == TypedHelperAttachReply.currentSchemaVersion,
+        reply.advisory,
+        SHA256Digest(rawValue: reply.bindingDigest) != nil
+      else {
+        throw TypedHelperProgressCodecError.invalidPayload
+      }
+      if let replayed = reply.replayedJournalLines, !replayed.isEmpty {
+        guard replayed.count <= TypedHelperAttachReply.maximumInlineReplayBytes,
+          replayed.last == 0x0A
+        else {
+          throw TypedHelperProgressCodecError.invalidField("replayed_journal_lines")
+        }
+      }
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+      let encoded = try encoder.encode(reply)
+      guard encoded.count <= TypedHelperAttachReply.maximumEncodedBytes else {
+        throw TypedHelperProgressCodecError.oversizedPayload
+      }
+      return encoded
+    }
+
+    public static func decodeAttachReply(_ data: Data) throws -> TypedHelperAttachReply {
+      guard !data.isEmpty, data.count <= TypedHelperAttachReply.maximumEncodedBytes else {
+        throw TypedHelperProgressCodecError.oversizedPayload
+      }
+      let reply: TypedHelperAttachReply
+      do {
+        reply = try JSONDecoder().decode(TypedHelperAttachReply.self, from: data)
+      } catch {
+        throw TypedHelperProgressCodecError.invalidPayload
+      }
+      guard reply.schemaVersion == TypedHelperAttachReply.currentSchemaVersion else {
+        throw TypedHelperProgressCodecError.unsupportedSchema(reply.schemaVersion)
+      }
+      guard reply.advisory else {
+        throw TypedHelperProgressCodecError.nonAdvisoryEvent
+      }
+      guard SHA256Digest(rawValue: reply.bindingDigest) != nil else {
+        throw TypedHelperProgressCodecError.invalidField("binding_digest")
+      }
+      if let replayed = reply.replayedJournalLines, !replayed.isEmpty {
+        guard replayed.count <= TypedHelperAttachReply.maximumInlineReplayBytes,
+          replayed.last == 0x0A
+        else {
+          throw TypedHelperProgressCodecError.invalidField("replayed_journal_lines")
+        }
+      }
+      return reply
+    }
+
+    private static func validate(_ event: TypedHelperProgressEvent) throws {
+      guard event.eventSequence > 0 else {
+        throw TypedHelperProgressCodecError.invalidField("event_sequence")
+      }
+      if let bindingDigest = event.bindingDigest {
+        guard SHA256Digest(rawValue: bindingDigest) != nil else {
+          throw TypedHelperProgressCodecError.invalidField("binding_digest")
+        }
+      }
+      if let phase = event.helperPhase {
+        guard !phase.isEmpty,
+          phase.utf8.count <= TypedHelperProgressEvent.maximumHelperPhaseCharacters,
+          phase.utf8.allSatisfy({ byte in
+            (byte >= 48 && byte <= 57)
+              || (byte >= 65 && byte <= 90)
+              || (byte >= 97 && byte <= 122)
+              || byte == 95 || byte == 45
+          })
+        else {
+          throw TypedHelperProgressCodecError.invalidField("helper_phase")
+        }
+      }
+      if let lines = event.journalLines, !lines.isEmpty {
+        guard lines.last == 0x0A else {
+          throw TypedHelperProgressCodecError.invalidField("journal_lines")
+        }
+      }
+    }
+  }
+
+  /// Extended advisory progress client protocol. Inherits from
+  /// `ClosedEngineProgressClient` so older apps exporting only
+  /// `engineJournalDidAppend(_:)` remain 100% compatible.
+  @objc public protocol ClosedEngineTypedProgressClient: ClosedEngineProgressClient {
+    /// Fire-and-forget JSON-encoded `TypedHelperProgressEvent` (`schemaVersion: 1`).
+    @objc optional func helperDidEmitTypedProgress(_ encodedEvent: Data)
+  }
+
+  public protocol TypedHelperProgressSink: Sendable {
+    func didEmitTypedProgress(_ event: TypedHelperProgressEvent)
+  }
+
+  public final class XPCTypedProgressSink: TypedHelperProgressSink, @unchecked Sendable {
+    private let client: any ClosedEngineTypedProgressClient
+
+    public init(client: any ClosedEngineTypedProgressClient) {
+      self.client = client
+    }
+
+    public func didEmitTypedProgress(_ event: TypedHelperProgressEvent) {
+      guard let encoded = try? TypedHelperProgressCodec.encode(event) else {
+        return
+      }
+      client.helperDidEmitTypedProgress?(encoded)
+    }
+  }
+
+  /// App-side exported XPC object forwarding both legacy raw NDJSON chunks and
+  /// typed `schemaVersion: 1` advisory progress events.
+  ///
+  /// When `deferLiveDelivery` is true (used during `attachProgress`), live XPC
+  /// callbacks are buffered until `deliverInlineReplayAndRelease(reply:)` emits
+  /// the inline durable journal snapshot first, guaranteeing strict ordering
+  /// with zero duplicate or dropped lines.
+  public final class TypedEngineProgressClientRelay: NSObject,
+    ClosedEngineTypedProgressClient, @unchecked Sendable
+  {
+    private let lock = NSLock()
+    private let journalHandler: (@Sendable (Data) -> Void)?
+    private let typedHandler: (@Sendable (TypedHelperProgressEvent) -> Void)?
+    private var deferringLiveDelivery: Bool
+    private var bufferedJournalChunks = [Data]()
+    private var bufferedTypedEvents = [TypedHelperProgressEvent]()
+
+    public init(
+      journalHandler: (@Sendable (Data) -> Void)? = nil,
+      typedHandler: (@Sendable (TypedHelperProgressEvent) -> Void)? = nil,
+      deferLiveDelivery: Bool = false
+    ) {
+      self.journalHandler = journalHandler
+      self.typedHandler = typedHandler
+      self.deferringLiveDelivery = deferLiveDelivery
+    }
+
+    public func engineJournalDidAppend(_ completeLines: Data) {
+      let deliverNow = lock.withLock { () -> Bool in
+        if deferringLiveDelivery {
+          if bufferedJournalChunks.count < 256 {
+            bufferedJournalChunks.append(completeLines)
+          }
+          return false
+        }
+        return true
+      }
+      if deliverNow {
+        journalHandler?(completeLines)
+      }
+    }
+
+    public func helperDidEmitTypedProgress(_ encodedEvent: Data) {
+      guard let event = try? TypedHelperProgressCodec.decodeEvent(encodedEvent) else {
+        return
+      }
+      let deliverNow = lock.withLock { () -> Bool in
+        if deferringLiveDelivery {
+          if bufferedTypedEvents.count < 256 {
+            bufferedTypedEvents.append(event)
+          }
+          return false
+        }
+        return true
+      }
+      if deliverNow {
+        typedHandler?(event)
+      }
+    }
+
+    /// Emits any inline durable journal replay embedded in `reply`, then
+    /// flushes buffered live notifications and switches to direct delivery.
+    func deliverInlineReplayAndRelease(reply: TypedHelperAttachReply) {
+      if let replayed = reply.replayedJournalLines, !replayed.isEmpty {
+        let chunks = TypedHelperProgressHub.splitLineBounded(
+          replayed,
+          maxBytes: TypedHelperProgressHub.maximumReplayChunkBytes
+        )
+        var runningOffset: UInt64 = 0
+        var replaySequence: UInt64 = 1
+        for chunk in chunks {
+          runningOffset += UInt64(chunk.count)
+          let event = TypedHelperProgressEvent(
+            eventSequence: replaySequence,
+            bindingDigest: reply.bindingDigest,
+            kind: .reconnectedReplay,
+            helperPhase: reply.currentHelperPhase,
+            journalLines: chunk,
+            journalOffsetBytes: runningOffset,
+            advisory: true
+          )
+          replaySequence += 1
+          journalHandler?(chunk)
+          typedHandler?(event)
+        }
+      }
+
+      let (pendingRaw, pendingEvents) = lock.withLock {
+        () -> ([Data], [TypedHelperProgressEvent]) in
+        deferringLiveDelivery = false
+        let raw = bufferedJournalChunks
+        let events = bufferedTypedEvents
+        bufferedJournalChunks.removeAll()
+        bufferedTypedEvents.removeAll()
+        return (raw, events)
+      }
+      for chunk in pendingRaw {
+        journalHandler?(chunk)
+      }
+      for event in pendingEvents {
+        if event.kind == .journalAppend,
+          let offset = event.journalOffsetBytes,
+          offset <= reply.journalOffsetBytes
+        {
+          continue
+        }
+        typedHandler?(event)
+      }
+    }
+  }
+
+  /// Coordinates advisory typed + raw journal streaming across active runs and
+  /// reconnected clients while keeping durable root-owned journals authoritative.
+  ///
+  /// All sink invocations run outside the internal lock so a slow or
+  /// disconnected XPC peer can never block or fail the privileged run.
+  final class TypedHelperProgressHub: @unchecked Sendable {
+    /// Bounded raw chunk size per replay event so base64 JSON stays comfortably
+    /// within `TypedHelperProgressEvent.maximumEncodedBytes` (256 KiB).
+    static let maximumReplayChunkBytes = 131_072
+
+    private enum PendingDelivery {
+      case typedEvent(TypedHelperProgressEvent)
+      case journalChunk(
+        chunk: Data,
+        startOffset: UInt64,
+        endOffset: UInt64,
+        isReset: Bool,
+        event: TypedHelperProgressEvent
+      )
+    }
+
+    private struct Subscriber {
+      let id: UUID
+      let bindingFilter: String?
+      let typedSink: (any TypedHelperProgressSink)?
+      let journalSink: (any EngineJournalProgressSink)?
+      var isReplaying: Bool
+      var deliveredJournalOffsetBytes: UInt64
+      var pendingDeliveries: [PendingDelivery]
+    }
+
+    private struct ResolvedDelivery {
+      let typedSink: (any TypedHelperProgressSink)?
+      let typedEvent: TypedHelperProgressEvent?
+      let rawSink: (any EngineJournalProgressSink)?
+      let rawChunk: Data?
+    }
+
+    private let lock = NSLock()
+    private var activeRunID: UUID?
+    private var activeBindingDigest: String?
+    private var currentHelperPhase: String?
+    private var activeJournalOffsetBytes: UInt64 = 0
+    private var nextEventSequence: UInt64 = 1
+    private var subscribers = [UUID: Subscriber]()
+
+    func beginRun(
+      bindingDigest: String?,
+      submitterTypedSink: (any TypedHelperProgressSink)?,
+      submitterJournalSink: (any EngineJournalProgressSink)?
+    ) -> (runID: UUID, subscriberID: UUID?) {
+      lock.withLock {
+        let runID = UUID()
+        activeRunID = runID
+        activeBindingDigest = bindingDigest
+        currentHelperPhase = nil
+        activeJournalOffsetBytes = 0
+        var subscriberID: UUID?
+        if submitterTypedSink != nil || submitterJournalSink != nil {
+          let id = UUID()
+          subscribers[id] = Subscriber(
+            id: id,
+            bindingFilter: nil,
+            typedSink: submitterTypedSink,
+            journalSink: submitterJournalSink,
+            isReplaying: false,
+            deliveredJournalOffsetBytes: 0,
+            pendingDeliveries: []
+          )
+          subscriberID = id
+        }
+        return (runID, subscriberID)
+      }
+    }
+
+    func setActiveBindingDigest(_ bindingDigest: String) {
+      lock.withLock {
+        activeBindingDigest = bindingDigest
+      }
+    }
+
+    func endRun(runID: UUID, submitterSubscriberID: UUID?) {
+      lock.withLock {
+        if let submitterSubscriberID {
+          subscribers.removeValue(forKey: submitterSubscriberID)
+        }
+        if activeRunID == runID {
+          activeRunID = nil
+          activeBindingDigest = nil
+          currentHelperPhase = nil
+          activeJournalOffsetBytes = 0
+        }
+      }
+    }
+
+    func detachSubscriber(_ id: UUID) {
+      lock.withLock {
+        _ = subscribers.removeValue(forKey: id)
+      }
+    }
+
+    func emitHelperPhase(_ phase: String, bindingDigest: String? = nil) {
+      let (event, targets) = lock.withLock {
+        () -> (TypedHelperProgressEvent, [any TypedHelperProgressSink]) in
+        currentHelperPhase = phase
+        let effectiveBinding = bindingDigest ?? activeBindingDigest
+        let sequence = allocateSequenceLocked()
+        let event = TypedHelperProgressEvent(
+          eventSequence: sequence,
+          bindingDigest: effectiveBinding,
+          kind: .helperPhase,
+          helperPhase: phase,
+          journalOffsetBytes: activeJournalOffsetBytes,
+          advisory: true
+        )
+        return (event, collectTypedTargetsLocked(for: event, bindingDigest: effectiveBinding))
+      }
+      for sink in targets {
+        sink.didEmitTypedProgress(event)
+      }
+    }
+
+    func emitError(_ error: any Error, bindingDigest: String? = nil) {
+      let payload = TypedHelperErrorPayload.from(error)
+      let (event, targets) = lock.withLock {
+        () -> (TypedHelperProgressEvent, [any TypedHelperProgressSink]) in
+        let effectiveBinding = bindingDigest ?? activeBindingDigest
+        let sequence = allocateSequenceLocked()
+        let event = TypedHelperProgressEvent(
+          eventSequence: sequence,
+          bindingDigest: effectiveBinding,
+          kind: .errorNotice,
+          helperPhase: currentHelperPhase,
+          journalOffsetBytes: activeJournalOffsetBytes,
+          error: payload,
+          advisory: true
+        )
+        return (event, collectTypedTargetsLocked(for: event, bindingDigest: effectiveBinding))
+      }
+      for sink in targets {
+        sink.didEmitTypedProgress(event)
+      }
+    }
+
+    func emitJournalChunk(_ completeLines: Data, isReset: Bool, offsetBytes: UInt64) {
+      let chunks = Self.splitLineBounded(completeLines, maxBytes: Self.maximumReplayChunkBytes)
+      guard !chunks.isEmpty else { return }
+
+      var deliveries = [ResolvedDelivery]()
+
+      lock.withLock {
+        let effectiveBinding = activeBindingDigest
+        let startOffset: UInt64 =
+          offsetBytes >= UInt64(completeLines.count)
+          ? offsetBytes - UInt64(completeLines.count)
+          : 0
+        var runningOffset = startOffset
+        for (index, chunk) in chunks.enumerated() {
+          let chunkStart = runningOffset
+          let chunkEnd = runningOffset + UInt64(chunk.count)
+          runningOffset = chunkEnd
+          activeJournalOffsetBytes = chunkEnd
+          let chunkIsReset = isReset && index == 0
+          let sequence = allocateSequenceLocked()
+          let kind: TypedHelperProgressEvent.Kind = chunkIsReset ? .journalReset : .journalAppend
+          let event = TypedHelperProgressEvent(
+            eventSequence: sequence,
+            bindingDigest: effectiveBinding,
+            kind: kind,
+            helperPhase: currentHelperPhase,
+            journalLines: chunk,
+            journalOffsetBytes: chunkEnd,
+            advisory: true
+          )
+          for (id, var sub) in subscribers {
+            if let filter = sub.bindingFilter, filter != effectiveBinding {
+              continue
+            }
+            if sub.isReplaying {
+              if sub.pendingDeliveries.count < 128 {
+                sub.pendingDeliveries.append(
+                  .journalChunk(
+                    chunk: chunk,
+                    startOffset: chunkStart,
+                    endOffset: chunkEnd,
+                    isReset: chunkIsReset,
+                    event: event
+                  )
+                )
+                subscribers[id] = sub
+              }
+              continue
+            }
+            guard
+              let sliced = Self.sliceForSubscriber(
+                chunk: chunk,
+                startOffset: chunkStart,
+                endOffset: chunkEnd,
+                isReset: chunkIsReset,
+                deliveredOffset: sub.deliveredJournalOffsetBytes
+              )
+            else {
+              continue
+            }
+            sub.deliveredJournalOffsetBytes = sliced.newDeliveredOffset
+            subscribers[id] = sub
+            let subscriberEvent: TypedHelperProgressEvent
+            if sliced.data.count == chunk.count {
+              subscriberEvent = event
+            } else {
+              subscriberEvent = TypedHelperProgressEvent(
+                eventSequence: event.eventSequence,
+                bindingDigest: event.bindingDigest,
+                kind: event.kind,
+                helperPhase: event.helperPhase,
+                journalLines: sliced.data,
+                journalOffsetBytes: chunkEnd,
+                advisory: true
+              )
+            }
+            deliveries.append(
+              ResolvedDelivery(
+                typedSink: sub.typedSink,
+                typedEvent: sub.typedSink == nil ? nil : subscriberEvent,
+                rawSink: sub.journalSink,
+                rawChunk: sub.journalSink == nil ? nil : sliced.data
+              )
+            )
+          }
+        }
+      }
+
+      for delivery in deliveries {
+        if let rawSink = delivery.rawSink, let rawChunk = delivery.rawChunk {
+          rawSink.journalDidAppend(rawChunk)
+        }
+        if let typedSink = delivery.typedSink, let typedEvent = delivery.typedEvent {
+          typedSink.didEmitTypedProgress(typedEvent)
+        }
+      }
+    }
+
+    /// Replays the durable root-owned journal from offset 0 for a reconnecting
+    /// client, and attaches it to live events if `bindingDigest` is currently
+    /// running.
+    ///
+    /// When `embedReplayInReply` is true and the durable journal fits within
+    /// `TypedHelperAttachReply.maximumInlineReplayBytes`, the snapshot rides
+    /// directly inside the returned `TypedHelperAttachReply` so XPC clients
+    /// receive deterministic replay even when `isActive == false`.
+    func attach(
+      bindingDigest: String,
+      workingDirectory: URL,
+      expectedOwner: uid_t,
+      typedSink: (any TypedHelperProgressSink)?,
+      journalSink: (any EngineJournalProgressSink)?,
+      embedReplayInReply: Bool = false
+    ) throws -> (reply: TypedHelperAttachReply, subscriberID: UUID?) {
+      guard SHA256Digest(rawValue: bindingDigest) != nil else {
+        throw ClosedEngineHelperError.invalidOperation
+      }
+
+      // Register under lock with `isReplaying = true` if this binding is active
+      // so any live events emitted while we read disk are buffered in order.
+      let (isActive, phase, subscriberID) = lock.withLock {
+        () -> (Bool, String?, UUID?) in
+        let active = activeRunID != nil && activeBindingDigest == bindingDigest
+        guard active, typedSink != nil || journalSink != nil else {
+          return (active, active ? currentHelperPhase : nil, nil)
+        }
+        let id = UUID()
+        subscribers[id] = Subscriber(
+          id: id,
+          bindingFilter: bindingDigest,
+          typedSink: typedSink,
+          journalSink: journalSink,
+          isReplaying: true,
+          deliveredJournalOffsetBytes: 0,
+          pendingDeliveries: []
+        )
+        return (true, currentHelperPhase, id)
+      }
+
+      let snapshot = Self.readDurableJournalSnapshot(
+        bindingDigest: bindingDigest,
+        workingDirectory: workingDirectory,
+        expectedOwner: expectedOwner
+      )
+      let snapshotOffset = UInt64(snapshot?.count ?? 0)
+      let inlineReplay: Data?
+      if embedReplayInReply,
+        let snapshot,
+        !snapshot.isEmpty,
+        snapshot.count <= TypedHelperAttachReply.maximumInlineReplayBytes
+      {
+        inlineReplay = snapshot
+      } else {
+        inlineReplay = nil
+      }
+
+      if inlineReplay == nil, let snapshot, !snapshot.isEmpty {
+        let chunks = Self.splitLineBounded(snapshot, maxBytes: Self.maximumReplayChunkBytes)
+        var runningOffset: UInt64 = 0
+        for chunk in chunks {
+          runningOffset += UInt64(chunk.count)
+          let sequence = lock.withLock { allocateSequenceLocked() }
+          let replayEvent = TypedHelperProgressEvent(
+            eventSequence: sequence,
+            bindingDigest: bindingDigest,
+            kind: .reconnectedReplay,
+            helperPhase: phase,
+            journalLines: chunk,
+            journalOffsetBytes: runningOffset,
+            advisory: true
+          )
+          journalSink?.journalDidAppend(chunk)
+          typedSink?.didEmitTypedProgress(replayEvent)
+        }
+      }
+
+      if let subscriberID {
+        let drained = lock.withLock { () -> [ResolvedDelivery] in
+          guard var sub = subscribers[subscriberID] else {
+            return []
+          }
+          sub.isReplaying = false
+          sub.deliveredJournalOffsetBytes = snapshotOffset
+          var resolved = [ResolvedDelivery]()
+          for item in sub.pendingDeliveries {
+            switch item {
+            case .typedEvent(let event):
+              if let sink = sub.typedSink {
+                resolved.append(
+                  ResolvedDelivery(
+                    typedSink: sink,
+                    typedEvent: event,
+                    rawSink: nil,
+                    rawChunk: nil
+                  )
+                )
+              }
+            case .journalChunk(let chunk, let startOffset, let endOffset, let isReset, let event):
+              guard
+                let sliced = Self.sliceForSubscriber(
+                  chunk: chunk,
+                  startOffset: startOffset,
+                  endOffset: endOffset,
+                  isReset: isReset,
+                  deliveredOffset: sub.deliveredJournalOffsetBytes
+                )
+              else {
+                continue
+              }
+              sub.deliveredJournalOffsetBytes = sliced.newDeliveredOffset
+              let subscriberEvent: TypedHelperProgressEvent
+              if sliced.data.count == chunk.count {
+                subscriberEvent = event
+              } else {
+                subscriberEvent = TypedHelperProgressEvent(
+                  eventSequence: event.eventSequence,
+                  bindingDigest: event.bindingDigest,
+                  kind: event.kind,
+                  helperPhase: event.helperPhase,
+                  journalLines: sliced.data,
+                  journalOffsetBytes: endOffset,
+                  advisory: true
+                )
+              }
+              resolved.append(
+                ResolvedDelivery(
+                  typedSink: sub.typedSink,
+                  typedEvent: sub.typedSink == nil ? nil : subscriberEvent,
+                  rawSink: sub.journalSink,
+                  rawChunk: sub.journalSink == nil ? nil : sliced.data
+                )
+              )
+            }
+          }
+          sub.pendingDeliveries.removeAll()
+          subscribers[subscriberID] = sub
+          return resolved
+        }
+        for delivery in drained {
+          if let rawSink = delivery.rawSink, let rawChunk = delivery.rawChunk {
+            rawSink.journalDidAppend(rawChunk)
+          }
+          if let typedSink = delivery.typedSink, let typedEvent = delivery.typedEvent {
+            typedSink.didEmitTypedProgress(typedEvent)
+          }
+        }
+      }
+
+      let reply = TypedHelperAttachReply(
+        bindingDigest: bindingDigest,
+        isActive: isActive,
+        hasDurableJournal: snapshot != nil,
+        journalOffsetBytes: snapshotOffset,
+        currentHelperPhase: phase,
+        replayedJournalLines: inlineReplay,
+        advisory: true
+      )
+      return (reply, subscriberID)
+    }
+
+    // MARK: Private lock helpers
+
+    private static func sliceForSubscriber(
+      chunk: Data,
+      startOffset: UInt64,
+      endOffset: UInt64,
+      isReset: Bool,
+      deliveredOffset: UInt64
+    ) -> (data: Data, newDeliveredOffset: UInt64)? {
+      if isReset {
+        return (chunk, endOffset)
+      }
+      if endOffset <= deliveredOffset {
+        return nil
+      }
+      if startOffset < deliveredOffset {
+        let skip = Int(deliveredOffset - startOffset)
+        guard skip < chunk.count else { return nil }
+        let trimmed = Data(chunk.dropFirst(skip))
+        guard !trimmed.isEmpty else { return nil }
+        return (trimmed, endOffset)
+      }
+      return (chunk, endOffset)
+    }
+
+    private func allocateSequenceLocked() -> UInt64 {
+      let current = nextEventSequence
+      nextEventSequence &+= 1
+      if nextEventSequence == 0 { nextEventSequence = 1 }
+      return current
+    }
+
+    private func collectTypedTargetsLocked(
+      for event: TypedHelperProgressEvent,
+      bindingDigest: String?
+    ) -> [any TypedHelperProgressSink] {
+      var targets = [any TypedHelperProgressSink]()
+      for (id, var sub) in subscribers {
+        if let filter = sub.bindingFilter, filter != bindingDigest {
+          continue
+        }
+        if sub.isReplaying {
+          if sub.pendingDeliveries.count < 128 {
+            sub.pendingDeliveries.append(.typedEvent(event))
+            subscribers[id] = sub
+          }
+          continue
+        }
+        if let sink = sub.typedSink {
+          targets.append(sink)
+        }
+      }
+      return targets
+    }
+
+    static func readDurableJournalSnapshot(
+      bindingDigest: String,
+      workingDirectory: URL,
+      expectedOwner: uid_t
+    ) -> Data? {
+      guard
+        let journalURL = EngineJournalLocator.journalURL(
+          workingDirectory: workingDirectory,
+          bindingDigest: bindingDigest
+        )
+      else {
+        return nil
+      }
+      let workFD = Darwin.open(
+        workingDirectory.path,
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+      )
+      guard workFD >= 0 else { return nil }
+      defer { Darwin.close(workFD) }
+      var workStat = stat()
+      guard fstat(workFD, &workStat) == 0,
+        (workStat.st_mode & S_IFMT) == S_IFDIR,
+        workStat.st_mode & 0o077 == 0,
+        workStat.st_uid == expectedOwner
+      else {
+        return nil
+      }
+
+      let journalsDirName = journalURL.deletingLastPathComponent().lastPathComponent
+      let journalsFD = openat(
+        workFD,
+        journalsDirName,
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+      )
+      guard journalsFD >= 0 else { return nil }
+      defer { Darwin.close(journalsFD) }
+      var journalsStat = stat()
+      guard fstat(journalsFD, &journalsStat) == 0,
+        (journalsStat.st_mode & S_IFMT) == S_IFDIR,
+        journalsStat.st_mode & 0o077 == 0,
+        journalsStat.st_uid == expectedOwner
+      else {
+        return nil
+      }
+
+      let fd = openat(
+        journalsFD,
+        journalURL.lastPathComponent,
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
+      )
+      guard fd >= 0 else { return nil }
+      defer { Darwin.close(fd) }
+
+      var status = stat()
+      guard fstat(fd, &status) == 0,
+        (status.st_mode & S_IFMT) == S_IFREG,
+        status.st_mode & 0o077 == 0,
+        status.st_uid == expectedOwner,
+        status.st_nlink == 1,
+        status.st_size >= 0,
+        status.st_size <= PinnedAsahiEngineExecutor.maximumTranscriptBytes
+      else {
+        return nil
+      }
+      if status.st_size == 0 {
+        return Data()
+      }
+      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+      guard let data = try? handle.read(upToCount: Int(status.st_size)),
+        !data.isEmpty
+      else {
+        return nil
+      }
+      guard let lastNewline = data.lastIndex(of: 0x0A) else {
+        return Data()
+      }
+      return Data(data[data.startIndex...lastNewline])
+    }
+
+    static func splitLineBounded(_ lines: Data, maxBytes: Int) -> [Data] {
+      guard !lines.isEmpty else { return [] }
+      let limit = max(1, maxBytes)
+      var result = [Data]()
+      var remaining = lines[...]
+      while !remaining.isEmpty {
+        if remaining.count <= limit {
+          result.append(Data(remaining))
+          break
+        }
+        let window = remaining.prefix(limit)
+        if let boundary = window.lastIndex(of: 0x0A) {
+          result.append(Data(remaining[remaining.startIndex...boundary]))
+          remaining = remaining[remaining.index(after: boundary)...]
+        } else if let nextBoundary = remaining.firstIndex(of: 0x0A) {
+          result.append(Data(remaining[remaining.startIndex...nextBoundary]))
+          remaining = remaining[remaining.index(after: nextBoundary)...]
+        } else {
+          result.append(Data(remaining))
+          break
+        }
+      }
+      return result
+    }
+  }
+
+  /// Adapts the unchanged `EngineJournalTailer` (including its 4->3 rollback /
+  /// atomic replace / truncation detection) into `TypedHelperProgressHub`
+  /// without disturbing raw NDJSON forwarding.
+  final class TypedHelperProgressJournalBridge: EngineJournalProgressSink,
+    @unchecked Sendable
+  {
+    private let lock = NSLock()
+    private let hub: TypedHelperProgressHub
+    private var hasEmittedLines = false
+    private var currentOffsetBytes: UInt64 = 0
+
+    init(hub: TypedHelperProgressHub) {
+      self.hub = hub
+    }
+
+    func journalDidAppend(_ completeLines: Data) {
+      guard !completeLines.isEmpty else { return }
+      let (isReset, updatedOffset) = lock.withLock { () -> (Bool, UInt64) in
+        let replayFromSequenceOne =
+          hasEmittedLines && Self.startsWithSequenceOne(completeLines)
+        if replayFromSequenceOne {
+          currentOffsetBytes = UInt64(completeLines.count)
+        } else {
+          currentOffsetBytes += UInt64(completeLines.count)
+        }
+        hasEmittedLines = true
+        return (replayFromSequenceOne, currentOffsetBytes)
+      }
+      hub.emitJournalChunk(completeLines, isReset: isReset, offsetBytes: updatedOffset)
+    }
+
+    static func startsWithSequenceOne(_ chunk: Data) -> Bool {
+      let firstLine: Data
+      if let newline = chunk.firstIndex(of: 0x0A) {
+        firstLine = Data(chunk[chunk.startIndex..<newline])
+      } else {
+        firstLine = chunk
+      }
+      guard !firstLine.isEmpty,
+        let object = try? JSONSerialization.jsonObject(with: firstLine) as? [String: Any],
+        let sequence = object["sequence"] as? Int
+      else {
+        return false
+      }
+      return sequence == 1
+    }
+  }
+#endif

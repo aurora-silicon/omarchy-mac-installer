@@ -1,0 +1,1022 @@
+#if os(macOS)
+  import CryptoKit
+  import Darwin
+  import Foundation
+  import XCTest
+
+  @testable import OmarchyAppleInstallerTrustCore
+
+  final class HelperCatalogAuthenticatorTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_788_000_000)
+
+    func testCompiledProductionTrustRootMatchesRepositoryTrustRootAndReleaseDescriptor() throws {
+      let releaseDir = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Release", isDirectory: true)
+      let repoPublicKey = try Data(
+        contentsOf: releaseDir.appendingPathComponent("trust-root.ed25519.pub"))
+      let repoDescriptor = try Data(
+        contentsOf: releaseDir.appendingPathComponent("release.json"))
+      let config = try InstallerReleaseConfigurationLoader().load(
+        descriptor: repoDescriptor,
+        trustRootPublicKey: repoPublicKey
+      )
+
+      let compiled = try HelperCatalogAuthenticator.compiledProductionTrustRoot()
+      XCTAssertEqual(compiled.rawRepresentation, repoPublicKey)
+      XCTAssertEqual(compiled.fingerprint, config.trustRoot.fingerprint)
+    }
+
+    func testFirstRunUpgradeFromV242InitializesRootStoreAtomicallyAndRejectsRollbackAndReuse()
+      throws
+    {
+      let fixture = try makeFixture(sequence: 40, channel: "stable")
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      // Upgrade from v2.4.2: workingDirectory exists (0700) with no accepted-catalogs yet.
+      let storeDir = fixture.workingDirectory.appendingPathComponent(
+        HelperCatalogAuthenticator.rootStoreDirectoryName,
+        isDirectory: true
+      )
+      XCTAssertFalse(FileManager.default.fileExists(atPath: storeDir.path))
+
+      let authenticator = fixture.makeAuthenticator()
+      let first = try authenticator.authenticate(
+        envelope: fixture.envelope,
+        request: fixture.request,
+        identity: fixture.identity,
+        verifiedArtifacts: fixture.verifiedArtifacts,
+        operation: .install
+      )
+
+      XCTAssertEqual(first.rootStoreTransition, .initializedFirstRun(sequence: 40))
+      XCTAssertEqual(first.storeChannelKey, "stable")
+      XCTAssertEqual(first.reconstructedPlanDigest, fixture.request.planDigest)
+      XCTAssertEqual(first.reconstructedBindingDigest, fixture.identity.bindingDigest)
+      XCTAssertFalse(first.allowsCustomBootArguments)
+
+      // Root store directory (0700) and state file (0600) now exist durably.
+      var dirStat = stat()
+      XCTAssertEqual(lstat(storeDir.path, &dirStat), 0)
+      XCTAssertEqual(dirStat.st_mode & 0o777, 0o700)
+      let stateFile = storeDir.appendingPathComponent(
+        AcceptedCatalogIdentityStore.fileName(for: .stable)
+      )
+      var fileStat = stat()
+      XCTAssertEqual(lstat(stateFile.path, &fileStat), 0)
+      XCTAssertEqual(fileStat.st_mode & 0o777, 0o600)
+
+      // Re-submitting identical seq 40 succeeds with .unchanged.
+      let repeatRun = try authenticator.authenticate(
+        envelope: fixture.envelope,
+        request: fixture.request,
+        identity: fixture.identity,
+        verifiedArtifacts: fixture.verifiedArtifacts,
+        operation: .install
+      )
+      XCTAssertEqual(repeatRun.rootStoreTransition, .unchanged(sequence: 40))
+
+      // Advancing to seq 41 succeeds with .advanced(from: 40, to: 41).
+      let seq41 = try fixture.rebuilt(sequence: 41)
+      let advanced = try authenticator.authenticate(
+        envelope: seq41.envelope,
+        request: seq41.request,
+        identity: seq41.identity,
+        verifiedArtifacts: seq41.verifiedArtifacts,
+        operation: .install
+      )
+      XCTAssertEqual(advanced.rootStoreTransition, .advanced(from: 40, to: 41))
+
+      // Replaying seq 40 is now refused as rollback even if app-side store was wiped.
+      XCTAssertThrowsError(
+        try authenticator.authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? HelperCatalogAuthError,
+          .catalogRollback(stored: 41, candidate: 40)
+        )
+      }
+
+      // Submitting a different signed payload at seq 41 is refused as sequence reuse.
+      let seq41Reused = try fixture.rebuilt(sequence: 41, evidenceRevision: "evidence-different")
+      XCTAssertThrowsError(
+        try authenticator.authenticate(
+          envelope: seq41Reused.envelope,
+          request: seq41Reused.request,
+          identity: seq41Reused.identity,
+          verifiedArtifacts: seq41Reused.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .catalogSequenceReuse(41))
+      }
+
+      // Independent channel isolation: rc seq 5 initializes independently from stable 41.
+      let rcSeq5 = try fixture.rebuilt(sequence: 5, channel: "rc")
+      let rcResult = try authenticator.authenticate(
+        envelope: rcSeq5.envelope,
+        request: rcSeq5.request,
+        identity: rcSeq5.identity,
+        verifiedArtifacts: rcSeq5.verifiedArtifacts,
+        operation: .install
+      )
+      XCTAssertEqual(rcResult.rootStoreTransition, .initializedFirstRun(sequence: 5))
+      XCTAssertEqual(rcResult.storeChannelKey, "rc")
+    }
+
+    func testTamperedCatalogSignatureAndWrongTrustRootAreRejectedWithoutCreatingRootStore() throws {
+      let fixture = try makeFixture(sequence: 40, channel: "stable")
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      // 1. Flip 1 byte in catalog payload.
+      var tamperedPayload = fixture.envelope.catalogPayload
+      tamperedPayload[0] ^= 0x01
+      let tamperedEnvelope = HelperCatalogEnvelope(
+        catalogPayload: tamperedPayload,
+        catalogSignature: fixture.envelope.catalogSignature,
+        expectedChannel: fixture.envelope.expectedChannel,
+        isSealedCatalog: false,
+        installerVersion: "2.5.0",
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator().authenticate(
+          envelope: tamperedEnvelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .invalidCatalogSignature)
+      }
+
+      // 2. Authenticate with a different compiled trust root.
+      let otherKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+      let otherTrustRoot = try AppOwnedTrustRoot(
+        rawRepresentation: otherKey,
+        expectedFingerprint: SHA256Digest(hashing: otherKey).rawValue
+      )
+      let wrongKeyAuth = fixture.makeAuthenticator(trustRoot: otherTrustRoot)
+      XCTAssertThrowsError(
+        try wrongKeyAuth.authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .invalidCatalogSignature)
+      }
+
+      // Neither failed verification initialized any root acceptance file.
+      let storeFile = fixture.workingDirectory
+        .appendingPathComponent(HelperCatalogAuthenticator.rootStoreDirectoryName)
+        .appendingPathComponent(AcceptedCatalogIdentityStore.fileName(for: .stable))
+      XCTAssertFalse(FileManager.default.fileExists(atPath: storeFile.path))
+    }
+
+    func testChannelMismatchAndChannelStrippingRollbackBypassAreRefused() throws {
+      let fixture = try makeFixture(sequence: 41, channel: "stable")
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let authenticator = fixture.makeAuthenticator(allowSealedCatalog: true)
+      _ = try authenticator.authenticate(
+        envelope: fixture.envelope,
+        request: fixture.request,
+        identity: fixture.identity,
+        verifiedArtifacts: fixture.verifiedArtifacts,
+        operation: .install
+      )
+
+      // 1. Mismatched expectedChannel ("rc" vs signed "stable").
+      let mismatched = HelperCatalogEnvelope(
+        catalogPayload: fixture.envelope.catalogPayload,
+        catalogSignature: fixture.envelope.catalogSignature,
+        expectedChannel: "rc",
+        isSealedCatalog: false,
+        installerVersion: "2.5.0",
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertThrowsError(
+        try authenticator.authenticate(
+          envelope: mismatched,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? HelperCatalogAuthError,
+          .channelMismatch(expected: "rc", found: "stable")
+        )
+      }
+
+      // 2. Compromised app omits expectedChannel & sets isSealedCatalog: true on
+      //    an older signed "stable" catalog (seq 40) to dodge stable's seq 41 floor.
+      let olderStable = try fixture.rebuilt(sequence: 40, channel: "stable")
+      let strippedEnvelope = HelperCatalogEnvelope(
+        catalogPayload: olderStable.envelope.catalogPayload,
+        catalogSignature: olderStable.envelope.catalogSignature,
+        expectedChannel: nil,
+        isSealedCatalog: true,
+        installerVersion: "2.5.0",
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertThrowsError(
+        try authenticator.authenticate(
+          envelope: strippedEnvelope,
+          request: olderStable.request,
+          identity: olderStable.identity,
+          verifiedArtifacts: olderStable.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? HelperCatalogAuthError,
+          .catalogRollback(stored: 41, candidate: 40)
+        )
+      }
+    }
+
+    func testTamperedBindingPlanDigestIdentityAndArtifactDigestsAreRefused() throws {
+      let fixture = try makeFixture(sequence: 40, channel: "stable")
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let authenticator = fixture.makeAuthenticator()
+
+      // 1. Tampered planDigest.
+      let badPlanRequest = HelperExecutionRequest(
+        operation: fixture.request.operation,
+        planDigest: String(repeating: "f", count: 64),
+        deviceIdentifier: fixture.request.deviceIdentifier,
+        storeIdentifier: fixture.request.storeIdentifier,
+        layoutDigest: fixture.request.layoutDigest,
+        candidateKind: fixture.request.candidateKind,
+        sourceIdentifier: fixture.request.sourceIdentifier,
+        offsetBytes: fixture.request.offsetBytes,
+        lengthBytes: fixture.request.lengthBytes,
+        engineVersion: fixture.request.engineVersion,
+        requiredHumanSteps: fixture.request.requiredHumanSteps
+      )
+      XCTAssertThrowsError(
+        try authenticator.authenticate(
+          envelope: fixture.envelope,
+          request: badPlanRequest,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .planDigestMismatch)
+      }
+
+      // 2. Tampered bindingDigest.
+      let badBindingIdentity = HelperExecutionIdentity(
+        bindingDigest: "sha256:" + String(repeating: "e", count: 64),
+        trustRootFingerprint: fixture.identity.trustRootFingerprint,
+        catalogSequence: fixture.identity.catalogSequence,
+        catalogPayloadDigest: fixture.identity.catalogPayloadDigest,
+        planDigest: fixture.identity.planDigest,
+        engineDigest: fixture.identity.engineDigest,
+        metadataDigest: fixture.identity.metadataDigest,
+        payloadDigest: fixture.identity.payloadDigest
+      )
+      XCTAssertThrowsError(
+        try authenticator.authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: badBindingIdentity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .bindingDigestMismatch)
+      }
+
+      // 3. Tampered verified payload digest.
+      let tamperedArtifacts = VerifiedImportedArtifacts(
+        engine: fixture.verifiedArtifacts.engine,
+        metadata: fixture.verifiedArtifacts.metadata,
+        payload: VerifiedImportedArtifact(
+          role: "payload",
+          fileName: fixture.verifiedArtifacts.payload.fileName,
+          digest: "sha256:" + String(repeating: "1", count: 64),
+          sizeBytes: fixture.verifiedArtifacts.payload.sizeBytes
+        )
+      )
+      XCTAssertThrowsError(
+        try authenticator.authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: tamperedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .artifactDigestMismatch("payload"))
+      }
+
+      // 4. Tampered verified engine size.
+      let wrongSizeArtifacts = VerifiedImportedArtifacts(
+        engine: VerifiedImportedArtifact(
+          role: "engine",
+          fileName: fixture.verifiedArtifacts.engine.fileName,
+          digest: fixture.verifiedArtifacts.engine.digest,
+          sizeBytes: fixture.verifiedArtifacts.engine.sizeBytes + 1
+        ),
+        metadata: fixture.verifiedArtifacts.metadata,
+        payload: fixture.verifiedArtifacts.payload
+      )
+      XCTAssertThrowsError(
+        try authenticator.authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: wrongSizeArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .artifactSizeMismatch("engine"))
+      }
+    }
+
+    func testLiveGeometryDriftAndResumeDeviceVerification() throws {
+      let fixture = try makeFixture(sequence: 40, channel: "stable")
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      // 1. Live device mismatch.
+      let wrongDevice = StubGeometryObserver(
+        geometry: ObservedLiveGeometry(
+          deviceIdentifier: "apple,j416s",
+          systemStoreIdentifier: fixture.liveGeometry.systemStoreIdentifier,
+          layoutDigest: fixture.liveGeometry.layoutDigest,
+          candidates: fixture.liveGeometry.candidates
+        )
+      )
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator(geometryObserver: wrongDevice).authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? HelperCatalogAuthError,
+          .liveDeviceMismatch(expected: "apple,j314s", observed: "apple,j416s")
+        )
+      }
+
+      // 2. Live layout digest mismatch (disk changed after planning).
+      let shiftedCandidate = ValidatedEngineCandidate(
+        kind: "free",
+        sourceIdentifier: "disk0s3",
+        offsetBytes: 447_750_000_000,
+        lengthBytes: 90_000_000_000,
+        minimumInstallBytes: 67_501_226_240,
+        minimumContainerBytes: 0
+      )
+      let shiftedProvisional = ObservedLiveGeometry(
+        deviceIdentifier: "apple,j314s",
+        systemStoreIdentifier: "disk0",
+        layoutDigest: "",
+        candidates: [shiftedCandidate]
+      )
+      let drifted = StubGeometryObserver(
+        geometry: ObservedLiveGeometry(
+          deviceIdentifier: "apple,j314s",
+          systemStoreIdentifier: "disk0",
+          layoutDigest: shiftedProvisional.computedLayoutDigest,
+          candidates: [shiftedCandidate]
+        )
+      )
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator(geometryObserver: drifted).authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .liveLayoutDigestMismatch)
+      }
+
+      // 3a. retryRecoveryAuthorization WITHOUT a root-owned committed mutation
+      //     journal on disk must NOT bypass full live geometry verification.
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator(geometryObserver: drifted).authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .retryRecoveryAuthorization
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .liveLayoutDigestMismatch)
+      }
+
+      // 3b. Once a root-owned committed journal exists for this bindingDigest,
+      //     retryRecoveryAuthorization verifies live device+store even after
+      //     the disk layout changed.
+      let journalURL = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: fixture.workingDirectory,
+          bindingDigest: fixture.identity.bindingDigest
+        )
+      )
+      try FileManager.default.createDirectory(
+        at: journalURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let committedJournal = Data(
+        """
+        {"schema_version":1,"sequence":1,"type":"inspection"}
+        {"schema_version":1,"sequence":4,"type":"checkpoint","payload":{"stage":"awaiting_recovery"}}
+
+        """.utf8
+      )
+      try committedJournal.write(to: journalURL, options: .withoutOverwriting)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600],
+        ofItemAtPath: journalURL.path
+      )
+
+      let retryResult = try fixture.makeAuthenticator(geometryObserver: drifted).authenticate(
+        envelope: fixture.envelope,
+        request: fixture.request,
+        identity: fixture.identity,
+        verifiedArtifacts: fixture.verifiedArtifacts,
+        operation: .retryRecoveryAuthorization
+      )
+      XCTAssertEqual(retryResult.reconstructedBindingDigest, fixture.identity.bindingDigest)
+
+      // 4. Unprivileged app cannot toggle isSealedCatalog=true when allowSealedCatalog=false.
+      let sealedFlagEnvelope = HelperCatalogEnvelope(
+        catalogPayload: fixture.envelope.catalogPayload,
+        catalogSignature: fixture.envelope.catalogSignature,
+        expectedChannel: fixture.envelope.expectedChannel,
+        isSealedCatalog: true,
+        installerVersion: fixture.envelope.installerVersion,
+        installerVersionPolicy: fixture.envelope.installerVersionPolicy
+      )
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator(allowSealedCatalog: false).authenticate(
+          envelope: sealedFlagEnvelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .sealedCatalogNotAllowed)
+      }
+    }
+
+    func testCompiledHardwareCapabilityCeilingIsEnforcedAndSchema5NeverWidensCapabilities() throws {
+      // 1. Admitted non-j700 board with Schema-5 hardwareProfiles: allowsCustomBootArguments == false.
+      let j314 = try makeFixture(
+        sequence: 40,
+        channel: "stable",
+        deviceIdentifier: "apple,j314s",
+        includeHardwareProfiles: true
+      )
+      defer { try? FileManager.default.removeItem(at: j314.root) }
+      let j314Result = try j314.makeAuthenticator().authenticate(
+        envelope: j314.envelope,
+        request: j314.request,
+        identity: j314.identity,
+        verifiedArtifacts: j314.verifiedArtifacts,
+        operation: .install
+      )
+      XCTAssertNotNil(j314Result.resolvedHardwareProfile)
+      XCTAssertFalse(j314Result.allowsCustomBootArguments)
+      XCTAssertFalse(j314Result.resolvedHardwareProfile?.allowsCustomBootArguments ?? true)
+
+      // 2. Admitted apple,j700 board: compiled ceiling permits custom boot args.
+      let j700 = try makeFixture(
+        sequence: 40,
+        channel: "stable",
+        deviceIdentifier: "apple,j700",
+        includeHardwareProfiles: true
+      )
+      defer { try? FileManager.default.removeItem(at: j700.root) }
+      let j700Result = try j700.makeAuthenticator().authenticate(
+        envelope: j700.envelope,
+        request: j700.request,
+        identity: j700.identity,
+        verifiedArtifacts: j700.verifiedArtifacts,
+        operation: .install
+      )
+      XCTAssertTrue(j700Result.allowsCustomBootArguments)
+
+      // 3. Forbidden privilege key in Schema-5 catalog fails closed.
+      let forbidden = try makeFixture(
+        sequence: 40,
+        channel: "stable",
+        deviceIdentifier: "apple,j314s",
+        includeHardwareProfiles: true,
+        extraModelJSON: #","allowCustomBootArguments":true"#
+      )
+      defer { try? FileManager.default.removeItem(at: forbidden.root) }
+      XCTAssertThrowsError(
+        try forbidden.makeAuthenticator().authenticate(
+          envelope: forbidden.envelope,
+          request: forbidden.request,
+          identity: forbidden.identity,
+          verifiedArtifacts: forbidden.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        guard case .hardwareCapabilityCeilingViolation = error as? HelperCatalogAuthError else {
+          return XCTFail("Expected hardwareCapabilityCeilingViolation, got \(error)")
+        }
+      }
+
+      // 4. Board present only in hardwareProfiles.boards (not in models) is refused.
+      let unlistedRequest = HelperExecutionRequest(
+        operation: j314.request.operation,
+        planDigest: j314.request.planDigest,
+        deviceIdentifier: "apple,j999",
+        storeIdentifier: j314.request.storeIdentifier,
+        layoutDigest: j314.request.layoutDigest,
+        candidateKind: j314.request.candidateKind,
+        sourceIdentifier: j314.request.sourceIdentifier,
+        offsetBytes: j314.request.offsetBytes,
+        lengthBytes: j314.request.lengthBytes,
+        engineVersion: j314.request.engineVersion,
+        requiredHumanSteps: j314.request.requiredHumanSteps
+      )
+      XCTAssertThrowsError(
+        try j314.makeAuthenticator().authenticate(
+          envelope: j314.envelope,
+          request: unlistedRequest,
+          identity: j314.identity,
+          verifiedArtifacts: j314.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .unsupportedDevice("apple,j999"))
+      }
+    }
+
+    func testInstallerMinimumVersionAndPerBoardRatchetAreEnforcedFailClosed() throws {
+      let fixture = try makeFixture(
+        sequence: 40,
+        channel: "stable",
+        topLevelMinVersion: "2.5.0",
+        perBoardMinVersion: "2.6.0",
+        latestVersion: "2.7.0"
+      )
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      // Helper at 2.5.0 passes top-level 2.5.0 but fails per-board 2.6.0 even if app claims 2.7.0.
+      let spoofedAppEnvelope = HelperCatalogEnvelope(
+        catalogPayload: fixture.envelope.catalogPayload,
+        catalogSignature: fixture.envelope.catalogSignature,
+        expectedChannel: fixture.envelope.expectedChannel,
+        isSealedCatalog: false,
+        installerVersion: "2.7.0",
+        installerVersionPolicy: .skipWhenUnknown
+      )
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator(
+          helperInstallerVersion: InstallerVersion(major: 2, minor: 5, patch: 0),
+          installerVersionPolicy: .failClosed
+        ).authenticate(
+          envelope: spoofedAppEnvelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? HelperCatalogAuthError,
+          .installerOutdated(current: "2.5.0", minimum: "2.6.0")
+        )
+      }
+
+      // Missing helper version under .failClosed cannot be relaxed by app's .skipWhenUnknown.
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator(
+          helperInstallerVersion: nil,
+          installerVersionPolicy: .failClosed
+        ).authenticate(
+          envelope: spoofedAppEnvelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .installerVersionUnavailable)
+      }
+    }
+
+    func testSchema3RepairOperationBindsRepairManifestAndRejectsStrayManifestOnInstall() throws {
+      let repairFixture = try makeFixture(sequence: 40, channel: nil, repair: true)
+      defer { try? FileManager.default.removeItem(at: repairFixture.root) }
+
+      let repairResult = try repairFixture.makeAuthenticator(allowSealedCatalog: true)
+        .authenticate(
+          envelope: repairFixture.envelope,
+          request: repairFixture.request,
+          identity: repairFixture.identity,
+          verifiedArtifacts: repairFixture.verifiedArtifacts,
+          operation: .install
+        )
+      XCTAssertEqual(repairResult.pinnedInstaller.operation, "repair-installed-system")
+      XCTAssertEqual(
+        repairResult.pinnedInstaller.repairManifestDigest,
+        repairFixture.verifiedArtifacts.repairManifest?.digest
+      )
+
+      // Tampering repair manifest digest fails closed.
+      let badRepairArtifacts = VerifiedImportedArtifacts(
+        engine: repairFixture.verifiedArtifacts.engine,
+        metadata: repairFixture.verifiedArtifacts.metadata,
+        payload: repairFixture.verifiedArtifacts.payload,
+        repairManifest: VerifiedImportedArtifact(
+          role: "repair-manifest",
+          fileName: "repair.json",
+          digest: "sha256:" + String(repeating: "7", count: 64),
+          sizeBytes: repairFixture.verifiedArtifacts.repairManifest!.sizeBytes
+        )
+      )
+      XCTAssertThrowsError(
+        try repairFixture.makeAuthenticator(allowSealedCatalog: true).authenticate(
+          envelope: repairFixture.envelope,
+          request: repairFixture.request,
+          identity: repairFixture.identity,
+          verifiedArtifacts: badRepairArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .artifactDigestMismatch("repair-manifest"))
+      }
+    }
+
+    func testSymlinkedRootAcceptanceStoreDirectoryFailsClosed() throws {
+      let fixture = try makeFixture(sequence: 40, channel: "stable")
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let external = fixture.root.appendingPathComponent("external-store", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: external,
+        withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let storeLink = fixture.workingDirectory.appendingPathComponent(
+        HelperCatalogAuthenticator.rootStoreDirectoryName
+      )
+      try FileManager.default.createSymbolicLink(at: storeLink, withDestinationURL: external)
+
+      XCTAssertThrowsError(
+        try fixture.makeAuthenticator().authenticate(
+          envelope: fixture.envelope,
+          request: fixture.request,
+          identity: fixture.identity,
+          verifiedArtifacts: fixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .unsafeRootAcceptanceStore)
+      }
+    }
+
+    // MARK: Fixture builder
+
+    private struct AuthFixture {
+      let root: URL
+      let workingDirectory: URL
+      let privateKey: Curve25519.Signing.PrivateKey
+      let trustRoot: AppOwnedTrustRoot
+      let now: Date
+      let deviceIdentifier: String
+      let repair: Bool
+      let envelope: HelperCatalogEnvelope
+      let request: HelperExecutionRequest
+      let identity: HelperExecutionIdentity
+      let verifiedArtifacts: VerifiedImportedArtifacts
+      let liveGeometry: ObservedLiveGeometry
+
+      func makeAuthenticator(
+        trustRoot: AppOwnedTrustRoot? = nil,
+        helperInstallerVersion: InstallerVersion? = InstallerVersion(major: 2, minor: 6, patch: 0),
+        installerVersionPolicy: InstallerVersionPolicy = .failClosed,
+        allowSealedCatalog: Bool = false,
+        geometryObserver: (any LiveGeometryObserving)? = nil
+      ) -> HelperCatalogAuthenticator {
+        HelperCatalogAuthenticator(
+          trustRoot: trustRoot ?? self.trustRoot,
+          workingDirectory: workingDirectory,
+          expectedOwner: geteuid(),
+          helperInstallerVersion: helperInstallerVersion,
+          installerVersionPolicy: installerVersionPolicy,
+          allowSealedCatalog: allowSealedCatalog,
+          now: { [now] in now },
+          liveGeometryObserver: geometryObserver ?? StubGeometryObserver(geometry: liveGeometry)
+        )
+      }
+
+      func rebuilt(
+        sequence: UInt64,
+        channel: String? = "stable",
+        evidenceRevision: String = "evidence-1"
+      ) throws -> AuthFixture {
+        try HelperCatalogAuthenticatorTests.buildFixture(
+          root: root,
+          workingDirectory: workingDirectory,
+          privateKey: privateKey,
+          now: now,
+          sequence: sequence,
+          channel: channel,
+          deviceIdentifier: deviceIdentifier,
+          repair: repair,
+          includeHardwareProfiles: true,
+          extraModelJSON: "",
+          topLevelMinVersion: "2.5.0",
+          perBoardMinVersion: nil,
+          latestVersion: "2.7.0",
+          evidenceRevision: evidenceRevision
+        )
+      }
+    }
+
+    private func makeFixture(
+      sequence: UInt64,
+      channel: String?,
+      deviceIdentifier: String = "apple,j314s",
+      repair: Bool = false,
+      includeHardwareProfiles: Bool = false,
+      extraModelJSON: String = "",
+      topLevelMinVersion: String = "2.5.0",
+      perBoardMinVersion: String? = nil,
+      latestVersion: String = "2.7.0"
+    ) throws -> AuthFixture {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-helper-auth-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      let workingDirectory = root.appendingPathComponent("helper-work", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: workingDirectory,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      return try Self.buildFixture(
+        root: root,
+        workingDirectory: workingDirectory,
+        privateKey: Curve25519.Signing.PrivateKey(),
+        now: now,
+        sequence: sequence,
+        channel: channel,
+        deviceIdentifier: deviceIdentifier,
+        repair: repair,
+        includeHardwareProfiles: includeHardwareProfiles,
+        extraModelJSON: extraModelJSON,
+        topLevelMinVersion: topLevelMinVersion,
+        perBoardMinVersion: perBoardMinVersion,
+        latestVersion: latestVersion,
+        evidenceRevision: "evidence-1"
+      )
+    }
+
+    private static func buildFixture(
+      root: URL,
+      workingDirectory: URL,
+      privateKey: Curve25519.Signing.PrivateKey,
+      now: Date,
+      sequence: UInt64,
+      channel: String?,
+      deviceIdentifier: String,
+      repair: Bool,
+      includeHardwareProfiles: Bool,
+      extraModelJSON: String,
+      topLevelMinVersion: String,
+      perBoardMinVersion: String?,
+      latestVersion: String,
+      evidenceRevision: String
+    ) throws -> AuthFixture {
+      let engineData = Data("engine-payload".utf8)
+      let metadataData = Data(#"{"os_list":[]}"#.utf8)
+      let payloadData = Data("os-payload-bytes".utf8)
+      let repairData = Data(#"{"operation":"repair-installed-system"}"#.utf8)
+
+      let engineDigest = SHA256Digest(hashing: engineData).rawValue
+      let metadataDigest = SHA256Digest(hashing: metadataData).rawValue
+      let payloadDigest = SHA256Digest(hashing: payloadData).rawValue
+      let repairDigest = SHA256Digest(hashing: repairData).rawValue
+
+      let verifiedArtifacts = VerifiedImportedArtifacts(
+        engine: VerifiedImportedArtifact(
+          role: "engine",
+          fileName: "engine.tar.gz",
+          digest: engineDigest,
+          sizeBytes: UInt64(engineData.count)
+        ),
+        metadata: VerifiedImportedArtifact(
+          role: "metadata",
+          fileName: "installer_data.json",
+          digest: metadataDigest,
+          sizeBytes: UInt64(metadataData.count)
+        ),
+        payload: VerifiedImportedArtifact(
+          role: "payload",
+          fileName: "omarchy.zip",
+          digest: payloadDigest,
+          sizeBytes: UInt64(payloadData.count)
+        ),
+        repairManifest: repair
+          ? VerifiedImportedArtifact(
+            role: "repair-manifest",
+            fileName: "repair.json",
+            digest: repairDigest,
+            sizeBytes: UInt64(repairData.count)
+          ) : nil
+      )
+
+      let issued = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3_600))
+      let expires = ISO8601DateFormatter().string(from: now.addingTimeInterval(86_400))
+      let schemaVersion = repair ? 3 : 5
+      let channelField = channel.map { #""channel":"\#($0)","# } ?? ""
+      let expiresField = repair ? #""expiresAt":"\#(expires)","# : ""
+      let installerBlock =
+        repair
+        ? ""
+        : """
+        "installer":{"minimumVersion":"\(topLevelMinVersion)","latestVersion":"\(latestVersion)","downloadURL":"https://downloads.example.com/Omarchy-Installer.zip"},
+        """
+      let perBoardField = perBoardMinVersion.map { #","minimumInstallerVersion":"\#($0)""# } ?? ""
+      let operationField = repair ? #","operation":"repair-installed-system""# : ""
+      let repairFields =
+        repair
+        ? """
+        ,"repairManifestDigest":"\(repairDigest)","repairManifestArtifact":{"sourceURL":"https://downloads.example.com/repair.json","fileName":"repair.json","sizeBytes":\(repairData.count)}
+        """
+        : ""
+      let hardwareProfilesBlock =
+        (includeHardwareProfiles && !repair)
+        ? """
+        "hardwareProfiles":{"chips":{"0x6000":{"minMacOSVersion":"13.5"}},"boards":{"\(deviceIdentifier)":{"displayName":"Test Mac","chipIdentifier":"0x6000","minMacOSVersion":"13.5","cameraDaemons":["appleh13camerad"],"ispSetfiles":[]},"apple,j999":{"displayName":"Unlisted Board","chipIdentifier":"0x6000","minMacOSVersion":"15.0","cameraDaemons":[],"ispSetfiles":[]}},"ipsws":[{"version":"13.5","minMacOSVersion":"13.5","minIBootVersion":"iBoot-8422.141.2","minSFRVersion":"22.6.82,0","expertOnly":false,"url":"https://updates.cdn-apple.com/2023SummerFCS/fullrestores/test.ipsw"}]},
+        """
+        : ""
+
+      let engineVersion = "v0.9.0-omarchy.29"
+      let catalogJSON = """
+        {"schemaVersion":\(schemaVersion),\(channelField)"sequence":\(sequence),"issuedAt":"\(issued)",\(expiresField)\(installerBlock)\(hardwareProfilesBlock)"models":[{"deviceIdentifier":"\(deviceIdentifier)","status":"enabled"\(operationField),"asahiInstallerTag":"v0.9.0","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"\(engineVersion)","engineDigest":"\(engineDigest)","metadataDigest":"\(metadataDigest)","payloadDigest":"\(payloadDigest)"\(repairFields)\(perBoardField)\(extraModelJSON),"evidenceRevision":"\(evidenceRevision)","engineArtifact":{"sourceURL":"https://downloads.example.com/engine.tar.gz","fileName":"engine.tar.gz","sizeBytes":\(engineData.count)},"metadataArtifact":{"sourceURL":"https://downloads.example.com/installer_data.json","fileName":"installer_data.json","sizeBytes":\(metadataData.count)},"payloadArtifact":{"sourceURL":"https://downloads.example.com/omarchy.zip","fileName":"omarchy.zip","sizeBytes":\(payloadData.count)}}]}
+        """
+      let catalogPayload = Data(catalogJSON.utf8)
+      let catalogSignature = try privateKey.signature(for: catalogPayload)
+      let publicKey = privateKey.publicKey.rawRepresentation
+      let trustRoot = try AppOwnedTrustRoot(
+        rawRepresentation: publicKey,
+        expectedFingerprint: SHA256Digest(hashing: publicKey).rawValue
+      )
+      let catalogIdentity = try AcceptedCatalogIdentity(
+        sequence: sequence,
+        payloadDigest: SHA256Digest(hashing: catalogPayload).rawValue
+      )
+
+      let candidateKind = repair ? "repair" : "free"
+      let identityDigest = repair ? "sha256:" + String(repeating: "9", count: 64) : nil
+      let offsetBytes: UInt64 = 447_750_000_000
+      let lengthBytes: UInt64 = 107_374_182_400
+      let candidate = ValidatedEngineCandidate(
+        kind: candidateKind,
+        sourceIdentifier: "disk0s3",
+        offsetBytes: offsetBytes,
+        lengthBytes: lengthBytes,
+        minimumInstallBytes: repair ? lengthBytes : 67_501_226_240,
+        minimumContainerBytes: 0,
+        identityDigest: identityDigest
+      )
+      let provisionalGeometry = ObservedLiveGeometry(
+        deviceIdentifier: deviceIdentifier,
+        systemStoreIdentifier: "disk0",
+        layoutDigest: "",
+        candidates: [candidate]
+      )
+      let layoutDigest = provisionalGeometry.computedLayoutDigest
+      let liveGeometry = ObservedLiveGeometry(
+        deviceIdentifier: deviceIdentifier,
+        systemStoreIdentifier: "disk0",
+        layoutDigest: layoutDigest,
+        candidates: [candidate]
+      )
+
+      let requiredSteps =
+        repair
+        ? ["authenticateMachineOwner"]
+        : ["enterOneTrueRecovery", "authenticateMachineOwner"]
+      let planDigest = HelperCatalogAuthenticator.reconstructPlanDigest(
+        deviceIdentifier: deviceIdentifier,
+        storeIdentifier: "disk0",
+        layoutDigest: layoutDigest,
+        candidateKind: candidateKind,
+        sourceIdentifier: "disk0s3",
+        offsetBytes: offsetBytes,
+        lengthBytes: lengthBytes,
+        engineVersion: engineVersion,
+        engineDigest: engineDigest,
+        metadataDigest: metadataDigest,
+        payloadDigest: payloadDigest,
+        repairManifestDigest: repair ? repairDigest : nil,
+        requiredHumanSteps: requiredSteps
+      )
+      let bindingDigest = HelperCatalogAuthenticator.reconstructBindingDigest(
+        trustRootFingerprint: trustRoot.fingerprint,
+        catalogIdentity: catalogIdentity,
+        planDigest: planDigest,
+        deviceIdentifier: deviceIdentifier,
+        storeIdentifier: "disk0",
+        layoutDigest: layoutDigest,
+        candidateKind: candidateKind,
+        sourceIdentifier: "disk0s3",
+        offsetBytes: offsetBytes,
+        lengthBytes: lengthBytes,
+        engineDigest: engineDigest,
+        metadataDigest: metadataDigest,
+        payloadDigest: payloadDigest
+      )
+
+      let request = HelperExecutionRequest(
+        operation: repair ? "repair-installed-system" : "install",
+        planDigest: planDigest,
+        deviceIdentifier: deviceIdentifier,
+        storeIdentifier: "disk0",
+        layoutDigest: layoutDigest,
+        candidateKind: candidateKind,
+        sourceIdentifier: "disk0s3",
+        offsetBytes: offsetBytes,
+        lengthBytes: lengthBytes,
+        engineVersion: engineVersion,
+        requiredHumanSteps: requiredSteps
+      )
+      let identity = HelperExecutionIdentity(
+        bindingDigest: bindingDigest,
+        trustRootFingerprint: trustRoot.fingerprint,
+        catalogSequence: sequence,
+        catalogPayloadDigest: catalogIdentity.payloadDigest,
+        planDigest: planDigest,
+        engineDigest: engineDigest,
+        metadataDigest: metadataDigest,
+        payloadDigest: payloadDigest,
+        repairManifestDigest: repair ? repairDigest : nil
+      )
+      let envelope = HelperCatalogEnvelope(
+        catalogPayload: catalogPayload,
+        catalogSignature: catalogSignature,
+        expectedChannel: channel,
+        isSealedCatalog: channel == nil,
+        installerVersion: "2.6.0",
+        installerVersionPolicy: .failClosed
+      )
+      return AuthFixture(
+        root: root,
+        workingDirectory: workingDirectory,
+        privateKey: privateKey,
+        trustRoot: trustRoot,
+        now: now,
+        deviceIdentifier: deviceIdentifier,
+        repair: repair,
+        envelope: envelope,
+        request: request,
+        identity: identity,
+        verifiedArtifacts: verifiedArtifacts,
+        liveGeometry: liveGeometry
+      )
+    }
+  }
+
+  private struct StubGeometryObserver: LiveGeometryObserving {
+    let geometry: ObservedLiveGeometry
+
+    func observeLiveGeometry(
+      metadataURL: URL?,
+      resolvedHardwareProfile: ResolvedBoardHardwareProfile?
+    ) throws -> ObservedLiveGeometry {
+      geometry
+    }
+
+    func observeLiveDeviceIdentity() throws -> ObservedLiveDeviceIdentity {
+      ObservedLiveDeviceIdentity(
+        deviceIdentifier: geometry.deviceIdentifier,
+        systemStoreIdentifier: geometry.systemStoreIdentifier
+      )
+    }
+  }
+#endif

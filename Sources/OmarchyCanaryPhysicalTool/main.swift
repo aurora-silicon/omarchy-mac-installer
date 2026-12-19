@@ -88,6 +88,16 @@ private struct SignedReceiptDocument: Decodable {
   }
 }
 
+// Phase 3 canary `AsahiInPlaceRepairAdapter` audit & repair-manifest invariants:
+// - This CLI remains strictly lab-only (never exposed in the GUI app).
+// - Every in-place repair binds `repair_manifest_digest` inside `plan_digest`
+//   (via `omarchy_execution._canonical_plan_digest` and
+//   `HelperCatalogAuthenticator.reconstructPlanDigest`) and binds `plan_digest`
+//   inside `binding_digest`, alongside `operation == "repair-installed-system"`,
+//   `candidate_kind == "repair"`, and `required_human_steps == ["authenticateMachineOwner"]`.
+// - Standard `"install"` operations must never carry a `repair_manifest_digest`
+//   or `repair_manifest` artifact (enforced in `EngineHandoffPackageImporter`,
+//   `ClosedEngineHandoffProcess`, and `HelperCatalogAuthenticator`).
 @main
 private enum OmarchyCanaryPhysicalTool {
   static func main() async {

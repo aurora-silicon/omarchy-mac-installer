@@ -86,6 +86,48 @@
       XCTAssertEqual(summary, "not installed by SMJobBless; nothing changed")
     }
 
+    func testRequireCatalogAuthenticationRejectsLegacySubmitWithoutEnvelope() async throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+      let executor = RecordingHandoffExecutor(result: fixture.transcript)
+      let server = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: executor,
+        credentialValidator: AcceptingMachineOwnerCredentialValidator(),
+        requireCatalogAuthentication: true
+      )
+
+      do {
+        _ = try await server.submit(
+          packageDirectory: source,
+          authorization: try machineOwnerAuthorization()
+        )
+        XCTFail("Expected missingCatalogEnvelope when requireCatalogAuthentication is true")
+      } catch let error as HelperCatalogAuthError {
+        XCTAssertEqual(error, .missingCatalogEnvelope)
+      }
+      let calls = await executor.executionCount
+      XCTAssertEqual(calls, 0)
+
+      // Production PinnedAsahiEngineExecutor defaults requireCatalogAuthentication to true.
+      let productionServer = ClosedEngineHelperServer(
+        workingDirectory: fixture.destination,
+        executor: PinnedAsahiEngineExecutor(effectiveUserID: { geteuid() }),
+        credentialValidator: AcceptingMachineOwnerCredentialValidator()
+      )
+      do {
+        _ = try await productionServer.submit(
+          packageDirectory: source,
+          authorization: try machineOwnerAuthorization()
+        )
+        XCTFail("Expected PinnedAsahiEngineExecutor server to require catalog authentication")
+      } catch let error as HelperCatalogAuthError {
+        XCTAssertEqual(error, .missingCatalogEnvelope)
+      }
+    }
+
     func testSubmitHoldsKeepAwakeThroughoutExecutionAndReleasesOnSuccessAndFailure() async throws {
       for shouldFail in [false, true] {
         let fixture = try makeFixture()

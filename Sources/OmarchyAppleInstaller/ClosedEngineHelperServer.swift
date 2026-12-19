@@ -393,6 +393,8 @@
     private let credentialValidator: any MachineOwnerCredentialValidating
     private let executor: any ImportedEngineHandoffExecuting
     private let importer: EngineHandoffPackageImporter
+    private let catalogAuthenticator: HelperCatalogAuthenticator?
+    private let requireCatalogAuthentication: Bool
     private let removalDisks: any RemovalDiskOperating
     private let removalAdminValidator: @Sendable (MachineOwnerAuthorization) throws -> Void
     private let espDisks: any InstallConfESPDiskOperating
@@ -407,6 +409,10 @@
     static let removalKeepAwakeReason = "Omarchy installer removing installation"
     /// Jobs and replacement share this state; see `HelperWorkState`.
     nonisolated let work: HelperWorkState
+    /// Coordinates advisory typed + raw journal streaming across active runs
+    /// and reconnected clients. Kept outside the actor so `attachProgress`
+    /// answers immediately even during long synchronous work.
+    nonisolated let progressHub = TypedHelperProgressHub()
     /// Set once a removal completes and the helper is uninstalling itself. Kept
     /// outside the actor so ping and the version check can read it at once,
     /// even while the actor is busy verifying a payload for a long job.
@@ -423,11 +429,17 @@
       executor: any ImportedEngineHandoffExecuting,
       credentialValidator: any MachineOwnerCredentialValidating =
         OpenDirectoryMachineOwnerCredentialValidator(),
-      selfUninstaller: any HelperSelfUninstalling = NoHelperSelfUninstall()
+      selfUninstaller: any HelperSelfUninstalling = NoHelperSelfUninstall(),
+      catalogAuthenticator: HelperCatalogAuthenticator? = nil,
+      requireCatalogAuthentication: Bool? = nil
     ) {
       self.workingDirectory = workingDirectory
       self.executor = executor
       self.credentialValidator = credentialValidator
+      self.catalogAuthenticator = catalogAuthenticator
+      self.requireCatalogAuthentication =
+        requireCatalogAuthentication
+        ?? (executor is PinnedAsahiEngineExecutor || geteuid() == 0)
       let bootSession: @Sendable () -> String? = {
         try? InstallBootSessionMarker.currentBootSessionUUID()
       }
@@ -465,18 +477,25 @@
       },
       currentBootSessionUUID: @escaping @Sendable () -> String? = {
         try? InstallBootSessionMarker.currentBootSessionUUID()
-      }
+      },
+      catalogAuthenticator: HelperCatalogAuthenticator? = nil,
+      requireCatalogAuthentication: Bool? = nil,
+      importer: EngineHandoffPackageImporter = EngineHandoffPackageImporter()
     ) {
       self.workingDirectory = workingDirectory
       self.executor = executor
       self.credentialValidator = credentialValidator
+      self.catalogAuthenticator = catalogAuthenticator
+      self.requireCatalogAuthentication =
+        requireCatalogAuthentication
+        ?? (executor is PinnedAsahiEngineExecutor || geteuid() == 0)
       self.work =
         work
         ?? HelperWorkState(
           workingDirectory: workingDirectory,
           currentBootSessionUUID: currentBootSessionUUID
         )
-      importer = EngineHandoffPackageImporter()
+      self.importer = importer
       self.removalDisks = removalDisks
       self.removalAdminValidator = removalAdminValidator
       self.espDisks = espDisks
@@ -708,6 +727,30 @@
       return .finalized
     }
 
+    /// Replays the durable root-owned journal for `bindingDigest` from offset 0
+    /// and attaches the caller to live advisory updates if the run is active.
+    /// Nonisolated so reconnecting clients are never blocked by long work.
+    public nonisolated func attachProgress(
+      bindingDigest: String,
+      typedSink: (any TypedHelperProgressSink)? = nil,
+      journalSink: (any EngineJournalProgressSink)? = nil,
+      embedReplayInReply: Bool = false
+    ) throws -> (reply: TypedHelperAttachReply, subscriberID: UUID?) {
+      guard !isRetiring else { throw ClosedEngineHelperError.retiring }
+      return try progressHub.attach(
+        bindingDigest: bindingDigest,
+        workingDirectory: workingDirectory,
+        expectedOwner: geteuid(),
+        typedSink: typedSink,
+        journalSink: journalSink,
+        embedReplayInReply: embedReplayInReply
+      )
+    }
+
+    public nonisolated func detachProgressSubscriber(_ subscriberID: UUID) {
+      progressHub.detachSubscriber(subscriberID)
+    }
+
     /// `progress` is optional and advisory: when a connected app exports the
     /// journal callback, the helper tails the run's journal and forwards whole
     /// lines. Passing nil reproduces the previous behavior exactly.
@@ -715,138 +758,258 @@
       packageDirectory: FileHandle,
       authorization: MachineOwnerAuthorization,
       operation: EngineHandoffOperation = .install,
-      progress: (any EngineJournalProgressSink)? = nil
+      progress: (any EngineJournalProgressSink)? = nil,
+      typedProgress: (any TypedHelperProgressSink)? = nil,
+      catalogEnvelope: HelperCatalogEnvelope? = nil
+    ) async throws -> Data {
+      try await runSubmission(
+        controlDirectory: packageDirectory,
+        directArtifacts: nil,
+        catalogEnvelope: catalogEnvelope,
+        authorization: authorization,
+        operation: operation,
+        progress: progress,
+        typedProgress: typedProgress,
+        onSubscriberRegistered: nil
+      )
+    }
+
+    /// Authenticated direct-FD submission: imports `engine`, `metadata`,
+    /// `payload`, and optional `repairManifest` directly from app-supplied FDs
+    /// via `HardenedPayloadImporter`, independently verifies the signed
+    /// `HelperCatalogEnvelope` against the helper's compiled-in trust root,
+    /// root-owned acceptance store, compiled hardware ceiling, and freshly
+    /// observed live geometry, and emits advisory typed progress events backed
+    /// by the durable root-owned execution journal.
+    public func submitAuthenticated(
+      controlDirectory: FileHandle,
+      artifactDescriptors: DirectHandoffArtifactDescriptors,
+      catalogEnvelope: HelperCatalogEnvelope,
+      authorization: MachineOwnerAuthorization,
+      operation: EngineHandoffOperation = .install,
+      progress: (any EngineJournalProgressSink)? = nil,
+      typedProgress: (any TypedHelperProgressSink)? = nil,
+      onSubscriberRegistered: (@Sendable (UUID) -> Void)? = nil
+    ) async throws -> Data {
+      try await runSubmission(
+        controlDirectory: controlDirectory,
+        directArtifacts: artifactDescriptors,
+        catalogEnvelope: catalogEnvelope,
+        authorization: authorization,
+        operation: operation,
+        progress: progress,
+        typedProgress: typedProgress,
+        onSubscriberRegistered: onSubscriberRegistered
+      )
+    }
+
+    private func runSubmission(
+      controlDirectory: FileHandle,
+      directArtifacts: DirectHandoffArtifactDescriptors?,
+      catalogEnvelope: HelperCatalogEnvelope?,
+      authorization: MachineOwnerAuthorization,
+      operation: EngineHandoffOperation,
+      progress: (any EngineJournalProgressSink)?,
+      typedProgress: (any TypedHelperProgressSink)?,
+      onSubscriberRegistered: (@Sendable (UUID) -> Void)?
     ) async throws -> Data {
       guard !isRetiring else { throw ClosedEngineHelperError.retiring }
       try work.beginJob()
       defer { work.endJob() }
+
+      let (runID, submitterSubscriberID) = progressHub.beginRun(
+        bindingDigest: nil,
+        submitterTypedSink: typedProgress,
+        submitterJournalSink: progress
+      )
+      if let submitterSubscriberID {
+        onSubscriberRegistered?(submitterSubscriberID)
+      }
+      defer { progressHub.endRun(runID: runID, submitterSubscriberID: submitterSubscriberID) }
+
+      var currentBindingDigest: String?
       do {
-        try settleEarlierRemovals(in: workingDirectory)
-      } catch EarlierRemovalProblem.installRecordUncleared {
-        throw ClosedEngineHelperError.earlierInstallRecordUncleared
-      } catch {
-        throw ClosedEngineHelperError.earlierRemovalUnfinished
-      }
-
-      do {
-        try InstallerPerformance.measure("credential_validation") {
-          try credentialValidator.validate(authorization)
-        }
-      } catch {
-        throw ClosedEngineHelperError.invalidMachineOwnerCredentials
-      }
-
-      let keepAwake = keepAwakeFactory(Self.installKeepAwakeReason)
-      keepAwake.acquire()
-      defer { keepAwake.release() }
-
-      let package = try InstallerPerformance.measure("helper_import") {
-        try importer.prepare(from: packageDirectory, in: workingDirectory)
-      }
-      defer { try? FileManager.default.removeItem(at: package.packageURL) }
-
-      guard let bootSessionUUID = currentBootSessionUUID() else {
-        throw ClosedEngineHelperError.bootSessionUnavailable
-      }
-
-      var reconciliationOutcome: UncommittedAPFSJournalReconciler.Outcome = .notApplicable
-      if operation == .install {
-        let directory = workingDirectory
-        let disks = removalDisks
         do {
-          reconciliationOutcome = try await Task.detached {
-            try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
-              package: package,
-              workingDirectory: directory,
-              disks: disks
-            )
-          }.value
-        } catch {
+          try settleEarlierRemovals(in: workingDirectory)
+        } catch EarlierRemovalProblem.installRecordUncleared {
           throw ClosedEngineHelperError.earlierInstallRecordUncleared
-        }
-      }
-
-      // Preserve prior-boot recovery evidence (trapped-space observations,
-      // tight-notch checkpoints, boot-session marker) when reconciliation
-      // explicitly refused an uncommitted APFS journal.
-      if reconciliationOutcome != .leftInPlace {
-        do {
-          try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
-          try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
-          try InstallBootSessionMarker.write(uuid: bootSessionUUID, in: workingDirectory)
         } catch {
+          throw ClosedEngineHelperError.earlierRemovalUnfinished
+        }
+
+        progressHub.emitHelperPhase("validating_credentials")
+        do {
+          try InstallerPerformance.measure("credential_validation") {
+            try credentialValidator.validate(authorization)
+          }
+        } catch {
+          throw ClosedEngineHelperError.invalidMachineOwnerCredentials
+        }
+
+        let effectiveAuthenticator: HelperCatalogAuthenticator?
+        if let catalogEnvelope {
+          let authenticator =
+            try catalogAuthenticator
+            ?? HelperCatalogAuthenticator.productionDefault(workingDirectory: workingDirectory)
+          try authenticator.precheckEnvelope(catalogEnvelope)
+          effectiveAuthenticator = authenticator
+        } else if requireCatalogAuthentication {
+          throw HelperCatalogAuthError.missingCatalogEnvelope
+        } else {
+          effectiveAuthenticator = nil
+        }
+
+        let keepAwake = keepAwakeFactory(Self.installKeepAwakeReason)
+        keepAwake.acquire()
+        defer { keepAwake.release() }
+
+        progressHub.emitHelperPhase("importing_artifacts")
+        let package = try InstallerPerformance.measure("helper_import") {
+          if let directArtifacts {
+            return try importer.prepare(
+              controlDirectory: controlDirectory,
+              artifactDescriptors: directArtifacts,
+              in: workingDirectory
+            )
+          }
+          return try importer.prepare(from: controlDirectory, in: workingDirectory)
+        }
+        defer { try? FileManager.default.removeItem(at: package.packageURL) }
+        currentBindingDigest = package.bindingDigest
+        progressHub.setActiveBindingDigest(package.bindingDigest)
+
+        if let catalogEnvelope, let effectiveAuthenticator {
+          progressHub.emitHelperPhase(
+            "authenticating_catalog", bindingDigest: package.bindingDigest)
+          guard let parsedRequest = package.parsedRequest,
+            let parsedIdentity = package.parsedIdentity,
+            let verifiedArtifacts = package.verifiedArtifacts
+          else {
+            throw HelperCatalogAuthError.bindingDigestMismatch
+          }
+          let authenticated = try effectiveAuthenticator.authenticate(
+            envelope: catalogEnvelope,
+            request: parsedRequest,
+            identity: parsedIdentity,
+            verifiedArtifacts: verifiedArtifacts,
+            operation: operation,
+            metadataURL: package.metadataURL
+          )
+          guard authenticated.reconstructedBindingDigest == package.bindingDigest,
+            authenticated.reconstructedPlanDigest == package.planDigest
+          else {
+            throw HelperCatalogAuthError.bindingDigestMismatch
+          }
+        }
+
+        guard let bootSessionUUID = currentBootSessionUUID() else {
           throw ClosedEngineHelperError.bootSessionUnavailable
         }
-      }
 
-      var tailer: EngineJournalTailer?
-      if let progress,
-        let journalURL = EngineJournalLocator.journalURL(
+        progressHub.emitHelperPhase("reconciling_journal", bindingDigest: package.bindingDigest)
+        var reconciliationOutcome: UncommittedAPFSJournalReconciler.Outcome = .notApplicable
+        if operation == .install {
+          let directory = workingDirectory
+          let disks = removalDisks
+          do {
+            reconciliationOutcome = try await Task.detached {
+              try UncommittedAPFSJournalReconciler.reconcileIfUnchanged(
+                package: package,
+                workingDirectory: directory,
+                disks: disks
+              )
+            }.value
+          } catch {
+            throw ClosedEngineHelperError.earlierInstallRecordUncleared
+          }
+        }
+
+        // Preserve prior-boot recovery evidence (trapped-space observations,
+        // tight-notch checkpoints, boot-session marker) when reconciliation
+        // explicitly refused an uncommitted APFS journal.
+        if reconciliationOutcome != .leftInPlace {
+          do {
+            try InstallBootSessionMarker.clearTrappedObservation(in: workingDirectory)
+            try InstallBootSessionMarker.clearInterruptedTightNotch(in: workingDirectory)
+            try InstallBootSessionMarker.write(uuid: bootSessionUUID, in: workingDirectory)
+          } catch {
+            throw ClosedEngineHelperError.bootSessionUnavailable
+          }
+        }
+
+        var tailer: EngineJournalTailer?
+        if let journalURL = EngineJournalLocator.journalURL(
           workingDirectory: workingDirectory,
           bindingDigest: package.bindingDigest
-        )
-      {
-        let started = EngineJournalTailer(
-          journalURL: journalURL,
-          expectedOwner: geteuid(),
-          sink: progress
-        )
-        await started.start()
-        tailer = started
-      }
+        ) {
+          let bridge = TypedHelperProgressJournalBridge(hub: progressHub)
+          let started = EngineJournalTailer(
+            journalURL: journalURL,
+            expectedOwner: geteuid(),
+            sink: bridge
+          )
+          await started.start()
+          tailer = started
+        }
 
-      let result: Data
-      do {
-        result = try await executor.execute(
-          package,
-          authorization: authorization,
-          operation: operation
-        )
-      } catch {
+        progressHub.emitHelperPhase("executing_engine", bindingDigest: package.bindingDigest)
+        let result: Data
+        do {
+          result = try await executor.execute(
+            package,
+            authorization: authorization,
+            operation: operation
+          )
+        } catch {
+          await tailer?.stop()
+          if case .engineFailed(let report) = error as? PinnedAsahiEngineExecutionError {
+            // The redacted stderr tail stays here, root-only; only the notice
+            // travels back to the app.
+            EngineFailureDiagnosticsStore.write(
+              report,
+              operation: operation.rawValue,
+              in: workingDirectory
+            )
+          }
+          throw error
+        }
         await tailer?.stop()
-        if case .engineFailed(let report) = error as? PinnedAsahiEngineExecutionError {
-          // The redacted stderr tail stays here, root-only; only the notice
-          // travels back to the app.
-          EngineFailureDiagnosticsStore.write(
-            report,
-            operation: operation.rawValue,
-            in: workingDirectory
+
+        let transcript = try AppleInstallerTrustCore()
+          .validateEngineTranscript(result)
+        guard transcript.support == .supported else {
+          throw ClosedEngineHelperError.unsupportedDevice(
+            package.deviceIdentifier
           )
         }
+        guard transcript.deviceIdentifier == package.deviceIdentifier,
+          transcript.plan?.deviceIdentifier == package.deviceIdentifier
+        else {
+          throw ClosedEngineHelperError.transcriptDeviceMismatch
+        }
+        guard transcript.plan?.planDigest == package.planDigest else {
+          throw ClosedEngineHelperError.transcriptPlanMismatch
+        }
+        guard transcript.completion != nil else {
+          throw ClosedEngineHelperError.transcriptIncomplete
+        }
+        if let plan = transcript.plan {
+          let completed = CompletedEngineInstallPlan(
+            storeIdentifier: plan.storeIdentifier,
+            offsetBytes: plan.offsetBytes,
+            lengthBytes: plan.lengthBytes
+          )
+          if completedInstallPlan != completed {
+            installConfConsumed = false
+          }
+          completedInstallPlan = completed
+        }
+        progressHub.emitHelperPhase("completed", bindingDigest: package.bindingDigest)
+        return result
+      } catch {
+        progressHub.emitError(error, bindingDigest: currentBindingDigest)
         throw error
       }
-      await tailer?.stop()
-
-      let transcript = try AppleInstallerTrustCore()
-        .validateEngineTranscript(result)
-      guard transcript.support == .supported else {
-        throw ClosedEngineHelperError.unsupportedDevice(
-          package.deviceIdentifier
-        )
-      }
-      guard transcript.deviceIdentifier == package.deviceIdentifier,
-        transcript.plan?.deviceIdentifier == package.deviceIdentifier
-      else {
-        throw ClosedEngineHelperError.transcriptDeviceMismatch
-      }
-      guard transcript.plan?.planDigest == package.planDigest else {
-        throw ClosedEngineHelperError.transcriptPlanMismatch
-      }
-      guard transcript.completion != nil else {
-        throw ClosedEngineHelperError.transcriptIncomplete
-      }
-      if let plan = transcript.plan {
-        let completed = CompletedEngineInstallPlan(
-          storeIdentifier: plan.storeIdentifier,
-          offsetBytes: plan.offsetBytes,
-          lengthBytes: plan.lengthBytes
-        )
-        if completedInstallPlan != completed {
-          installConfConsumed = false
-        }
-        completedInstallPlan = completed
-      }
-      return result
     }
 
     public func writeInstallConf(
@@ -1104,6 +1267,109 @@
         } catch {
           reply(nil, EngineXPCErrorBridge.serviceError(for: error))
         }
+      }
+    }
+
+    public func submitAuthenticated(
+      controlDirectory: FileHandle,
+      engineFile: FileHandle,
+      metadataFile: FileHandle,
+      payloadFile: FileHandle,
+      repairManifestFile: FileHandle?,
+      catalogEnvelope: Data,
+      operation: String,
+      machineOwner: String,
+      password: Data,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      let currentConnection = NSXPCConnection.current()
+      let typedClient =
+        currentConnection?
+        .remoteObjectProxyWithErrorHandler { _ in } as? ClosedEngineTypedProgressClient
+      let journalSink = typedClient.map(XPCJournalProgressSink.init(client:))
+      let typedSink = typedClient.map(XPCTypedProgressSink.init(client:))
+      let server = server
+      let subscriberSlot = SubscriberDetachSlot()
+      if let currentConnection {
+        let previousInvalidation = currentConnection.invalidationHandler
+        let previousInterruption = currentConnection.interruptionHandler
+        currentConnection.invalidationHandler = {
+          subscriberSlot.detach(from: server)
+          previousInvalidation?()
+        }
+        currentConnection.interruptionHandler = {
+          subscriberSlot.detach(from: server)
+          previousInterruption?()
+        }
+      }
+      let descriptors = DirectHandoffArtifactDescriptors(
+        engine: engineFile,
+        metadata: metadataFile,
+        payload: payloadFile,
+        repairManifest: repairManifestFile
+      )
+      Task {
+        do {
+          guard let operation = EngineHandoffOperation(rawValue: operation) else {
+            throw ClosedEngineHelperError.invalidOperation
+          }
+          let decodedEnvelope = try HelperCatalogEnvelopeCodec.decode(catalogEnvelope)
+          let authorization = try MachineOwnerAuthorization(
+            username: machineOwner,
+            password: password
+          )
+          let response = try await server.submitAuthenticated(
+            controlDirectory: controlDirectory,
+            artifactDescriptors: descriptors,
+            catalogEnvelope: decodedEnvelope,
+            authorization: authorization,
+            operation: operation,
+            progress: journalSink,
+            typedProgress: typedSink,
+            onSubscriberRegistered: { subscriberID in
+              subscriberSlot.register(subscriberID, server: server)
+            }
+          )
+          reply(response, nil)
+        } catch {
+          reply(nil, EngineXPCErrorBridge.serviceError(for: error))
+        }
+      }
+    }
+
+    public func attachProgress(
+      bindingDigest: String,
+      reply: @escaping @Sendable (Data?, NSError?) -> Void
+    ) {
+      let currentConnection = NSXPCConnection.current()
+      let typedClient =
+        currentConnection?
+        .remoteObjectProxyWithErrorHandler { _ in } as? ClosedEngineTypedProgressClient
+      let journalSink = typedClient.map(XPCJournalProgressSink.init(client:))
+      let typedSink = typedClient.map(XPCTypedProgressSink.init(client:))
+      do {
+        let (attachReply, subscriberID) = try server.attachProgress(
+          bindingDigest: bindingDigest,
+          typedSink: typedSink,
+          journalSink: journalSink,
+          embedReplayInReply: true
+        )
+        if let subscriberID, let currentConnection {
+          let server = server
+          let previousInvalidation = currentConnection.invalidationHandler
+          let previousInterruption = currentConnection.interruptionHandler
+          currentConnection.invalidationHandler = {
+            server.detachProgressSubscriber(subscriberID)
+            previousInvalidation?()
+          }
+          currentConnection.interruptionHandler = {
+            server.detachProgressSubscriber(subscriberID)
+            previousInterruption?()
+          }
+        }
+        reply(try TypedHelperProgressCodec.encodeAttachReply(attachReply), nil)
+      } catch {
+        reply(nil, EngineXPCErrorBridge.serviceError(for: error))
       }
     }
 
@@ -1571,7 +1837,7 @@
     ) -> Bool {
       connection.setCodeSigningRequirement(clientCodeSigningRequirement)
       connection.remoteObjectInterface = NSXPCInterface(
-        with: ClosedEngineProgressClient.self
+        with: ClosedEngineTypedProgressClient.self
       )
       connection.exportedInterface = NSXPCInterface(
         with: ClosedEngineXPCService.self
@@ -1579,6 +1845,37 @@
       connection.exportedObject = endpoint
       connection.activate()
       return true
+    }
+  }
+
+  /// Coordinates detaching a submitter's progress subscriber if its XPC
+  /// connection drops either before or after `beginRun` registers the ID.
+  private final class SubscriberDetachSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var subscriberID: UUID?
+    private var detached = false
+
+    func register(_ id: UUID, server: ClosedEngineHelperServer) {
+      let shouldDetachNow = lock.withLock { () -> Bool in
+        if detached { return true }
+        subscriberID = id
+        return false
+      }
+      if shouldDetachNow {
+        server.detachProgressSubscriber(id)
+      }
+    }
+
+    func detach(from server: ClosedEngineHelperServer) {
+      let id = lock.withLock { () -> UUID? in
+        detached = true
+        let existing = subscriberID
+        subscriberID = nil
+        return existing
+      }
+      if let id {
+        server.detachProgressSubscriber(id)
+      }
     }
   }
 #endif
