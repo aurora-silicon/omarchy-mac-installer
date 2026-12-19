@@ -123,8 +123,8 @@
   public enum InstallConfESPLocator {
     public static let volumeName = "EFI - OMARC"
     private static let efiTypes: Set<String> = ["EFI", "EFI System Partition"]
-    private static let storePattern = #"^disk[0-9]+$"#
-    private static let partitionPattern = #"^disk[0-9]+s[0-9]+$"#
+    private static let storePattern = #"\Adisk[0-9]+\z"#
+    private static let partitionPattern = #"\Adisk[0-9]+s[0-9]+\z"#
 
     public static func identify(
       storeIdentifier: String,
@@ -405,71 +405,226 @@
   /// Errors surfaced by `InSessionInstallConfWriter`.
   public enum InSessionInstallConfError: Error, Equatable, Sendable {
     case notEligibleForOperation
+    case targetMismatch
     case replayRejected
+    case retryAuthorizationRequired
     case invalidPartitionIdentifier(String)
+    case consumptionStoreFailed(String)
     case espError(InstallConfESPError)
   }
 
-  /// Writes `omarchy/install.conf` (27-31 bytes) directly into an already-mounted
-  /// ESP during an active install or authorization-retry session, reusing
-  /// `InstallConfESPMountWriter`'s descriptor-relative write, `st_dev` identity
-  /// guard, atomic rename, fsync, readback, replay prevention, and
-  /// saved-but-unconfirmed outcomes without unmounting the active ESP.
-  public final class InSessionInstallConfWriter: @unchecked Sendable {
-    private static let partitionPattern = #"^disk[0-9]+s[0-9]+$"#
+  /// Target binding tying an in-session `install.conf` write to the exact
+  /// completed installation extent (`ClosedEngineHelperServer.swift:867-878`).
+  public struct InSessionInstallConfTargetBinding: Codable, Equatable, Hashable, Sendable {
+    public let storeIdentifier: String
+    public let offsetBytes: UInt64
+    public let lengthBytes: UInt64
 
+    public init(storeIdentifier: String, offsetBytes: UInt64, lengthBytes: UInt64) {
+      self.storeIdentifier = storeIdentifier
+      self.offsetBytes = offsetBytes
+      self.lengthBytes = lengthBytes
+    }
+
+    public var canonicalKey: String {
+      "\(storeIdentifier):\(offsetBytes):\(lengthBytes)"
+    }
+  }
+
+  /// Explicit authorization token required to perform a single
+  /// `.retryRecoveryAuthorization` `install.conf` write transition.
+  public struct InSessionInstallConfRetryAuthorization: Equatable, Sendable {
+    public let binding: InSessionInstallConfTargetBinding
+    public let authorizationID: UUID
+
+    public init(binding: InSessionInstallConfTargetBinding, authorizationID: UUID = UUID()) {
+      self.binding = binding
+      self.authorizationID = authorizationID
+    }
+  }
+
+  /// External consumption store preventing `install.conf` replay across writer
+  /// instances and helper restarts.
+  public protocol InstallConfConsumptionStoring: Sendable {
+    func isConsumed(key: String) throws -> Bool
+    func markConsumed(key: String) throws
+  }
+
+  /// Process-wide in-memory consumption store shared across writer instances.
+  public final class InMemoryInstallConfConsumptionStore:
+    InstallConfConsumptionStoring, @unchecked Sendable
+  {
     private let lock = NSLock()
-    private var hasCommittedWrite = false
+    private var consumedKeys = Set<String>()
+
+    public init() {}
+
+    public func isConsumed(key: String) throws -> Bool {
+      lock.withLock { consumedKeys.contains(key) }
+    }
+
+    public func markConsumed(key: String) throws {
+      lock.withLock { _ = consumedKeys.insert(key) }
+    }
+  }
+
+  /// Durable file-backed consumption store persisting consumed `install.conf`
+  /// bindings atomically with `fsync` and `O_NOFOLLOW` so replay remains
+  /// blocked across helper restarts.
+  public final class DurableInstallConfConsumptionStore:
+    InstallConfConsumptionStoring, @unchecked Sendable
+  {
+    private let lock = NSLock()
+    private let fileURL: URL
+
+    public init(fileURL: URL) {
+      self.fileURL = fileURL
+    }
+
+    public func isConsumed(key: String) throws -> Bool {
+      try lock.withLock {
+        try loadKeys().contains(key)
+      }
+    }
+
+    public func markConsumed(key: String) throws {
+      try lock.withLock {
+        var keys = try loadKeys()
+        keys.insert(key)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(keys.sorted())
+        try AtomicProtectedFileWriter.write(bytes, to: fileURL, mode: 0o600)
+      }
+    }
+
+    private func loadKeys() throws -> Set<String> {
+      var status = stat()
+      if lstat(fileURL.path, &status) != 0 {
+        if errno == ENOENT { return [] }
+        throw InSessionInstallConfError.consumptionStoreFailed("cannot inspect consumption store")
+      }
+      let data = try AtomicProtectedFileWriter.readRegularFile(
+        at: fileURL,
+        rejectGroupOrWorldWritable: true,
+        maximumBytes: 1 << 20
+      )
+      guard let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+        throw InSessionInstallConfError.consumptionStoreFailed("corrupted consumption store")
+      }
+      return Set(decoded)
+    }
+  }
+
+  /// Writes `omarchy/install.conf` (27-31 bytes) directly into an already-mounted
+  /// ESP bound to an approved completed installation extent
+  /// `(storeIdentifier, offsetBytes, lengthBytes)`, resolving the unique
+  /// `EFI - OMARC` partition via `InstallConfESPLocator`, reusing
+  /// `InstallConfESPMountWriter`'s descriptor-relative write + `st_dev` check +
+  /// atomic rename + fsync + readback, enforcing shared/durable replay
+  /// prevention, and keeping `.retryRecoveryAuthorization` as an explicit
+  /// authorized transition.
+  public final class InSessionInstallConfWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    public let approvedTarget: InSessionInstallConfTargetBinding
+    private let partitionsProvider: @Sendable (String) throws -> [InstallConfESPPartition]
+    private let consumptionStore: any InstallConfConsumptionStoring
     private let openMount: @Sendable (String, URL) throws -> Int32
     private let contentsOf: @Sendable (Int32) throws -> Data
     private let synchronizeDirectory: @Sendable (Int32) -> Void
 
     public init(
+      approvedTarget: InSessionInstallConfTargetBinding,
+      partitionsProvider: (@Sendable (String) throws -> [InstallConfESPPartition])? = nil,
+      consumptionStore: any InstallConfConsumptionStoring = InMemoryInstallConfConsumptionStore(),
       openMount: (@Sendable (String, URL) throws -> Int32)? = nil,
       contentsOf: (@Sendable (Int32) throws -> Data)? = nil,
       synchronizeDirectory: (@Sendable (Int32) -> Void)? = nil
     ) {
+      self.approvedTarget = approvedTarget
+      self.partitionsProvider =
+        partitionsProvider ?? { try DiskutilInstallConfESPOperator().partitions(on: $0) }
+      self.consumptionStore = consumptionStore
       self.openMount = openMount ?? DiskutilInstallConfESPOperator.openVerifiedMount
       self.contentsOf = contentsOf ?? InstallConfESPMountWriter.defaultContentsOf
       self.synchronizeDirectory =
         synchronizeDirectory ?? InstallConfESPMountWriter.bestEffortDirectorySync
     }
 
-    public var isConsumed: Bool {
-      lock.withLock { hasCommittedWrite }
-    }
-
-    /// Writes `conf` onto the verified mounted ESP and returns `.recorded` or
-    /// `.unconfirmed(encrypt:)` (when the atomic rename landed but readback
-    /// could not be confirmed). Throws `InSessionInstallConfError` on policy
-    /// refusal, replay, invalid partition identifier, or pre-rename failure.
+    /// Writes `conf` onto the verified mounted ESP bound to `approvedTarget`
+    /// and returns `.recorded` or `.unconfirmed(encrypt:)` (when the atomic
+    /// rename landed but readback could not be confirmed).
     public func write(
       _ conf: InstallConf,
-      partitionIdentifier: String,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64,
       mountedAt mountPoint: URL,
       operation: EngineHandoffOperation = .install,
-      nextAction: InstallerNextAction = .enterRecovery
+      nextAction: InstallerNextAction = .enterRecovery,
+      retryAuthorization: InSessionInstallConfRetryAuthorization? = nil
     ) throws -> InstallConfHandoff {
       guard InstallConfRecordPolicy.shouldRecord(operation: operation, nextAction: nextAction)
       else {
         throw InSessionInstallConfError.notEligibleForOperation
       }
-      guard partitionIdentifier.range(of: Self.partitionPattern, options: .regularExpression) != nil
-      else {
-        throw InSessionInstallConfError.invalidPartitionIdentifier(partitionIdentifier)
+      let requested = InSessionInstallConfTargetBinding(
+        storeIdentifier: storeIdentifier,
+        offsetBytes: offsetBytes,
+        lengthBytes: lengthBytes
+      )
+      guard requested == approvedTarget else {
+        throw InSessionInstallConfError.targetMismatch
       }
+
+      let consumptionKey: String
+      switch operation {
+      case .install:
+        consumptionKey = approvedTarget.canonicalKey
+      case .retryRecoveryAuthorization:
+        guard let retryAuthorization, retryAuthorization.binding == approvedTarget else {
+          throw InSessionInstallConfError.retryAuthorizationRequired
+        }
+        consumptionKey =
+          "\(approvedTarget.canonicalKey):retry:\(retryAuthorization.authorizationID.uuidString)"
+      }
+
       return try lock.withLock {
-        guard !hasCommittedWrite else {
+        let alreadyConsumed: Bool
+        do {
+          alreadyConsumed = try consumptionStore.isConsumed(key: consumptionKey)
+        } catch {
+          throw InSessionInstallConfError.consumptionStoreFailed(String(describing: error))
+        }
+        guard !alreadyConsumed else {
           throw InSessionInstallConfError.replayRejected
         }
+
+        // Resolve the authoritative EFI - OMARC partition inside the approved extent.
+        let identity: InstallConfESPIdentity
+        do {
+          let partitions = try partitionsProvider(approvedTarget.storeIdentifier)
+          identity = try InstallConfESPLocator.identify(
+            storeIdentifier: approvedTarget.storeIdentifier,
+            offsetBytes: approvedTarget.offsetBytes,
+            lengthBytes: approvedTarget.lengthBytes,
+            partitions: partitions
+          )
+        } catch let error as InstallConfESPError {
+          throw InSessionInstallConfError.espError(error)
+        } catch {
+          throw InSessionInstallConfError.espError(.notFound)
+        }
+
         let descriptor: Int32
         do {
-          descriptor = try openMount(partitionIdentifier, mountPoint)
+          descriptor = try openMount(identity.partitionIdentifier, mountPoint)
         } catch let error as InstallConfESPError {
           throw InSessionInstallConfError.espError(error)
         } catch {
           throw InSessionInstallConfError.espError(.mountFailed)
         }
+
         do {
           try InstallConfESPMountWriter.writeAndVerify(
             conf,
@@ -478,11 +633,19 @@
             contentsOf: contentsOf,
             synchronizeDirectory: synchronizeDirectory
           )
-          hasCommittedWrite = true
+          do {
+            try consumptionStore.markConsumed(key: consumptionKey)
+          } catch {
+            throw InSessionInstallConfError.consumptionStoreFailed(String(describing: error))
+          }
           return .recorded
         } catch let error as InstallConfESPError {
           if error.followedConfirmedWrite {
-            hasCommittedWrite = true
+            do {
+              try consumptionStore.markConsumed(key: consumptionKey)
+            } catch {
+              throw InSessionInstallConfError.consumptionStoreFailed(String(describing: error))
+            }
             return .unconfirmed(encrypt: conf.encrypt)
           }
           throw InSessionInstallConfError.espError(error)
@@ -492,21 +655,27 @@
 
     /// Non-throwing handoff helper matching `InstallConfESPWriter.record`:
     /// converts pre-write failures to `.notRecorded` while preserving
-    /// `.unconfirmed(encrypt:)` and replay protection.
+    /// `.unconfirmed(encrypt:)` and shared/durable replay protection.
     public func record(
       _ conf: InstallConf,
-      partitionIdentifier: String,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64,
       mountedAt mountPoint: URL,
       operation: EngineHandoffOperation = .install,
-      nextAction: InstallerNextAction = .enterRecovery
+      nextAction: InstallerNextAction = .enterRecovery,
+      retryAuthorization: InSessionInstallConfRetryAuthorization? = nil
     ) -> InstallConfHandoff {
       do {
         return try write(
           conf,
-          partitionIdentifier: partitionIdentifier,
+          storeIdentifier: storeIdentifier,
+          offsetBytes: offsetBytes,
+          lengthBytes: lengthBytes,
           mountedAt: mountPoint,
           operation: operation,
-          nextAction: nextAction
+          nextAction: nextAction,
+          retryAuthorization: retryAuthorization
         )
       } catch {
         return .notRecorded

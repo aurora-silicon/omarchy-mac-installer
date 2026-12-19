@@ -15,9 +15,59 @@
     case fat32(volumeID: String? = nil)
   }
 
+  /// Preboot / primary-OS state used to determine conservatively whether
+  /// `check_cur_os()` / intermediate checks might invoke `updatePreboot`
+  /// (`omarchy_asahi.py:2061-2074`).
+  public struct PrebootMutationContext: Equatable, Sendable {
+    public let hasPrimaryOS: Bool
+    public let bootMode: String?
+    public let authenticatedOwner: String?
+    public let prebootAdminUsers: [String]?
+
+    public init(
+      hasPrimaryOS: Bool,
+      bootMode: String?,
+      authenticatedOwner: String?,
+      prebootAdminUsers: [String]?
+    ) {
+      self.hasPrimaryOS = hasPrimaryOS
+      self.bootMode = bootMode
+      self.authenticatedOwner = authenticatedOwner
+      self.prebootAdminUsers = prebootAdminUsers
+    }
+
+    /// Conservative default assuming Preboot might mutate unless proven safe.
+    public static let conservative = PrebootMutationContext(
+      hasPrimaryOS: true,
+      bootMode: nil,
+      authenticatedOwner: nil,
+      prebootAdminUsers: nil
+    )
+
+    /// Exact port of `AsahiStage1Adapter._check_cur_os_may_mutate_preboot`
+    /// (`omarchy_asahi.py:2061-2074`).
+    public var mayMutatePreboot: Bool {
+      guard hasPrimaryOS else { return false }
+      guard let admins = prebootAdminUsers, !admins.isEmpty, admins != ["_mbsetupuser"] else {
+        return true
+      }
+      if bootMode == "macOS" {
+        guard let owner = authenticatedOwner else { return true }
+        return !admins.contains(owner)
+      }
+      return bootMode == nil
+    }
+  }
+
   /// Specification for one partition created inside the approved OS extent
-  /// after the APFS stub (exact parity with `.28/osinstall.py` + `omarchy_asahi.py`).
+  /// after the APFS stub (exact parity with `Engine/installer_data.json`,
+  /// `.28/osinstall.py`, and `omarchy_asahi.py:2905-2929,2969-2978`).
   public struct OSPartitionSpec: Equatable, Sendable {
+    public static let defaultEFISizeBytes: UInt64 = 524_288_000  // 500 MiB (installer_data.json)
+    public static let defaultEFIVolumeID = "0x4f4d5801"
+    public static let defaultBootSizeBytes: UInt64 = 2_147_483_648  // 2 GiB (installer_data.json)
+    public static let defaultRootMinimumSizeBytes: UInt64 = 34_359_738_368  // 32 GiB
+
     public let role: PreWritePartitionRole
     public let name: String
     /// Partition type passed to `diskutil addPartition` as `%\(partitionType)%`
@@ -54,14 +104,15 @@
       self.minimumImageBytes = minimumImageBytes
     }
 
-    /// Standard Omarchy 3-partition layout after the APFS stub: FAT32 EFI
-    /// (`EFI - Omarchy` -> 11-char FAT label `EFI - Omarc` / `EFI - OMARC`),
-    /// Linux Boot, and expandable Linux Root.
+    /// Standard Omarchy 3-partition layout after the APFS stub matching
+    /// `Engine/installer_data.json`: FAT32 EFI (`524,288,000 B`, `0x4f4d5801`,
+    /// FAT label `EFI - Omarc` / `EFI - OMARC`), Linux Boot (`2,147,483,648 B`),
+    /// and expandable Linux Root (`34,359,738,368 B`).
     public static func omarchyDefaultLayout(
-      efiSizeBytes: UInt64 = 500_000_000,
-      bootSizeBytes: UInt64 = 1_000_000_000,
-      rootMinimumSizeBytes: UInt64 = 12_000_000_000,
-      efiVolumeID: String? = nil,
+      efiSizeBytes: UInt64 = defaultEFISizeBytes,
+      bootSizeBytes: UInt64 = defaultBootSizeBytes,
+      rootMinimumSizeBytes: UInt64 = defaultRootMinimumSizeBytes,
+      efiVolumeID: String? = defaultEFIVolumeID,
       expectedBootSHA256: SHA256Digest? = nil,
       expectedRootSHA256: SHA256Digest? = nil,
       minimumBootImageBytes: UInt64? = nil,
@@ -100,6 +151,169 @@
           minimumImageBytes: minimumRootImageBytes
         ),
       ]
+    }
+
+    /// Derives OS name and partition specs directly from validated
+    /// `installer_data.json` metadata (matching `omarchy_asahi.py:2905-2929,2969-2978`).
+    public static func fromInstallerMetadata(
+      _ data: Data,
+      expectedBootSHA256: SHA256Digest? = nil,
+      expectedRootSHA256: SHA256Digest? = nil,
+      minimumBootImageBytes: UInt64? = nil,
+      minimumRootImageBytes: UInt64? = nil
+    ) throws -> (osName: String, partitions: [OSPartitionSpec]) {
+      guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        Set(root.keys) == ["os_list"],
+        let osList = root["os_list"] as? [[String: Any]]
+      else {
+        throw TargetPartitioningError.invalidPlan("invalid installer metadata root")
+      }
+      let targets = osList.filter { $0["omarchy_target"] as? String == "apple-silicon-full-os" }
+      guard targets.count == 1, let template = targets.first else {
+        throw TargetPartitioningError.invalidPlan(
+          "metadata must contain exactly one Omarchy full-OS target"
+        )
+      }
+      guard let osName = template["default_os_name"] as? String,
+        !osName.isEmpty, osName.count <= 80, !osName.contains("/"),
+        let rawPartitions = template["partitions"] as? [[String: Any]],
+        rawPartitions.count == 3
+      else {
+        throw TargetPartitioningError.invalidPlan("invalid Omarchy full-OS metadata")
+      }
+
+      let efi = rawPartitions[0]
+      let boot = rawPartitions[1]
+      let rootPart = rawPartitions[2]
+
+      guard efi["name"] as? String == "EFI",
+        efi["type"] as? String == "EFI",
+        efi["source"] as? String == "esp",
+        efi["image"] == nil,
+        (efi["expand"] as? Bool ?? false) == false,
+        efi["format"] as? String == "fat",
+        efi["copy_firmware"] as? Bool == true,
+        efi["copy_installer_data"] as? Bool == true,
+        let efiSizeString = efi["size"] as? String
+      else {
+        throw TargetPartitioningError.invalidPlan("invalid Omarchy ESP metadata")
+      }
+      let efiVolumeID: String?
+      if let rawVolID = efi["volume_id"] {
+        guard let str = rawVolID as? String,
+          TargetPartitionCommandBuilder.isValidFAT32VolumeID(str)
+        else {
+          throw TargetPartitioningError.invalidPlan("invalid ESP volume_id in metadata")
+        }
+        efiVolumeID = str
+      } else {
+        efiVolumeID = nil
+      }
+
+      guard boot["name"] as? String == "Boot",
+        boot["type"] as? String == "Linux",
+        boot["source"] == nil,
+        boot["image"] as? String == "boot.img",
+        (boot["expand"] as? Bool ?? false) == false,
+        let bootSizeString = boot["size"] as? String
+      else {
+        throw TargetPartitioningError.invalidPlan("invalid Omarchy Boot partition metadata")
+      }
+
+      guard rootPart["name"] as? String == "Root",
+        rootPart["type"] as? String == "Linux",
+        rootPart["source"] == nil,
+        rootPart["image"] as? String == "root.img",
+        rootPart["expand"] as? Bool == true,
+        let rootSizeString = rootPart["size"] as? String
+      else {
+        throw TargetPartitioningError.invalidPlan("invalid Omarchy Root partition metadata")
+      }
+
+      let efiSize = try parsePartitionSize(efiSizeString)
+      let bootSize = try parsePartitionSize(bootSizeString)
+      let rootSize = try parsePartitionSize(rootSizeString)
+
+      if let minBoot = minimumBootImageBytes {
+        guard minBoot > 0, minBoot % NativeRawPartitionWriter.blockAlignmentBytes == 0,
+          minBoot <= bootSize
+        else {
+          throw TargetPartitioningError.invalidPlan(
+            "boot.img size violates Boot partition capacity")
+        }
+      }
+      if let minRoot = minimumRootImageBytes {
+        guard minRoot > 0, minRoot % NativeRawPartitionWriter.blockAlignmentBytes == 0,
+          minRoot <= rootSize
+        else {
+          throw TargetPartitioningError.invalidPlan(
+            "root.img size violates Root partition capacity")
+        }
+      }
+
+      return (
+        osName: osName,
+        partitions: omarchyDefaultLayout(
+          efiSizeBytes: efiSize,
+          bootSizeBytes: bootSize,
+          rootMinimumSizeBytes: rootSize,
+          efiVolumeID: efiVolumeID,
+          expectedBootSHA256: expectedBootSHA256,
+          expectedRootSHA256: expectedRootSHA256,
+          minimumBootImageBytes: minimumBootImageBytes,
+          minimumRootImageBytes: minimumRootImageBytes
+        )
+      )
+    }
+
+    /// Parses upstream `asahi-installer` size strings (`"524288000B"`, `"500MB"`,
+    /// `"2GiB"`, etc., exact port of `.28/util.py:26-38`).
+    public static func parsePartitionSize(_ raw: String) throws -> UInt64 {
+      var normalized = raw.uppercased().replacingOccurrences(of: " ", with: "")
+      guard !normalized.isEmpty else {
+        throw TargetPartitioningError.invalidPlan("empty partition size string")
+      }
+      var base: UInt64 = 1000
+      if normalized.count >= 2 {
+        let secondLast = normalized[normalized.index(normalized.endIndex, offsetBy: -2)]
+        if secondLast == "I" {
+          base = 1024
+          normalized.remove(at: normalized.index(normalized.endIndex, offsetBy: -2))
+        }
+      }
+      let suffixes: [(String, Int)] = [
+        ("TB", 4), ("GB", 3), ("MB", 2), ("KB", 1), ("B", 0), ("", 0),
+      ]
+      for (suffix, power) in suffixes where normalized.hasSuffix(suffix) {
+        let numberPart = String(normalized.dropLast(suffix.count))
+        guard !numberPart.isEmpty else {
+          throw TargetPartitioningError.invalidPlan("invalid partition size \(raw)")
+        }
+        var multiplier: UInt64 = 1
+        for _ in 0..<power {
+          let (next, overflow) = multiplier.multipliedReportingOverflow(by: base)
+          guard !overflow else {
+            throw TargetPartitioningError.invalidPlan("partition size multiplier overflow")
+          }
+          multiplier = next
+        }
+        if let exactInt = UInt64(numberPart) {
+          let (bytes, overflow) = exactInt.multipliedReportingOverflow(by: multiplier)
+          guard !overflow, bytes > 0 else {
+            throw TargetPartitioningError.invalidPlan("partition size out of range: \(raw)")
+          }
+          return bytes
+        }
+        if let decimal = Double(numberPart), decimal.isFinite, decimal > 0 {
+          let scaled = decimal * Double(multiplier)
+          guard scaled.isFinite, scaled >= 1, scaled < Double(UInt64.max) else {
+            throw TargetPartitioningError.invalidPlan("partition size out of range: \(raw)")
+          }
+          return UInt64(scaled)
+        }
+        throw TargetPartitioningError.invalidPlan("invalid partition size \(raw)")
+      }
+      throw TargetPartitioningError.invalidPlan("invalid partition size \(raw)")
     }
   }
 
@@ -212,8 +426,8 @@
     }
   }
 
-  /// Immutable pre-mutation disk snapshot used to bracket intermediate checks
-  /// (such as Preboot inspection) and detect geometry drift before any write.
+  /// Immutable pre-mutation disk snapshot produced by `NativeTargetPartitioner.preflight`
+  /// and required to bracket intermediate checks before any mutation starts.
   public struct TargetPartitionSnapshot: Equatable, Sendable {
     public struct Row: Equatable, Sendable {
       public let identifier: String
@@ -228,9 +442,11 @@
 
     public let planDigest: String
     public let rows: [Row]
+    let verifiedByPreflight: Bool
 
-    public init(planDigest: String, state: LiveTargetDiskState) {
+    init(planDigest: String, state: LiveTargetDiskState, verifiedByPreflight: Bool) {
       self.planDigest = planDigest
+      self.verifiedByPreflight = verifiedByPreflight
       self.rows = state.diskSegments.map { segment in
         switch segment {
         case .freeSpace(let after, let offset, let size):
@@ -298,8 +514,8 @@
     }
   }
 
-  /// Complete partitioned target layout with its durable pre-write receipt
-  /// persisted BEFORE any image population.
+  /// Complete partitioned target layout with its mandatory removal-compatible
+  /// pre-write receipt persisted BEFORE any image population.
   public struct PartitionedTargetLayout: Equatable, Sendable {
     public let stub: StoragePartition
     public let efi: StoragePartition
@@ -318,6 +534,7 @@
     case betweenChecks
     case resizeContainer(partitionIdentifier: String, newSizeBytes: UInt64)
     case addStubPartition(afterIdentifier: String, sizeBytes: UInt64)
+    case verifyCreatedStub
     case addOSPartition(name: String, afterIdentifier: String, sizeBytes: UInt64)
     case formatFAT32(partitionIdentifier: String, volumeLabel: String)
     case recordPreWriteReceipt
@@ -326,6 +543,8 @@
   /// Diagnostic and safety errors from `NativeTargetPartitioner`.
   public enum TargetPartitioningError: Error, Equatable, Sendable {
     case invalidPlan(String)
+    case primaryOSUnavailable
+    case unverifiedPreflightSnapshot
     case approvedExtentTooSmall(available: UInt64, required: UInt64)
     case missingAPFSContainer(partitionIdentifier: String)
     case invalidAPFSContainerUUID(partitionIdentifier: String)
@@ -389,8 +608,15 @@
 
   /// Pure command-argument builder for `diskutil` and `newfs_msdos` mutations,
   /// ensuring safe validated arguments and exact parity with upstream
-  /// `.28/diskutil.py` + `.28/osinstall.py`.
+  /// `.28/diskutil.py` + `.28/osinstall.py` + `Engine/installer_data.json`.
   public enum TargetPartitionCommandBuilder {
+    private static let partitionOrWholeDiskPattern = #"\Adisk[0-9]+(s[0-9]+)?\z"#
+    private static let fatVolumeIDPattern = #"\A(?:0[xX])?[0-9A-Fa-f]{1,8}\z"#
+
+    public static func isValidFAT32VolumeID(_ volumeID: String) -> Bool {
+      volumeID.range(of: fatVolumeIDPattern, options: .regularExpression) != nil
+    }
+
     public static func resizeContainerArguments(
       partitionIdentifier: String,
       newSizeBytes: UInt64
@@ -432,7 +658,7 @@
       }
       var args = ["-F", "32", "-v", volumeLabel]
       if let volumeID {
-        guard volumeID.range(of: #"^[0-9A-Fa-f]{1,8}$"#, options: .regularExpression) != nil else {
+        guard isValidFAT32VolumeID(volumeID) else {
           throw TargetPartitioningError.invalidPlan("invalid FAT32 volume_id")
         }
         args.append(contentsOf: ["-I", volumeID])
@@ -460,26 +686,43 @@
     }
 
     static func isValidPartitionOrWholeDiskIdentifier(_ identifier: String) -> Bool {
-      identifier.range(of: #"^disk[0-9]+(s[0-9]+)?$"#, options: .regularExpression) != nil
+      identifier.range(of: partitionOrWholeDiskPattern, options: .regularExpression) != nil
     }
   }
 
   /// Native Swift port of `omarchy_asahi.py`'s `preflight_stage` /
   /// `prepare_target` + `.28/osinstall.py`'s `partition_disk`, enforcing live
   /// bracketed `MinimumSizePreferred` + `MinimumSizeNoGuard` checks, container
-  /// consistency, exact 1 MiB partition alignment, and atomic pre-write receipt
-  /// persistence before any image write.
+  /// consistency, exact 1 MiB partition alignment, live stub revalidation, and
+  /// mandatory removal-compatible pre-write receipt persistence before any
+  /// image write.
   public struct NativeTargetPartitioner: Sendable {
     public static let partitionAlignmentBytes: UInt64 = 1024 * 1024
-    public static let stubToleranceLowerRatio = 0.95
-    public static let stubToleranceUpperRatio = 1.05
-
-    private static let storePattern = #"^disk[0-9]+$"#
+    private static let storePattern = #"\Adisk[0-9]+\z"#
 
     private let runner: any TargetPartitionCommandRunning
 
     public init(runner: any TargetPartitionCommandRunning) {
       self.runner = runner
+    }
+
+    /// Integer-safe `[95%, 105%]` stub partition size bounds without floating
+    /// point precision loss or `UInt64(Double(...))` overflow.
+    public static func stubSizeToleranceRange(
+      for nominalStubSizeBytes: UInt64
+    ) throws -> ClosedRange<UInt64> {
+      guard nominalStubSizeBytes > 0 else {
+        throw TargetPartitioningError.invalidPlan("stub size must be positive")
+      }
+      let q = nominalStubSizeBytes / 100
+      let r = nominalStubSizeBytes % 100
+      let lower = q * 95 + (r * 95) / 100
+      let (qUpper, overflow1) = q.multipliedReportingOverflow(by: 105)
+      let (upper, overflow2) = qUpper.addingReportingOverflow((r * 105) / 100)
+      guard !overflow1, !overflow2, lower > 0, lower <= upper else {
+        throw TargetPartitioningError.invalidPlan("stub size overflows tolerance calculation")
+      }
+      return lower...upper
     }
 
     /// Aligns `value` upward to `partitionAlignmentBytes` (1 MiB) with overflow
@@ -496,9 +739,12 @@
     }
 
     /// Computes exact 1 MiB-aligned OS partition allocations for `plan`,
-    /// validating extent bounds, single expandable partition, and FAT labels.
+    /// optionally sizing against `actualStubSizeBytes` (from the live created
+    /// stub partition so a +5% actual stub never causes Root to overflow
+    /// `plan.offsetBytes + plan.lengthBytes`).
     public static func computeOSPartitionAllocations(
-      for plan: TargetPartitionPlan
+      for plan: TargetPartitionPlan,
+      actualStubSizeBytes: UInt64? = nil
     ) throws -> [PlannedOSPartitionAllocation] {
       try validatePlanBasics(plan)
       guard plan.osPartitions.count == 3,
@@ -525,7 +771,8 @@
         alignedSizes.append(aligned)
       }
 
-      let (minimumTotalBytes, totalOverflow) = plan.stubSizeBytes.addingReportingOverflow(
+      let effectiveStubBytes = actualStubSizeBytes ?? plan.stubSizeBytes
+      let (minimumTotalBytes, totalOverflow) = effectiveStubBytes.addingReportingOverflow(
         minimumOSBytes
       )
       guard !totalOverflow else {
@@ -538,7 +785,7 @@
         )
       }
 
-      let osTotalBytes = plan.lengthBytes - plan.stubSizeBytes
+      let osTotalBytes = plan.lengthBytes - effectiveStubBytes
       let expandBytes = osTotalBytes - minimumOSBytes
 
       return try zip(plan.osPartitions, alignedSizes).map { spec, aligned in
@@ -554,7 +801,10 @@
         }
         let fatLabel: String?
         switch spec.format {
-        case .fat32:
+        case .fat32(let volumeID):
+          if let volumeID, !TargetPartitionCommandBuilder.isValidFAT32VolumeID(volumeID) {
+            throw TargetPartitioningError.invalidPlan("invalid FAT32 volume_id")
+          }
           fatLabel = try TargetPartitionCommandBuilder.cleanedFAT32VolumeLabel(
             partitionName: spec.name,
             osName: plan.osName
@@ -571,9 +821,15 @@
     }
 
     /// Strictly read-only preflight before recording mutation intent
-    /// (`AsahiStage1Adapter.preflight_stage`). Returns an immutable disk
-    /// snapshot used to detect drift across intermediate checks.
-    public func preflight(plan: TargetPartitionPlan) throws -> TargetPartitionSnapshot {
+    /// (`AsahiStage1Adapter.preflight_stage`). Returns an immutable verified
+    /// disk snapshot required by `prepareTarget`.
+    public func preflight(
+      plan: TargetPartitionPlan,
+      prebootContext: PrebootMutationContext = .conservative
+    ) throws -> TargetPartitionSnapshot {
+      guard prebootContext.hasPrimaryOS else {
+        throw TargetPartitioningError.primaryOSUnavailable
+      }
       _ = try Self.computeOSPartitionAllocations(for: plan)
       let state = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
       try verifyAllAPFSContainersConsistent(in: state)
@@ -588,19 +844,35 @@
       case .free:
         _ = try locateApprovedFreeExtent(plan: plan, in: state)
       }
-      return TargetPartitionSnapshot(planDigest: plan.planDigest, state: state)
+      return TargetPartitionSnapshot(
+        planDigest: plan.planDigest,
+        state: state,
+        verifiedByPreflight: true
+      )
     }
 
-    /// Runs the second bracketed check (after optional `betweenChecks`, e.g.,
-    /// Preboot verification), verifies zero geometry drift, re-checks live
-    /// `MinimumSizePreferred` + `MinimumSizeNoGuard`, then executes
+    /// Runs the second bracketed check (requiring a verified `preflightSnapshot`
+    /// BEFORE invoking `betweenChecks`), verifies zero geometry drift, re-checks
+    /// live `MinimumSizePreferred` + `MinimumSizeNoGuard`, then executes
     /// `resizeContainer` (if `.resize`) and `addPartition` for the APFS stub.
+    ///
+    /// Every error after the first mutating command begins is wrapped in
+    /// `.mutationFailedAfterStart(...)` so uncertain disk state never looks
+    /// like a clean pre-mutation refusal.
     public func prepareTarget(
       plan: TargetPartitionPlan,
-      preflightSnapshot: TargetPartitionSnapshot? = nil,
-      prebootMayMutate: Bool = false,
+      preflightSnapshot: TargetPartitionSnapshot,
+      prebootContext: PrebootMutationContext = .conservative,
       betweenChecks: (() throws -> Void)? = nil
     ) throws -> PreparedStubTarget {
+      guard preflightSnapshot.verifiedByPreflight,
+        preflightSnapshot.planDigest == plan.planDigest
+      else {
+        throw TargetPartitioningError.unverifiedPreflightSnapshot
+      }
+      guard prebootContext.hasPrimaryOS else {
+        throw TargetPartitioningError.primaryOSUnavailable
+      }
       _ = try Self.computeOSPartitionAllocations(for: plan)
       var mutationAttempted = false
 
@@ -611,7 +883,7 @@
           let cleanAbort = evaluateCleanAbort(
             plan: plan,
             preflightSnapshot: preflightSnapshot,
-            prebootMayMutate: prebootMayMutate,
+            prebootContext: prebootContext,
             mutationAttempted: mutationAttempted
           )
           throw TargetPartitioningError.preMutationCheckFailed(
@@ -623,13 +895,13 @@
       }
 
       var state = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
-      if let preflightSnapshot {
-        let currentSnapshot = TargetPartitionSnapshot(planDigest: plan.planDigest, state: state)
-        guard preflightSnapshot.planDigest == plan.planDigest,
-          currentSnapshot == preflightSnapshot
-        else {
-          throw TargetPartitioningError.geometryDriftBeforeMutation
-        }
+      let currentSnapshot = TargetPartitionSnapshot(
+        planDigest: plan.planDigest,
+        state: state,
+        verifiedByPreflight: false
+      )
+      guard currentSnapshot.rows == preflightSnapshot.rows else {
+        throw TargetPartitioningError.geometryDriftBeforeMutation
       }
       try verifyAllAPFSContainersConsistent(in: state)
 
@@ -646,6 +918,7 @@
             partitionIdentifier: source.identifier,
             newSizeBytes: newSize
           )
+          state = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
         } catch {
           throw TargetPartitioningError.mutationFailedAfterStart(
             stage: .resizeContainer(partitionIdentifier: source.identifier, newSizeBytes: newSize),
@@ -653,7 +926,6 @@
             createdPartitionsSoFar: []
           )
         }
-        state = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
       }
 
       let freeExtent: (afterIdentifier: String, offsetBytes: UInt64, sizeBytes: UInt64)
@@ -689,56 +961,102 @@
         )
       }
 
-      let afterStubState = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
-      let stubPartition = try locateAndVerifyCreatedStub(
-        afterIdentifier: freeExtent.afterIdentifier,
-        plan: plan,
-        in: afterStubState
-      )
-      let evidence = try Self.encodeTargetEvidence(planDigest: plan.planDigest, stub: stubPartition)
-      return PreparedStubTarget(
-        planDigest: plan.planDigest,
-        partition: stubPartition,
-        targetEvidenceJSON: evidence
-      )
+      do {
+        let afterStubState = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
+        let stubPartition = try locateAndVerifyCreatedStub(
+          afterIdentifier: freeExtent.afterIdentifier,
+          plan: plan,
+          in: afterStubState
+        )
+        let evidence = try Self.encodeTargetEvidence(
+          planDigest: plan.planDigest,
+          stub: stubPartition
+        )
+        return PreparedStubTarget(
+          planDigest: plan.planDigest,
+          partition: stubPartition,
+          targetEvidenceJSON: evidence
+        )
+      } catch {
+        throw TargetPartitioningError.mutationFailedAfterStart(
+          stage: .verifyCreatedStub,
+          detail: String(describing: error),
+          createdPartitionsSoFar: []
+        )
+      }
     }
 
-    /// Creates EFI (`EFI - Omarc` FAT32), Linux Boot, and Linux Root partitions
-    /// immediately after `preparedStub`, and atomically writes + `fsync`s the
-    /// durable `PreWritePartitionReceipt` (and optional legacy removal receipt)
-    /// BEFORE any image population may begin.
+    /// Revalidates `preparedStub` against live disk state, creates EFI
+    /// (`EFI - Omarc` FAT32), Linux Boot, and Linux Root partitions sized to
+    /// the actual remaining extent after the live stub, and atomically writes
+    /// + `fsync`s the mandatory removal-compatible `.partitions.receipt` (and
+    /// optional extended receipt) BEFORE any image population may begin.
     public func createOSPartitionsAndRecordReceipt(
       plan: TargetPartitionPlan,
       preparedStub: PreparedStubTarget,
-      receiptURL: URL,
-      legacyRemovalReceiptURL: URL? = nil
+      removalPartitionsReceiptURL: URL,
+      extendedReceiptURL: URL? = nil
     ) throws -> PartitionedTargetLayout {
-      let allocations = try Self.computeOSPartitionAllocations(for: plan)
       guard preparedStub.planDigest == plan.planDigest,
-        preparedStub.partition.offsetBytes == plan.offsetBytes
+        preparedStub.partition.offsetBytes == plan.offsetBytes,
+        let expectedStubUUID = NativeRawPartitionWriter.canonicalUUID(
+          preparedStub.partition.uuid,
+          uppercase: true
+        )
       else {
         throw TargetPartitioningError.preparedStubVerificationFailed(
           "prepared stub does not match approved plan"
         )
       }
+
+      // Re-verify live stub partition UUID, type, offset, and size before creating OS partitions.
+      let liveBeforeOS = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
+      let tolerance = try Self.stubSizeToleranceRange(for: plan.stubSizeBytes)
+      let matchingStubs = liveBeforeOS.partitions.filter {
+        $0.identifier == preparedStub.partition.identifier
+          && NativeRawPartitionWriter.canonicalUUID($0.uuid, uppercase: true) == expectedStubUUID
+      }
+      guard matchingStubs.count == 1,
+        let liveStub = matchingStubs.first,
+        liveStub.contentType == "Apple_APFS",
+        liveStub.offsetBytes == plan.offsetBytes,
+        liveStub.sizeBytes == preparedStub.partition.sizeBytes,
+        tolerance.contains(liveStub.sizeBytes)
+      else {
+        throw TargetPartitioningError.preparedStubVerificationFailed(
+          "live APFS stub partition does not match prepared target"
+        )
+      }
+
+      // Size Root using the actual created stub size so a +5% stub never overflows planEnd.
+      let allocations = try Self.computeOSPartitionAllocations(
+        for: plan,
+        actualStubSizeBytes: liveStub.sizeBytes
+      )
       let planEnd = plan.offsetBytes + plan.lengthBytes
 
       var created = [StoragePartition]()
-      var seenUUIDs: Set<String> = [
-        NativeRawPartitionWriter.canonicalUUID(preparedStub.partition.uuid, uppercase: true)
-          ?? preparedStub.partition.uuid.uppercased()
-      ]
-      var previousPartition = preparedStub.partition
+      var seenUUIDs: Set<String> = [expectedStubUUID]
+      var previousPartition = liveStub
 
       for allocation in allocations {
         let spec = allocation.spec
         let filesystem = "%\(spec.partitionType)%"
+        let newPartition: StoragePartition
         do {
           try runner.addPartition(
             afterIdentifier: previousPartition.identifier,
             filesystem: filesystem,
             label: "%noformat%",
             sizeBytes: allocation.allocatedSizeBytes
+          )
+          let state = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
+          newPartition = try locateAndVerifyCreatedOSPartition(
+            allocation: allocation,
+            after: previousPartition,
+            planEndBytes: planEnd,
+            seenUUIDs: seenUUIDs,
+            in: state
           )
         } catch {
           throw TargetPartitioningError.mutationFailedAfterStart(
@@ -748,29 +1066,7 @@
               sizeBytes: allocation.allocatedSizeBytes
             ),
             detail: String(describing: error),
-            createdPartitionsSoFar: [preparedStub.partition] + created
-          )
-        }
-
-        let state = try runner.readLiveDiskState(storeIdentifier: plan.storeIdentifier)
-        let newPartition: StoragePartition
-        do {
-          newPartition = try locateAndVerifyCreatedOSPartition(
-            spec: spec,
-            after: previousPartition,
-            planEndBytes: planEnd,
-            seenUUIDs: seenUUIDs,
-            in: state
-          )
-        } catch let error as TargetPartitioningError {
-          throw TargetPartitioningError.mutationFailedAfterStart(
-            stage: .addOSPartition(
-              name: spec.name,
-              afterIdentifier: previousPartition.identifier,
-              sizeBytes: allocation.allocatedSizeBytes
-            ),
-            detail: String(describing: error),
-            createdPartitionsSoFar: [preparedStub.partition] + created
+            createdPartitionsSoFar: [liveStub] + created
           )
         }
 
@@ -781,7 +1077,11 @@
 
         if case .fat32(let volumeID) = spec.format {
           guard let label = allocation.fatVolumeLabel else {
-            throw TargetPartitioningError.invalidPlan("missing FAT32 volume label")
+            throw TargetPartitioningError.mutationFailedAfterStart(
+              stage: .formatFAT32(partitionIdentifier: newPartition.identifier, volumeLabel: ""),
+              detail: "missing FAT32 volume label",
+              createdPartitionsSoFar: [liveStub] + created
+            )
           }
           do {
             try runner.formatFAT32(
@@ -796,7 +1096,7 @@
                 volumeLabel: label
               ),
               detail: String(describing: error),
-              createdPartitionsSoFar: [preparedStub.partition] + created
+              createdPartitionsSoFar: [liveStub] + created
             )
           }
         }
@@ -805,9 +1105,10 @@
       }
 
       guard created.count == 3 else {
-        throw TargetPartitioningError.createdPartitionVerificationFailed(
-          name: "OS",
-          reason: "expected 3 OS partitions"
+        throw TargetPartitioningError.mutationFailedAfterStart(
+          stage: .recordPreWriteReceipt,
+          detail: "expected 3 OS partitions",
+          createdPartitionsSoFar: [liveStub] + created
         )
       }
       let efi = created[0]
@@ -817,10 +1118,10 @@
       let records: [PreWritePartitionRecord] = [
         PreWritePartitionRecord(
           role: .stub,
-          partitionIdentifier: preparedStub.partition.identifier,
-          uuid: preparedStub.partition.uuid,
-          offsetBytes: preparedStub.partition.offsetBytes,
-          sizeBytes: preparedStub.partition.sizeBytes
+          partitionIdentifier: liveStub.identifier,
+          uuid: liveStub.uuid,
+          offsetBytes: liveStub.offsetBytes,
+          sizeBytes: liveStub.sizeBytes
         ),
         PreWritePartitionRecord(
           role: .efi,
@@ -853,20 +1154,21 @@
       )
       do {
         try receipt.validate(planOffset: plan.offsetBytes, planLength: plan.lengthBytes)
-        try receipt.writeAtomically(to: receiptURL, legacyRemovalFormat: false)
-        if let legacyRemovalReceiptURL {
-          try receipt.writeAtomically(to: legacyRemovalReceiptURL, legacyRemovalFormat: true)
+        // Mandatory removal-compatible .partitions.receipt written BEFORE any image write.
+        try receipt.writeAtomically(to: removalPartitionsReceiptURL)
+        if let extendedReceiptURL {
+          try receipt.writeExtendedAtomically(to: extendedReceiptURL)
         }
       } catch {
         throw TargetPartitioningError.mutationFailedAfterStart(
           stage: .recordPreWriteReceipt,
           detail: String(describing: error),
-          createdPartitionsSoFar: [preparedStub.partition] + created
+          createdPartitionsSoFar: [liveStub] + created
         )
       }
 
       return PartitionedTargetLayout(
-        stub: preparedStub.partition,
+        stub: liveStub,
         efi: efi,
         boot: boot,
         root: root,
@@ -889,6 +1191,7 @@
       else {
         throw TargetPartitioningError.invalidPlan("invalid target extent or stub size")
       }
+      _ = try stubSizeToleranceRange(for: plan.stubSizeBytes)
       guard !plan.osName.isEmpty, plan.osName.count <= 80, !plan.osName.contains("/") else {
         throw TargetPartitioningError.invalidPlan("invalid OS name")
       }
@@ -1028,11 +1331,19 @@
       plan: TargetPartitionPlan,
       in state: LiveTargetDiskState
     ) throws -> (afterIdentifier: String, offsetBytes: UInt64, sizeBytes: UInt64) {
+      let requiredPredecessor: String?
+      switch plan.candidateKind {
+      case .free(let afterIdentifier):
+        requiredPredecessor = afterIdentifier
+      case .resize(let sourceIdentifier, _):
+        requiredPredecessor = sourceIdentifier
+      }
       let matches = state.diskSegments.compactMap {
         segment -> (afterIdentifier: String, offsetBytes: UInt64, sizeBytes: UInt64)? in
         guard case .freeSpace(let after, let offset, let size) = segment,
           offset == plan.offsetBytes,
-          size >= plan.lengthBytes
+          size >= plan.lengthBytes,
+          requiredPredecessor == nil || after == requiredPredecessor
         else {
           return nil
         }
@@ -1064,15 +1375,13 @@
       } else {
         candidate = nil
       }
-      let minStub = UInt64(Double(plan.stubSizeBytes) * Self.stubToleranceLowerRatio)
-      let maxStub = UInt64(Double(plan.stubSizeBytes) * Self.stubToleranceUpperRatio)
+      let tolerance = try Self.stubSizeToleranceRange(for: plan.stubSizeBytes)
       guard let stub = candidate,
         stub.identifier != afterIdentifier,
         NativeRawPartitionWriter.isValidPartitionIdentifier(stub.identifier),
         stub.contentType == "Apple_APFS",
         stub.offsetBytes == plan.offsetBytes,
-        stub.sizeBytes >= minStub,
-        stub.sizeBytes <= maxStub,
+        tolerance.contains(stub.sizeBytes),
         NativeRawPartitionWriter.canonicalUUID(stub.uuid, uppercase: true) != nil
       else {
         throw TargetPartitioningError.preparedStubVerificationFailed(
@@ -1083,12 +1392,13 @@
     }
 
     private func locateAndVerifyCreatedOSPartition(
-      spec: OSPartitionSpec,
+      allocation: PlannedOSPartitionAllocation,
       after previous: StoragePartition,
       planEndBytes: UInt64,
       seenUUIDs: Set<String>,
       in state: LiveTargetDiskState
     ) throws -> StoragePartition {
+      let spec = allocation.spec
       guard
         let prevIndex = state.partitions.firstIndex(where: { $0.identifier == previous.identifier }
         ),
@@ -1107,12 +1417,25 @@
         !seenUUIDs.contains(uuid),
         created.sizeBytes > 0,
         created.offsetBytes >= previous.endBytes,
+        created.offsetBytes - previous.endBytes <= Self.partitionAlignmentBytes,
         created.offsetBytes.addingReportingOverflow(created.sizeBytes).overflow == false,
         created.endBytes <= planEndBytes
       else {
         throw TargetPartitioningError.createdPartitionVerificationFailed(
           name: spec.name,
-          reason: "created partition geometry, UUID, or type violated the approved plan"
+          reason: "created partition geometry, gap, UUID, or type violated the approved plan"
+        )
+      }
+      // Enforce created partition size matches requested allocation within 1 MiB alignment slack.
+      let sizeDelta =
+        created.sizeBytes >= allocation.allocatedSizeBytes
+        ? created.sizeBytes - allocation.allocatedSizeBytes
+        : allocation.allocatedSizeBytes - created.sizeBytes
+      guard sizeDelta <= Self.partitionAlignmentBytes else {
+        throw TargetPartitioningError.createdPartitionVerificationFailed(
+          name: spec.name,
+          reason:
+            "created partition size (\(created.sizeBytes) B) drifted from requested (\(allocation.allocatedSizeBytes) B)"
         )
       }
       if let minimumImageBytes = spec.minimumImageBytes, created.sizeBytes < minimumImageBytes {
@@ -1127,13 +1450,13 @@
 
     private func evaluateCleanAbort(
       plan: TargetPartitionPlan,
-      preflightSnapshot: TargetPartitionSnapshot?,
-      prebootMayMutate: Bool,
+      preflightSnapshot: TargetPartitionSnapshot,
+      prebootContext: PrebootMutationContext,
       mutationAttempted: Bool
     ) -> Bool {
-      guard !prebootMayMutate,
+      guard !prebootContext.mayMutatePreboot,
         !mutationAttempted,
-        let preflightSnapshot,
+        preflightSnapshot.verifiedByPreflight,
         preflightSnapshot.planDigest == plan.planDigest
       else {
         return false
@@ -1147,8 +1470,11 @@
       } catch {
         return false
       }
-      return TargetPartitionSnapshot(planDigest: plan.planDigest, state: current)
-        == preflightSnapshot
+      return TargetPartitionSnapshot(
+        planDigest: plan.planDigest,
+        state: current,
+        verifiedByPreflight: false
+      ).rows == preflightSnapshot.rows
     }
 
     static func encodeTargetEvidence(planDigest: String, stub: StoragePartition) throws -> Data {

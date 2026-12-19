@@ -20,7 +20,10 @@
     case invalidESPMemberPath(String)
     case missingRequiredESPMember(String)
     case unsafeESPPath(String)
+    case invalidSigningRequirement(String)
+    case liveTargetVerificationFailed(String)
     case recoveryStagingFailed(String)
+    case recoveryStagingRollbackFailed(original: String, rollback: String)
     case installConfFailed(InSessionInstallConfError)
   }
 
@@ -187,7 +190,7 @@
     static let fdtMinimumHeaderBytes = 40
 
     private static let canonicalLowercaseUUIDPattern =
-      #"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"#
+      #"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z"#
 
     public static let commonStage1 = AuroraBoardStage1Spec(
       member: commonStage1Member,
@@ -386,9 +389,11 @@
     // MARK: - Path 2: Legacy m1n1 Chainload Appends
 
     /// Builds a legacy `m1n1` boot object matching `.28/osinstall.py:181-202`
-    /// and `.28/m1n1.py:3-11`, appending `chosen.asahi,efi-system-partition=...`,
-    /// `chainload=...`, optional extra config variables, optional Flattened
-    /// Device Trees (`0xD00DFEED`), and optional `u-boot.bin` payload.
+    /// and `.28/m1n1.py:3-11`: appends `chosen.asahi,efi-system-partition=...`,
+    /// optional `chainload=...`, newlines, and 4 trailing NUL bytes.
+    ///
+    /// `extraVariables`, `dtbs`, and `uBoot` are non-default opt-in extensions
+    /// (empty/`nil` in the standard upstream Stage 1 chainload path).
     public static func buildLegacyM1N1BootObject(
       baseImage: Data,
       efiPartitionUUID: String?,
@@ -531,15 +536,19 @@
     }
 
     /// Retargets an already-filled Mach-O Stage 1 to a new Stage 2 path,
-    /// delegating directly to `RecoveryAccountCore.Stage1Configuration.retargeted`
-    /// and `MachOBootObject.check`.
+    /// enforcing `__TEXT_EXEC` config-block containment BEFORE and AFTER
+    /// delegating to `RecoveryAccountCore.Stage1Configuration.retargeted`.
     public static func retargetMachOStage1(image: Data, stage2Path: String) throws -> Data {
       try validateStage2Path(stage2Path)
+      let textExecRange = try validatedMachOTextExecRange(image)
+      try requireSingleConfigBlock(in: image, inside: textExecRange)
       do {
-        try MachOBootObject.check(image)
         let retargeted = try Stage1Configuration.retargeted(image, stage2Path: stage2Path)
-        try MachOBootObject.check(retargeted)
+        let retargetedRange = try validatedMachOTextExecRange(retargeted)
+        try requireSingleConfigBlock(in: retargeted, inside: retargetedRange)
         return retargeted
+      } catch let error as BootAndRecoveryStagingError {
+        throw error
       } catch {
         throw BootAndRecoveryStagingError.invalidMachOStage1(error.localizedDescription)
       }
@@ -566,6 +575,30 @@
         throw BootAndRecoveryStagingError.invalidMachOStage1("__TEXT_EXEC range out of bounds")
       }
       return start..<end
+    }
+
+    private static func requireSingleConfigBlock(
+      in image: Data,
+      inside allowedRange: Range<Int>
+    ) throws {
+      let normalized = Data(image)
+      guard let firstRange = normalized.range(of: stage1Magic) else {
+        throw BootAndRecoveryStagingError.invalidStage1ConfigBlock(
+          "Aurora Stage 1 config block is missing"
+        )
+      }
+      if normalized.range(of: stage1Magic, in: firstRange.upperBound..<normalized.endIndex) != nil {
+        throw BootAndRecoveryStagingError.invalidStage1ConfigBlock(
+          "Aurora Stage 1 config block must occur exactly once"
+        )
+      }
+      let offset = firstRange.lowerBound
+      guard offset >= allowedRange.lowerBound, offset + stage1BlockBytes <= allowedRange.upperBound
+      else {
+        throw BootAndRecoveryStagingError.invalidStage1ConfigBlock(
+          "Aurora Stage 1 config block is outside allowed segment bounds"
+        )
+      }
     }
 
     private static func validateStage2Path(_ path: String) throws {
@@ -600,29 +633,9 @@
         throw BootAndRecoveryStagingError.invalidProxyWindow(proxyWindowMs)
       }
 
-      // Normalize indices to 0-based byte offsets.
       let normalized = Data(image)
-      guard let firstRange = normalized.range(of: stage1Magic) else {
-        throw BootAndRecoveryStagingError.invalidStage1ConfigBlock(
-          "Aurora Stage 1 config block is missing"
-        )
-      }
-      if normalized.range(of: stage1Magic, in: firstRange.upperBound..<normalized.endIndex) != nil {
-        throw BootAndRecoveryStagingError.invalidStage1ConfigBlock(
-          "Aurora Stage 1 config block must occur exactly once"
-        )
-      }
-      let offset = firstRange.lowerBound
-      guard offset >= allowedRange.lowerBound else {
-        throw BootAndRecoveryStagingError.invalidStage1ConfigBlock(
-          "Aurora Stage 1 config block precedes allowed image segment"
-        )
-      }
-      guard offset + stage1BlockBytes <= allowedRange.upperBound else {
-        throw BootAndRecoveryStagingError.invalidStage1ConfigBlock(
-          "Aurora Stage 1 config block extends past allowed image boundary"
-        )
-      }
+      try requireSingleConfigBlock(in: normalized, inside: allowedRange)
+      let offset = normalized.range(of: stage1Magic)!.lowerBound
 
       let versionOffset = offset + stage1Magic.count
       let versionBytes = Array(normalized[versionOffset..<(versionOffset + 4)])
@@ -668,13 +681,17 @@
   /// Computes and applies the exact per-board ESP file layout from an OS
   /// payload's `esp/` members, ensuring ONLY the board's required Stage 1 and
   /// Stage 2 boot payloads remain on the ESP (explicitly fixing #288 so
-  /// `stage1-j700.bin` and other foreign board Stage 1 binaries are NEVER left
-  /// on M1/M2 or unrelated ESPs).
+  /// `stage1-j700.bin` and other foreign board Stage 1/Stage 2 binaries — even
+  /// pre-existing or case-varied on FAT32 — are NEVER left on M1/M2/unrelated ESPs).
   public enum ESPBoardLayout {
     private static let confinedStage2MemberPattern =
-      #"^esp/m1n1/boot-ctxr(?:-[jk][0-9]+[a-z]*)?\.bin$"#
+      #"\Aesp/m1n1/boot-ctxr(?:-[jk][0-9]+[a-z]*)?\.bin\z"#
     private static let boardStage1MemberPattern =
-      #"^esp/aurora/stage1-[a-z0-9-]+\.bin$"#
+      #"\Aesp/aurora/stage1-[a-z0-9-]+\.bin\z"#
+    private static let staleAuroraStage1NamePattern =
+      #"\Astage1(?:-[a-z0-9-]+)?\.(?:bin|macho)\z"#
+    private static let staleM1N1Stage2NamePattern =
+      #"\Aboot-(?:j700|ctxr(?:-[jk][0-9]+[a-z]*)?)\.bin\z"#
 
     /// Returns a map from payload member (`"esp/..."`) to destination ESP
     /// relative path (`"..."`); omitted members are excluded/deleted from the ESP.
@@ -686,9 +703,11 @@
     ) throws -> [String: String] {
       let prefix = Stage1BootObjectBuilder.espSourcePrefix + "/"
       var uniqueMembers = Set<String>()
+      var uniqueLowercased = Set<String>()
       for member in members {
         guard member.hasPrefix(prefix),
-          uniqueMembers.insert(member).inserted
+          uniqueMembers.insert(member).inserted,
+          uniqueLowercased.insert(member.lowercased()).inserted
         else {
           throw BootAndRecoveryStagingError.invalidESPMemberPath(member)
         }
@@ -715,9 +734,6 @@
         }
       }
 
-      // Pre-Mach-O board-specific Stage 2 (e.g. esp/m1n1/boot-j700.bin on
-      // pre-Mach-O Neo images) replaces m1n1/boot.bin ONLY on that board when
-      // neither common raw nor confined Mach-O is active.
       let ownStage2: String?
       if isCommon || confined != nil
         || uniqueMembers.contains(Stage1BootObjectBuilder.machoStage1Member)
@@ -731,45 +747,43 @@
       }
 
       let knownBoardStage1Members = Set(
-        Stage1BootObjectBuilder.boardStage1Table.values.map(\.member)
-          + Stage1BootObjectBuilder.preMachOStage1Table.values.map(\.member)
+        (Stage1BootObjectBuilder.boardStage1Table.values.map(\.member)
+          + Stage1BootObjectBuilder.preMachOStage1Table.values.map(\.member))
+          .map { $0.lowercased() }
       )
-      let preMachOStage2Members = Set(Stage1BootObjectBuilder.preMachOStage2Table.values)
+      let preMachOStage2Members = Set(
+        Stage1BootObjectBuilder.preMachOStage2Table.values.map { $0.lowercased() }
+      )
 
       var layout = [String: String]()
       for member in uniqueMembers.sorted() {
         let relative = String(member.dropFirst(prefix.count))
+        let lowerMember = member.lowercased()
 
-        if let ownStage2, member == ownStage2 {
+        if let ownStage2, lowerMember == ownStage2.lowercased() {
           layout[member] = AuraStage1Format.standardStage2Path
           continue
         }
-        if let confined, member == confined.stage2Member {
+        if let confined, lowerMember == confined.stage2Member.lowercased() {
           layout[member] = AuraStage1Format.confinedStage2Path
           continue
         }
-        // Mach-O Stage 1 lives only in the enrolled boot object, never on ESP.
-        if member == Stage1BootObjectBuilder.machoStage1Member {
+        if lowerMember == Stage1BootObjectBuilder.machoStage1Member.lowercased() {
           continue
         }
-        // Drop any unselected confined Stage 2 variants.
-        if member.range(of: confinedStage2MemberPattern, options: .regularExpression) != nil {
+        if lowerMember.range(of: confinedStage2MemberPattern, options: .regularExpression) != nil {
           continue
         }
-        // Drop common raw Stage 1 unless common strategy was explicitly selected.
-        if member == Stage1BootObjectBuilder.commonStage1Member {
+        if lowerMember == Stage1BootObjectBuilder.commonStage1Member.lowercased() {
           if isCommon {
             layout[member] = relative
           }
           continue
         }
-        // Drop EVERY foreign/unselected board-specific Stage 1 binary (fixes #288:
-        // stage1-j700.bin and stage1-j613.bin NEVER remain on M1/M2 or other ESPs).
-        if knownBoardStage1Members.contains(member)
-          || member.range(of: boardStage1MemberPattern, options: .regularExpression) != nil
+        if knownBoardStage1Members.contains(lowerMember)
+          || lowerMember.range(of: boardStage1MemberPattern, options: .regularExpression) != nil
         {
-          if let selected = selectedBoardStage1, member == selected.member {
-            // Double-check firmware gate if caller passed osFirmware.
+          if let selected = selectedBoardStage1, lowerMember == selected.member.lowercased() {
             if let osFirmware, let required = selected.osFirmware, required != osFirmware {
               continue
             }
@@ -777,12 +791,12 @@
           }
           continue
         }
-        // Drop foreign pre-Mach-O Stage 2 files (e.g. boot-j700.bin on M1/M2/M4).
-        if preMachOStage2Members.contains(member) {
+        if preMachOStage2Members.contains(lowerMember) {
           continue
         }
-        // Drop generic m1n1/boot.bin when replaced by a board-specific pre-Mach-O Stage 2.
-        if ownStage2 != nil, member == Stage1BootObjectBuilder.standardStage2Member {
+        if ownStage2 != nil,
+          lowerMember == Stage1BootObjectBuilder.standardStage2Member.lowercased()
+        {
           continue
         }
 
@@ -791,10 +805,12 @@
       return layout
     }
 
-    /// Applies `layout` onto an already-extracted ESP root directory: renames
-    /// remapped board Stage 2 files, deletes all unselected/dropped files
-    /// (never following symlinks), prunes an empty `aurora/` directory if all
-    /// Stage 1 binaries were dropped, and removes AppleDouble `._*` sidecars.
+    /// Applies `layout` onto an extracted ESP root directory: renames remapped
+    /// board Stage 2 files, deletes all unselected payload members AND scans
+    /// `aurora/` and `m1n1/` case-insensitively to remove any pre-existing stale
+    /// foreign `stage1*.bin` / `stage1.macho` / `boot-*.bin` files (never
+    /// following symlinks), prunes an empty `aurora/` directory, and strips
+    /// genuine AppleDouble `._*` sidecars.
     public static func apply(
       layout: [String: String],
       allPayloadMembers: [String],
@@ -808,7 +824,7 @@
       }
 
       let prefix = Stage1BootObjectBuilder.espSourcePrefix + "/"
-      let installedTargets = Set(layout.values)
+      let installedTargetsLower = Set(layout.values.map { $0.lowercased() })
       let fm = FileManager.default
 
       for member in Set(allPayloadMembers).sorted() {
@@ -835,7 +851,7 @@
           guard rename(copiedURL.path, targetURL.path) == 0 else {
             throw BootAndRecoveryStagingError.unsafeESPPath(targetURL.path)
           }
-        } else if !installedTargets.contains(copied) {
+        } else if !installedTargetsLower.contains(copied.lowercased()) {
           var status = stat()
           if lstat(copiedURL.path, &status) == 0 {
             guard (status.st_mode & S_IFMT) == S_IFREG else {
@@ -847,6 +863,23 @@
           }
         }
       }
+
+      // Case-insensitive sweep of aurora/ and m1n1/ for stale foreign boot
+      // artifacts already sitting on the ESP outside `allPayloadMembers`.
+      try sweepStaleBootFiles(
+        inSubdirectory: "aurora",
+        pattern: staleAuroraStage1NamePattern,
+        under: espRoot,
+        rootDevice: rootStat.st_dev,
+        allowedTargetsLower: installedTargetsLower
+      )
+      try sweepStaleBootFiles(
+        inSubdirectory: "m1n1",
+        pattern: staleM1N1Stage2NamePattern,
+        under: espRoot,
+        rootDevice: rootStat.st_dev,
+        allowedTargetsLower: installedTargetsLower
+      )
 
       // Prune empty `aurora` directory when all board Stage 1 files were removed.
       let auroraDir = espRoot.appendingPathComponent("aurora", isDirectory: true)
@@ -860,6 +893,108 @@
       }
 
       try RecoveryBundleInventory.removeAppleDoubleSidecars(under: espRoot)
+    }
+
+    private static func sweepStaleBootFiles(
+      inSubdirectory subdirectory: String,
+      pattern: String,
+      under espRoot: URL,
+      rootDevice: dev_t,
+      allowedTargetsLower: Set<String>
+    ) throws {
+      let rootFD = Darwin.open(
+        espRoot.path,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      )
+      guard rootFD >= 0 else {
+        throw BootAndRecoveryStagingError.unsafeESPPath(espRoot.path)
+      }
+      defer { Darwin.close(rootFD) }
+
+      // Locate matching directory case-insensitively on FAT32/APFS.
+      guard let dir = fdopendir(dup(rootFD)) else {
+        throw BootAndRecoveryStagingError.unsafeESPPath(espRoot.path)
+      }
+      var matchedDirName: String?
+      while true {
+        errno = 0
+        guard let entry = readdir(dir) else {
+          if errno != 0 {
+            closedir(dir)
+            throw BootAndRecoveryStagingError.unsafeESPPath(espRoot.path)
+          }
+          break
+        }
+        guard let name = RecoveryBundleInventory.strictEntryName(from: entry.pointee) else {
+          closedir(dir)
+          throw BootAndRecoveryStagingError.unsafeESPPath(espRoot.path)
+        }
+        if name.lowercased() == subdirectory.lowercased() {
+          matchedDirName = name
+          break
+        }
+      }
+      closedir(dir)
+
+      guard let actualSubdir = matchedDirName else { return }
+      let subFD = openat(
+        rootFD,
+        actualSubdir,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      )
+      guard subFD >= 0 else {
+        if errno == ELOOP || errno == ENOTDIR {
+          throw BootAndRecoveryStagingError.unsafeESPPath(actualSubdir)
+        }
+        return
+      }
+      var subStat = stat()
+      guard fstat(subFD, &subStat) == 0,
+        (subStat.st_mode & S_IFMT) == S_IFDIR,
+        subStat.st_dev == rootDevice
+      else {
+        Darwin.close(subFD)
+        throw BootAndRecoveryStagingError.unsafeESPPath(actualSubdir)
+      }
+      guard let subStream = fdopendir(subFD) else {
+        Darwin.close(subFD)
+        throw BootAndRecoveryStagingError.unsafeESPPath(actualSubdir)
+      }
+      defer { closedir(subStream) }
+
+      var entries = [String]()
+      while true {
+        errno = 0
+        guard let entry = readdir(subStream) else {
+          if errno != 0 {
+            throw BootAndRecoveryStagingError.unsafeESPPath(actualSubdir)
+          }
+          break
+        }
+        guard let name = RecoveryBundleInventory.strictEntryName(from: entry.pointee) else {
+          throw BootAndRecoveryStagingError.unsafeESPPath(actualSubdir)
+        }
+        if name == "." || name == ".." { continue }
+        entries.append(name)
+      }
+
+      for name in entries.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
+        let lowerName = name.lowercased()
+        guard lowerName.range(of: pattern, options: .regularExpression) != nil else { continue }
+        let normalizedRelative = "\(subdirectory.lowercased())/\(lowerName)"
+        guard !allowedTargetsLower.contains(normalizedRelative) else { continue }
+
+        var itemStat = stat()
+        guard fstatat(dirfd(subStream), name, &itemStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+          continue
+        }
+        guard (itemStat.st_mode & S_IFMT) == S_IFREG, itemStat.st_dev == rootDevice else {
+          throw BootAndRecoveryStagingError.unsafeESPPath("\(actualSubdir)/\(name)")
+        }
+        guard unlinkat(dirfd(subStream), name, 0) == 0 else {
+          throw BootAndRecoveryStagingError.unsafeESPPath("\(actualSubdir)/\(name)")
+        }
+      }
     }
 
     private static func safeChildURL(relative: String, under root: URL) throws -> URL {
@@ -886,7 +1021,7 @@
     }
   }
 
-  // MARK: - Fresh Single-Pass Recovery Staging & BootAndRecoveryStager
+  // MARK: - Live Target Verification & Fresh Single-Pass Recovery Staging
 
   /// Source owner bootstrap record embedded in `install-config.json` (matching
   /// `omarchy_recovery.source_bootstrap`).
@@ -936,6 +1071,25 @@
       else {
         throw BootAndRecoveryStagingError.invalidUUID(espUUID)
       }
+      if let bootstrap {
+        guard bootstrap.mode == "source-volume-owner",
+          !bootstrap.ownerUUIDs.isEmpty, bootstrap.ownerUUIDs.count <= 32,
+          Set(bootstrap.ownerUUIDs).count == bootstrap.ownerUUIDs.count,
+          NativeRawPartitionWriter.canonicalUUID(bootstrap.sourceSystemUUID, uppercase: true)
+            == bootstrap.sourceSystemUUID,
+          NativeRawPartitionWriter.canonicalUUID(bootstrap.sourceGroupUUID, uppercase: true)
+            == bootstrap.sourceGroupUUID,
+          bootstrap.sourceSystemUUID != target.systemUUID,
+          bootstrap.sourceGroupUUID != target.groupUUID,
+          bootstrap.ownerUUIDs.allSatisfy({
+            NativeRawPartitionWriter.canonicalUUID($0, uppercase: true) == $0
+          })
+        else {
+          throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+            "invalid source owner bootstrap binding"
+          )
+        }
+      }
       self.schema = 2
       self.volumeName = target.volumeName
       self.systemUUID = target.systemUUID
@@ -979,6 +1133,124 @@
       case stage2Path
       case bootstrap
       case allowCustomBootArguments
+    }
+  }
+
+  /// Helper-verified host, volume, and bootstrap context returned by
+  /// `LiveRecoveryStagingVerifying` before fresh Recovery staging trusts any
+  /// mount path, boot mode, or device identity (`omarchy_recovery.py:215-271`).
+  public struct VerifiedFreshRecoveryContext: Equatable, Sendable {
+    public let deviceIdentifier: String
+    public let chipID: UInt64
+    public let verifiedTarget: RecoveryAccountTarget
+    public let verifiedESPUUID: String
+    public let verifiedBootstrap: RecoverySourceBootstrap?
+    public let expectedJournalOwner: uid_t
+
+    public init(
+      deviceIdentifier: String,
+      chipID: UInt64,
+      verifiedTarget: RecoveryAccountTarget,
+      verifiedESPUUID: String,
+      verifiedBootstrap: RecoverySourceBootstrap?,
+      expectedJournalOwner: uid_t = 0
+    ) {
+      self.deviceIdentifier = deviceIdentifier
+      self.chipID = chipID
+      self.verifiedTarget = verifiedTarget
+      self.verifiedESPUUID = verifiedESPUUID
+      self.verifiedBootstrap = verifiedBootstrap
+      self.expectedJournalOwner = expectedJournalOwner
+    }
+  }
+
+  /// Verifies host firmware identity, target stub/Preboot/ESP live diskutil
+  /// identities, and source owner bootstrap before fresh Recovery staging.
+  public protocol LiveRecoveryStagingVerifying: Sendable {
+    func verify(request: FreshRecoveryStagingRequest) throws -> VerifiedFreshRecoveryContext
+  }
+
+  /// Live helper verifier checking `IOKitHostFirmwareReader` and `diskutil info`
+  /// on the target stub System, Preboot, and ESP mounts (`omarchy_recovery.py:246-277`).
+  public struct HelperLiveRecoveryStagingVerifier: LiveRecoveryStagingVerifying {
+    private let hostReader: any HostFirmwareReading
+    private let diskInfo: @Sendable (String) throws -> [String: Any]
+    private let expectedJournalOwner: uid_t
+
+    public init(
+      hostReader: any HostFirmwareReading = IOKitHostFirmwareReader(),
+      diskInfo: (@Sendable (String) throws -> [String: Any])? = nil,
+      expectedJournalOwner: uid_t = 0
+    ) {
+      self.hostReader = hostReader
+      self.diskInfo = diskInfo ?? { try AccountNativeCommand.disk($0) }
+      self.expectedJournalOwner = expectedJournalOwner
+    }
+
+    public func verify(request: FreshRecoveryStagingRequest) throws -> VerifiedFreshRecoveryContext
+    {
+      try request.target.validate()
+      guard
+        let canonicalESP = NativeRawPartitionWriter.canonicalUUID(
+          request.espUUID, uppercase: true)
+      else {
+        throw BootAndRecoveryStagingError.invalidUUID(request.espUUID)
+      }
+      let host: HostFirmwareProfile
+      let hostDeviceID: String
+      do {
+        host = try hostReader.read()
+        hostDeviceID = try host.normalizedDeviceIdentifier()
+      } catch {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "unable to read live host firmware identity: \(error)"
+        )
+      }
+      guard hostDeviceID == request.deviceIdentifier else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "device identifier mismatch: host=\(hostDeviceID), request=\(request.deviceIdentifier)"
+        )
+      }
+      let chipID = UInt64(host.chipID)
+      let usesWindow = AuraStage1Format.usesExecuteWindow(chipID: chipID)
+      if !usesWindow, request.bootMode != .raw {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "non-execute-window chip cannot stage Mach-O Recovery boot mode"
+        )
+      }
+      if usesWindow, hostDeviceID != "apple,j700", request.bootMode != .macho {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "execute-window chip requires Mach-O Recovery boot mode"
+        )
+      }
+
+      let systemInfo = try diskInfo(request.systemVolumeURL.path)
+      let prebootInfo = try diskInfo(request.target.prebootUUID)
+      let espInfo = try diskInfo(request.espMountURL.path)
+
+      guard
+        (systemInfo["VolumeUUID"] as? String)?.uppercased() == request.target.systemUUID,
+        (systemInfo["APFSVolumeGroupID"] as? String)?.uppercased() == request.target.groupUUID,
+        (systemInfo["VolumeName"] as? String) == request.target.volumeName,
+        (systemInfo["MountPoint"] as? String) == request.systemVolumeURL.path,
+        (prebootInfo["VolumeUUID"] as? String)?.uppercased() == request.target.prebootUUID,
+        (espInfo["DiskUUID"] as? String)?.uppercased() == canonicalESP,
+        (espInfo["Content"] as? String) == "EFI",
+        (espInfo["MountPoint"] as? String) == request.espMountURL.path
+      else {
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "native Recovery target volume identities changed"
+        )
+      }
+
+      return VerifiedFreshRecoveryContext(
+        deviceIdentifier: hostDeviceID,
+        chipID: chipID,
+        verifiedTarget: request.target,
+        verifiedESPUUID: canonicalESP,
+        verifiedBootstrap: request.bootstrap,
+        expectedJournalOwner: expectedJournalOwner
+      )
     }
   }
 
@@ -1036,9 +1308,10 @@
   }
 
   /// Coordinates all 4 Stage 1 boot-object paths, per-board ESP layout,
-  /// in-session `omarchy/install.conf` staging, and single-pass fresh Recovery
-  /// staging (verified by exact bundle inventory + helper-enforced signing
-  /// identity + compiled capability ceilings).
+  /// target-bound in-session `omarchy/install.conf` staging, and single-pass
+  /// fresh Recovery staging (exact `omarchy_recovery.py` crash-resumable
+  /// publication journal, non-destructive resume, helper-enforced signing
+  /// identity, live host/target verification, and compiled capability ceilings).
   public final class BootAndRecoveryStager: @unchecked Sendable {
     public static let requiredVendorFirmware = [
       "vendorfw/firmware.tar",
@@ -1046,35 +1319,49 @@
       "vendorfw/manifest.txt",
     ]
     public static let optionalVendorFirmware = "vendorfw/u-boot/asmedia/asm2214a-apple.bin"
+    public static let maxPublicationJournalBytes = 128 << 10
+    public static let maxLegacyStep2Bytes = 64 << 10
+    public static let maxLaunchMarkerBytes = 16 << 10
 
-    private let installConfWriter: InSessionInstallConfWriter
+    private let installConfWriter: InSessionInstallConfWriter?
     private let signatureVerifier: any BundleCodeSigningVerifying
+    private let targetVerifier: any LiveRecoveryStagingVerifying
 
     public init(
-      installConfWriter: InSessionInstallConfWriter = InSessionInstallConfWriter(),
-      signatureVerifier: any BundleCodeSigningVerifying = LiveCodesignBundleVerifier()
+      installConfWriter: InSessionInstallConfWriter? = nil,
+      signatureVerifier: any BundleCodeSigningVerifying = LiveCodesignBundleVerifier(),
+      targetVerifier: any LiveRecoveryStagingVerifying = HelperLiveRecoveryStagingVerifier()
     ) {
       self.installConfWriter = installConfWriter
       self.signatureVerifier = signatureVerifier
+      self.targetVerifier = targetVerifier
     }
 
-    /// Writes `omarchy/install.conf` directly into the currently mounted ESP,
-    /// enforcing replay prevention, descriptor-relative writes, `st_dev` checks,
-    /// atomic rename, fsync, readback, and saved-but-unconfirmed semantics.
+    /// Writes `omarchy/install.conf` directly into the currently mounted ESP
+    /// bound to the approved completed installation extent.
     public func stageInstallConf(
       _ conf: InstallConf,
-      partitionIdentifier: String,
+      storeIdentifier: String,
+      offsetBytes: UInt64,
+      lengthBytes: UInt64,
       mountedAt espRoot: URL,
       operation: EngineHandoffOperation = .install,
-      nextAction: InstallerNextAction = .enterRecovery
+      nextAction: InstallerNextAction = .enterRecovery,
+      retryAuthorization: InSessionInstallConfRetryAuthorization? = nil
     ) throws -> InstallConfHandoff {
+      guard let installConfWriter else {
+        throw BootAndRecoveryStagingError.installConfFailed(.targetMismatch)
+      }
       do {
         return try installConfWriter.write(
           conf,
-          partitionIdentifier: partitionIdentifier,
+          storeIdentifier: storeIdentifier,
+          offsetBytes: offsetBytes,
+          lengthBytes: lengthBytes,
           mountedAt: espRoot,
           operation: operation,
-          nextAction: nextAction
+          nextAction: nextAction,
+          retryAuthorization: retryAuthorization
         )
       } catch let error as InSessionInstallConfError {
         throw BootAndRecoveryStagingError.installConfFailed(error)
@@ -1083,23 +1370,33 @@
 
     /// Stages the native Recovery app + external `Aurora/Recovery/InstallData`
     /// + `.IAPhysicalMedia` + relative `step2.sh` + `/setup` launcher in one
-    /// verified pass so `RecoveryAccountHandoff` can skip any redundant copy.
+    /// verified pass matching `omarchy_recovery.py:372-502`.
     public func stageFreshRecovery(
       _ request: FreshRecoveryStagingRequest
     ) throws -> FreshRecoveryStagingResult {
       let fm = FileManager.default
+
+      // 1. Enforce helper-derived Recovery signing requirement format BEFORE use.
+      guard HelperCodeSigningIdentity.isAcceptedRecoveryRequirement(request.signingRequirement)
+      else {
+        throw BootAndRecoveryStagingError.invalidSigningRequirement(request.signingRequirement)
+      }
+
+      // 2. Verify live host hardware identity, target stub/Preboot/ESP mounts,
+      //    chip boot-mode compatibility, and bootstrap binding inside the helper.
+      let verifiedContext = try targetVerifier.verify(request: request)
       let configuration = try RecoveryInstallConfiguration(
-        target: request.target,
-        espUUID: request.espUUID,
+        target: verifiedContext.verifiedTarget,
+        espUUID: verifiedContext.verifiedESPUUID,
         bootMode: request.bootMode,
-        deviceIdentifier: request.deviceIdentifier,
-        bootstrap: request.bootstrap
+        deviceIdentifier: verifiedContext.deviceIdentifier,
+        bootstrap: verifiedContext.verifiedBootstrap
       )
 
-      // 1. Validate source template exact inventory + helper-enforced signature.
-      let templateInventory: RecoveryBundleInventory
+      // 3. Validate source template exact audit (inventory + modes + cleanliness) + signature.
+      let templateAudit: RecoveryBundleAudit
       do {
-        templateInventory = try RecoveryBundleInventory.compute(
+        templateAudit = try RecoveryBundleInventory.computeAudit(
           for: request.templateAppURL,
           options: request.walkOptions
         )
@@ -1108,6 +1405,7 @@
           "source Recovery template inventory invalid: \(error)"
         )
       }
+      let templateInventory = templateAudit.inventory
       if let manifestURL = request.templateManifestURL {
         let manifestData = try AtomicProtectedFileWriter.readRegularFile(
           at: manifestURL,
@@ -1138,27 +1436,29 @@
         )
       }
 
-      // 2. Read finalized per-install payloads (never embedded in the template).
+      // 4. Read finalized per-install payloads (never embedded in the template).
       let stage1Bytes = try readBoundedPayload(at: request.bootObjectURL, maxBytes: 256 << 20)
       let stage2MaxBytes =
         request.bootMode == .macho ? Stage1BootObjectBuilder.maxConfinedStage2Bytes : (256 << 20)
-      let stage2URL = request.espMountURL.appendingPathComponent(
-        request.bootMode.stage2ESPPath,
-        isDirectory: false
+      let stage2Bytes = try readRelativeBoundedPayload(
+        under: request.espMountURL,
+        relativePath: request.bootMode.stage2ESPPath,
+        maxBytes: stage2MaxBytes
       )
-      let stage2Bytes = try readBoundedPayload(at: stage2URL, maxBytes: stage2MaxBytes)
       var firmwareFiles = [String: Data]()
       for relative in Self.requiredVendorFirmware {
         let limit = relative.hasSuffix(".txt") ? (1 << 20) : (256 << 20)
-        let bytes = try readBoundedPayload(
-          at: request.espMountURL.appendingPathComponent(relative, isDirectory: false),
+        firmwareFiles[relative] = try readRelativeBoundedPayload(
+          under: request.espMountURL,
+          relativePath: relative,
           maxBytes: limit
         )
-        firmwareFiles[relative] = bytes
       }
       guard
         let manifestText = String(
-          data: firmwareFiles["vendorfw/manifest.txt"] ?? Data(), encoding: .utf8),
+          data: firmwareFiles["vendorfw/manifest.txt"] ?? Data(),
+          encoding: .utf8
+        ),
         !manifestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       else {
         throw BootAndRecoveryStagingError.recoveryStagingFailed(
@@ -1171,8 +1471,9 @@
       )
       var optionalStat = stat()
       if lstat(optionalFirmwareURL.path, &optionalStat) == 0 {
-        firmwareFiles[Self.optionalVendorFirmware] = try readBoundedPayload(
-          at: optionalFirmwareURL,
+        firmwareFiles[Self.optionalVendorFirmware] = try readRelativeBoundedPayload(
+          under: request.espMountURL,
+          relativePath: Self.optionalVendorFirmware,
           maxBytes: 16 << 20
         )
       }
@@ -1185,10 +1486,11 @@
         payloadFiles[name] = bytes
       }
 
-      // 3. Validate existing stub launch marker & legacy step2.sh paths.
+      // 5. Validate existing stub launch marker & legacy step2.sh (strictly bounded
+      //    so journal fits safely inside the 128 KiB trust ceiling).
       let system = request.systemVolumeURL
       let markerURL = system.appendingPathComponent(".IAPhysicalMedia")
-      let markerBytes = try readBoundedPayload(at: markerURL, maxBytes: 65_536)
+      let markerBytes = try readBoundedPayload(at: markerURL, maxBytes: Self.maxLaunchMarkerBytes)
       guard
         var launchPlist = try PropertyListSerialization.propertyList(
           from: markerBytes,
@@ -1204,7 +1506,9 @@
         options: 0
       )
       var markerStat = stat()
-      guard lstat(markerURL.path, &markerStat) == 0 else {
+      guard lstat(markerURL.path, &markerStat) == 0,
+        (markerStat.st_mode & S_IFMT) == S_IFREG
+      else {
         throw BootAndRecoveryStagingError.recoveryStagingFailed("missing .IAPhysicalMedia")
       }
       let markerMode = mode_t(markerStat.st_mode & 0o777)
@@ -1212,7 +1516,10 @@
       let legacyStep2URL = system.appendingPathComponent(
         "Finish Installation.app/Contents/Resources/step2.sh"
       )
-      let originalStep2Bytes = try readBoundedPayload(at: legacyStep2URL, maxBytes: 1 << 20)
+      let originalStep2Bytes = try readBoundedPayload(
+        at: legacyStep2URL,
+        maxBytes: Self.maxLegacyStep2Bytes
+      )
       let relativeLauncher =
         Data(
           """
@@ -1223,7 +1530,8 @@
           """.utf8
         ) + Data([0x0A])
 
-      // 4. Encode install-config.json & AuraPayloads/manifest.json.
+      // 6. Encode install-config.json, AuraPayloads/manifest.json, and exact
+      //    omarchy_recovery.py:430-448 publication journal identity.
       let encoder = JSONEncoder()
       encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
       let configJSON = try encoder.encode(configuration) + Data([0x0A])
@@ -1233,186 +1541,488 @@
         payloadFiles: payloadFiles
       )
 
-      // 5. Stage immutable app and external InstallData atomically into scratch.
-      let destinationAppURL = system.appendingPathComponent(
-        InstallerProductIdentity.recoveryAppBundleName,
-        isDirectory: true
-      )
-      let installDataURL = try RecoveryInstallData.directory(system: system)
-      let scratchURL = system.appendingPathComponent(
-        ".omarchy-recovery-stage-\(UUID().uuidString.lowercased())",
-        isDirectory: true
-      )
-      try fm.createDirectory(
-        at: scratchURL,
-        withIntermediateDirectories: false,
-        attributes: [.posixPermissions: 0o700]
-      )
-      defer { try? fm.removeItem(at: scratchURL) }
-
-      let stagedAppURL = scratchURL.appendingPathComponent(
-        InstallerProductIdentity.recoveryAppBundleName,
-        isDirectory: true
-      )
-      try copyBundleWithoutAppleDouble(from: request.templateAppURL, to: stagedAppURL)
-      try fm.setAttributes(
-        [.posixPermissions: 0o755],
-        ofItemAtPath: stagedAppURL.appendingPathComponent(
-          RecoveryBundleInventory.executableRelativePath
-        ).path
+      let templateCanonicalBytes = try templateInventory.encodedManifestData()
+      let expectedIdentity = RecoveryPublicationIdentity(
+        configuration: configuration,
+        files: payloadFiles.mapValues { SHA256Digest(hashing: $0).hexadecimal },
+        template: SHA256Digest(hashing: templateCanonicalBytes).hexadecimal
       )
 
-      let stagedInventory: RecoveryBundleInventory
-      do {
-        stagedInventory = try RecoveryBundleInventory.compute(
-          for: stagedAppURL,
-          options: request.walkOptions
-        )
-      } catch {
-        throw BootAndRecoveryStagingError.recoveryStagingFailed(
-          "staged Recovery app inventory verification failed"
-        )
-      }
-      guard stagedInventory == templateInventory else {
-        throw BootAndRecoveryStagingError.recoveryStagingFailed(
-          "staged Recovery app differs from approved template inventory"
-        )
-      }
-      do {
-        try signatureVerifier.verifyBundle(
-          at: stagedAppURL,
-          requirement: request.signingRequirement
-        )
-      } catch {
-        throw BootAndRecoveryStagingError.recoveryStagingFailed(
-          "staged Recovery app failed signature verification"
-        )
-      }
-      try RecoveryFileTransaction.flushTree(stagedAppURL)
-
-      let stagedDataURL = scratchURL.appendingPathComponent("InstallData", isDirectory: true)
-      try fm.createDirectory(
-        at: stagedDataURL,
-        withIntermediateDirectories: false,
-        attributes: [.posixPermissions: 0o700]
-      )
-      try AtomicProtectedFileWriter.write(
-        configJSON,
-        to: stagedDataURL.appendingPathComponent("install-config.json"),
-        mode: 0o600
-      )
-      let payloadsRoot = stagedDataURL.appendingPathComponent("AuraPayloads", isDirectory: true)
-      for (relativeName, bytes) in payloadFiles.sorted(by: { $0.key < $1.key }) {
-        let outputURL = payloadsRoot.appendingPathComponent(relativeName)
-        try fm.createDirectory(
-          at: outputURL.deletingLastPathComponent(),
-          withIntermediateDirectories: true,
-          attributes: [.posixPermissions: 0o700]
-        )
-        try AtomicProtectedFileWriter.write(bytes, to: outputURL, mode: 0o600)
-      }
-      try AtomicProtectedFileWriter.write(
-        manifestJSON,
-        to: payloadsRoot.appendingPathComponent("manifest.json"),
-        mode: 0o600
-      )
-      try RecoveryFileTransaction.flushTree(stagedDataURL)
-
-      // 6. Write crash-resumable publication journal before exposing either root.
       let pendingURL = system.appendingPathComponent(".omarchy-recovery-publication.json")
+      let journal: RecoveryPublicationJournal
       var pendingStat = stat()
-      if lstat(pendingURL.path, &pendingStat) == 0,
-        (pendingStat.st_mode & S_IFMT) == S_IFLNK
-      {
-        throw BootAndRecoveryStagingError.recoveryStagingFailed(
-          "unsafe Recovery publication journal"
-        )
-      }
-      struct PublicationJournal: Codable {
-        let identityDigest: String
-        let launcherBase64: String
-        let markerBase64: String
-        let markerMode: UInt16
-      }
-      let identitySeed =
-        configJSON + manifestJSON + (try templateInventory.encodedManifestData())
-      let expectedIdentityDigest = SHA256Digest(hashing: identitySeed).hexadecimal
-      let journal: PublicationJournal
       if lstat(pendingURL.path, &pendingStat) == 0 {
+        guard (pendingStat.st_mode & S_IFMT) == S_IFREG,
+          pendingStat.st_uid == verifiedContext.expectedJournalOwner,
+          (pendingStat.st_mode & 0o077) == 0,
+          pendingStat.st_size > 0,
+          pendingStat.st_size <= Int64(Self.maxPublicationJournalBytes)
+        else {
+          throw BootAndRecoveryStagingError.recoveryStagingFailed(
+            "Recovery publication record is not trusted"
+          )
+        }
         let existingBytes = try AtomicProtectedFileWriter.readRegularFile(
           at: pendingURL,
-          maximumBytes: 128 << 10
+          requiredOwner: verifiedContext.expectedJournalOwner,
+          rejectGroupOrWorldWritable: true,
+          maximumBytes: Self.maxPublicationJournalBytes
         )
         guard
-          let existing = try? JSONDecoder().decode(PublicationJournal.self, from: existingBytes),
-          existing.identityDigest == expectedIdentityDigest
+          let rawJournal = try? JSONSerialization.jsonObject(with: existingBytes) as? [String: Any],
+          Set(rawJournal.keys) == ["identity", "launcher", "marker", "markerMode"],
+          let existing = try? JSONDecoder().decode(
+            RecoveryPublicationJournal.self,
+            from: existingBytes
+          ),
+          existing.identity == expectedIdentity,
+          let savedLauncher = Data(base64Encoded: existing.launcher),
+          savedLauncher.count <= Self.maxLegacyStep2Bytes,
+          let savedMarker = Data(base64Encoded: existing.marker),
+          savedMarker.count <= Self.maxLaunchMarkerBytes,
+          (0...0o777).contains(existing.markerMode)
         else {
           throw BootAndRecoveryStagingError.recoveryStagingFailed(
             "interrupted Recovery publication belongs to another operation"
           )
         }
         journal = existing
+      } else if errno == ENOENT {
+        journal = RecoveryPublicationJournal(
+          identity: expectedIdentity,
+          launcher: originalStep2Bytes.base64EncodedString(),
+          marker: markerBytes.base64EncodedString(),
+          markerMode: Int(markerMode)
+        )
       } else {
-        journal = PublicationJournal(
-          identityDigest: expectedIdentityDigest,
-          launcherBase64: originalStep2Bytes.base64EncodedString(),
-          markerBase64: markerBytes.base64EncodedString(),
-          markerMode: UInt16(markerMode)
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "cannot inspect Recovery publication record"
         )
       }
-      let journalData = try encoder.encode(journal) + Data([0x0A])
-      try AtomicProtectedFileWriter.write(journalData, to: pendingURL, mode: 0o600)
 
-      // 7. Publish InstallData and App atomically, then update step2.sh + marker.
-      let installDataParent = installDataURL.deletingLastPathComponent()
-      try fm.createDirectory(
-        at: installDataParent,
-        withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700]
+      // 7. Non-destructive resume check (omarchy_recovery.py:449-453): if either
+      //    destination root already exists, verify it matches this exact
+      //    operation — NEVER delete an existing root before replacement!
+      let destinationAppURL = system.appendingPathComponent(
+        InstallerProductIdentity.recoveryAppBundleName,
+        isDirectory: true
       )
-      if fm.fileExists(atPath: installDataURL.path) {
-        try fm.removeItem(at: installDataURL)
-      }
-      try fm.moveItem(at: stagedDataURL, to: installDataURL)
-      try RecoveryFileTransaction.flushDirectory(installDataParent)
+      let installDataURL = try RecoveryInstallData.directory(system: system)
 
-      if fm.fileExists(atPath: destinationAppURL.path) {
-        try fm.removeItem(at: destinationAppURL)
-      }
-      try fm.moveItem(at: stagedAppURL, to: destinationAppURL)
-      try RecoveryFileTransaction.flushDirectory(system)
+      let destinationAppExists = try verifyExistingDestinationAppIfPresent(
+        at: destinationAppURL,
+        expectedAudit: templateAudit,
+        requirement: request.signingRequirement,
+        walkOptions: request.walkOptions
+      )
+      let installDataExists = try verifyExistingInstallDataIfPresent(
+        at: installDataURL,
+        expectedConfigJSON: configJSON,
+        expectedManifestJSON: manifestJSON,
+        expectedPayloads: payloadFiles
+      )
 
+      let compactEncoder = JSONEncoder()
+      compactEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+      let journalData = try compactEncoder.encode(journal)
+      guard journalData.count <= Self.maxPublicationJournalBytes else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "Recovery publication journal exceeds maximum size"
+        )
+      }
+
+      // 8. Stage only what is missing into private scratch, write journal, and move atomically.
+      if !destinationAppExists || !installDataExists {
+        let scratchURL = system.appendingPathComponent(
+          ".omarchy-recovery-stage-\(UUID().uuidString.lowercased())",
+          isDirectory: true
+        )
+        try fm.createDirectory(
+          at: scratchURL,
+          withIntermediateDirectories: false,
+          attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? fm.removeItem(at: scratchURL) }
+
+        let stagedAppURL = scratchURL.appendingPathComponent(
+          InstallerProductIdentity.recoveryAppBundleName,
+          isDirectory: true
+        )
+        if !destinationAppExists {
+          try copyBundleWithoutAppleDouble(from: request.templateAppURL, to: stagedAppURL)
+          try verifyStagedApp(
+            at: stagedAppURL,
+            expectedAudit: templateAudit,
+            requirement: request.signingRequirement,
+            walkOptions: request.walkOptions
+          )
+          try RecoveryFileTransaction.flushTree(stagedAppURL)
+        }
+
+        let stagedDataURL = scratchURL.appendingPathComponent("InstallData", isDirectory: true)
+        if !installDataExists {
+          try fm.createDirectory(
+            at: stagedDataURL,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+          )
+          try AtomicProtectedFileWriter.write(
+            configJSON,
+            to: stagedDataURL.appendingPathComponent("install-config.json"),
+            mode: 0o600
+          )
+          let payloadsRoot = stagedDataURL.appendingPathComponent(
+            "AuraPayloads",
+            isDirectory: true
+          )
+          for (relativeName, bytes) in payloadFiles.sorted(by: { $0.key < $1.key }) {
+            let outputURL = payloadsRoot.appendingPathComponent(relativeName)
+            try fm.createDirectory(
+              at: outputURL.deletingLastPathComponent(),
+              withIntermediateDirectories: true,
+              attributes: [.posixPermissions: 0o700]
+            )
+            try AtomicProtectedFileWriter.write(bytes, to: outputURL, mode: 0o600)
+          }
+          try AtomicProtectedFileWriter.write(
+            manifestJSON,
+            to: payloadsRoot.appendingPathComponent("manifest.json"),
+            mode: 0o600
+          )
+          try verifyInstallDataTree(
+            at: stagedDataURL,
+            expectedConfigJSON: configJSON,
+            expectedManifestJSON: manifestJSON,
+            expectedPayloads: payloadFiles
+          )
+          try RecoveryFileTransaction.flushTree(stagedDataURL)
+        }
+
+        // Persist the bound journal BEFORE exposing either root.
+        try AtomicProtectedFileWriter.write(journalData, to: pendingURL, mode: 0o600)
+
+        if !installDataExists {
+          var parent = system
+          for component in RecoveryInstallData.relativePath.split(separator: "/").dropLast() {
+            let next = parent.appendingPathComponent(String(component), isDirectory: true)
+            if !fm.fileExists(atPath: next.path) {
+              try fm.createDirectory(
+                at: next,
+                withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700]
+              )
+              _ = Darwin.chmod(next.path, 0o700)
+              try RecoveryFileTransaction.flushDirectory(parent)
+            }
+            parent = next
+          }
+          _ = try RecoveryInstallData.directory(system: system)
+          try fm.moveItem(at: stagedDataURL, to: installDataURL)
+          try RecoveryFileTransaction.flushDirectory(installDataURL.deletingLastPathComponent())
+        }
+        if !destinationAppExists {
+          try fm.moveItem(at: stagedAppURL, to: destinationAppURL)
+          try RecoveryFileTransaction.flushDirectory(system)
+        }
+      }
+
+      // 9. Post-publish verification + atomic step2.sh / .IAPhysicalMedia switch
+      //    with fail-closed rollback and fail-closed journal unlink.
       do {
+        if lstat(pendingURL.path, &pendingStat) != 0 {
+          try AtomicProtectedFileWriter.write(journalData, to: pendingURL, mode: 0o600)
+        }
+        try verifyStagedApp(
+          at: destinationAppURL,
+          expectedAudit: templateAudit,
+          requirement: request.signingRequirement,
+          walkOptions: request.walkOptions
+        )
+        try verifyInstallDataTree(
+          at: try RecoveryInstallData.directory(system: system),
+          expectedConfigJSON: configJSON,
+          expectedManifestJSON: manifestJSON,
+          expectedPayloads: payloadFiles
+        )
         try AtomicProtectedFileWriter.write(relativeLauncher, to: legacyStep2URL, mode: 0o755)
-        try AtomicProtectedFileWriter.write(updatedMarkerData, to: markerURL, mode: markerMode)
+        try AtomicProtectedFileWriter.write(
+          updatedMarkerData,
+          to: markerURL,
+          mode: mode_t(journal.markerMode)
+        )
       } catch {
-        if let savedLauncher = Data(base64Encoded: journal.launcherBase64),
-          let savedMarker = Data(base64Encoded: journal.markerBase64)
-        {
-          try? AtomicProtectedFileWriter.write(savedLauncher, to: legacyStep2URL, mode: 0o755)
-          try? AtomicProtectedFileWriter.write(
+        let originalError = error
+        do {
+          guard let savedLauncher = Data(base64Encoded: journal.launcher),
+            let savedMarker = Data(base64Encoded: journal.marker)
+          else {
+            throw BootAndRecoveryStagingError.recoveryStagingFailed(
+              "corrupted rollback data in publication journal"
+            )
+          }
+          try AtomicProtectedFileWriter.write(savedLauncher, to: legacyStep2URL, mode: 0o755)
+          try AtomicProtectedFileWriter.write(
             savedMarker,
             to: markerURL,
             mode: mode_t(journal.markerMode)
           )
+        } catch let rollbackError {
+          throw BootAndRecoveryStagingError.recoveryStagingRollbackFailed(
+            original: String(describing: originalError),
+            rollback: String(describing: rollbackError)
+          )
         }
-        throw error
+        throw originalError
       }
-      _ = unlink(pendingURL.path)
+
+      guard unlink(pendingURL.path) == 0 else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "cannot remove Recovery publication journal (errno \(errno))"
+        )
+      }
       try RecoveryFileTransaction.flushDirectory(system)
 
       // Convenience /setup launcher for paired 1TR Terminal fallback.
       try? RecoveryAccountHandoff.writeManualSetupLauncher(in: system)
 
       return FreshRecoveryStagingResult(
-        inventory: stagedInventory,
+        inventory: templateInventory,
         configuration: configuration,
         stage1SHA256: SHA256Digest(hashing: stage1Bytes),
         stage2SHA256: SHA256Digest(hashing: stage2Bytes)
       )
     }
 
-    // MARK: - Private Helpers
+    // MARK: - Publication Journal Models & Verification Helpers
+
+    private struct RecoveryPublicationIdentity: Codable, Equatable {
+      let configuration: RecoveryInstallConfiguration
+      let files: [String: String]
+      let template: String
+    }
+
+    private struct RecoveryPublicationJournal: Codable, Equatable {
+      let identity: RecoveryPublicationIdentity
+      let launcher: String
+      let marker: String
+      let markerMode: Int
+    }
+
+    private func verifyExistingDestinationAppIfPresent(
+      at destination: URL,
+      expectedAudit: RecoveryBundleAudit,
+      requirement: String,
+      walkOptions: RecoveryBundleInventory.WalkOptions
+    ) throws -> Bool {
+      var st = stat()
+      if lstat(destination.path, &st) != 0 {
+        if errno == ENOENT { return false }
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "cannot inspect existing Recovery app"
+        )
+      }
+      guard (st.st_mode & S_IFMT) == S_IFDIR else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "existing Recovery app path is not a directory"
+        )
+      }
+      try verifyStagedApp(
+        at: destination,
+        expectedAudit: expectedAudit,
+        requirement: requirement,
+        walkOptions: walkOptions
+      )
+      return true
+    }
+
+    private func verifyStagedApp(
+      at appURL: URL,
+      expectedAudit: RecoveryBundleAudit,
+      requirement: String,
+      walkOptions: RecoveryBundleInventory.WalkOptions
+    ) throws {
+      let observed: RecoveryBundleAudit
+      do {
+        observed = try RecoveryBundleInventory.computeAudit(for: appURL, options: walkOptions)
+      } catch {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "staged Recovery app inventory verification failed: \(error)"
+        )
+      }
+      guard observed == expectedAudit else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "staged Recovery app differs from approved template inventory or modes"
+        )
+      }
+      do {
+        try signatureVerifier.verifyBundle(at: appURL, requirement: requirement)
+      } catch {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "staged Recovery app failed signature verification"
+        )
+      }
+    }
+
+    private func verifyExistingInstallDataIfPresent(
+      at installDataURL: URL,
+      expectedConfigJSON: Data,
+      expectedManifestJSON: Data,
+      expectedPayloads: [String: Data]
+    ) throws -> Bool {
+      var st = stat()
+      if lstat(installDataURL.path, &st) != 0 {
+        if errno == ENOENT { return false }
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "cannot inspect existing Recovery InstallData"
+        )
+      }
+      guard (st.st_mode & S_IFMT) == S_IFDIR else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "existing Recovery InstallData path is not a directory"
+        )
+      }
+      try verifyInstallDataTree(
+        at: installDataURL,
+        expectedConfigJSON: expectedConfigJSON,
+        expectedManifestJSON: expectedManifestJSON,
+        expectedPayloads: expectedPayloads
+      )
+      return true
+    }
+
+    private func verifyInstallDataTree(
+      at root: URL,
+      expectedConfigJSON: Data,
+      expectedManifestJSON: Data,
+      expectedPayloads: [String: Data]
+    ) throws {
+      var expectedFiles: [String: Data] = [
+        "install-config.json": expectedConfigJSON,
+        "AuraPayloads/manifest.json": expectedManifestJSON,
+      ]
+      for (name, bytes) in expectedPayloads {
+        expectedFiles["AuraPayloads/\(name)"] = bytes
+      }
+
+      let rootFD = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard rootFD >= 0 else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed("cannot open InstallData")
+      }
+      var rootStat = stat()
+      guard fstat(rootFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+        Darwin.close(rootFD)
+        throw BootAndRecoveryStagingError.recoveryStagingFailed("unsafe InstallData root")
+      }
+
+      var observedFiles = [String: Data]()
+      try collectInstallDataFiles(
+        directoryFD: rootFD,
+        rootDevice: rootStat.st_dev,
+        prefix: "",
+        into: &observedFiles
+      )
+      guard Set(observedFiles.keys) == Set(expectedFiles.keys) else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "existing Recovery installation data is incomplete or changed"
+        )
+      }
+      for (path, expectedData) in expectedFiles {
+        guard observedFiles[path] == expectedData else {
+          throw BootAndRecoveryStagingError.recoveryStagingFailed(
+            "existing Recovery installation data content mismatch at \(path)"
+          )
+        }
+      }
+    }
+
+    private func collectInstallDataFiles(
+      directoryFD: Int32,
+      rootDevice: dev_t,
+      prefix: String,
+      into files: inout [String: Data]
+    ) throws {
+      guard let stream = fdopendir(directoryFD) else {
+        Darwin.close(directoryFD)
+        throw BootAndRecoveryStagingError.recoveryStagingFailed("cannot read InstallData dir")
+      }
+      defer { closedir(stream) }
+      while true {
+        errno = 0
+        guard let entry = readdir(stream) else {
+          if errno != 0 {
+            throw BootAndRecoveryStagingError.recoveryStagingFailed("readdir failed on InstallData")
+          }
+          break
+        }
+        guard let name = RecoveryBundleInventory.strictEntryName(from: entry.pointee) else {
+          throw BootAndRecoveryStagingError.recoveryStagingFailed(
+            "non-UTF-8 entry in InstallData"
+          )
+        }
+        if name == "." || name == ".." { continue }
+        let relative = prefix.isEmpty ? name : "\(prefix)/\(name)"
+        var st = stat()
+        guard fstatat(dirfd(stream), name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+          st.st_dev == rootDevice
+        else {
+          throw BootAndRecoveryStagingError.recoveryStagingFailed(
+            "unsafe Recovery installation data entry"
+          )
+        }
+        let type = st.st_mode & S_IFMT
+        if type == S_IFDIR {
+          let childFD = openat(
+            dirfd(stream),
+            name,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+          )
+          guard childFD >= 0 else {
+            throw BootAndRecoveryStagingError.recoveryStagingFailed(
+              "unsafe Recovery installation data subdir"
+            )
+          }
+          try collectInstallDataFiles(
+            directoryFD: childFD,
+            rootDevice: rootDevice,
+            prefix: relative,
+            into: &files
+          )
+        } else if type == S_IFREG {
+          let fileFD = openat(
+            dirfd(stream),
+            name,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+          )
+          guard fileFD >= 0 else {
+            throw BootAndRecoveryStagingError.recoveryStagingFailed(
+              "unsafe Recovery installation data file"
+            )
+          }
+          defer { Darwin.close(fileFD) }
+          var openStat = stat()
+          guard fstat(fileFD, &openStat) == 0,
+            (openStat.st_mode & S_IFMT) == S_IFREG,
+            openStat.st_dev == rootDevice,
+            openStat.st_size >= 0,
+            openStat.st_size <= Int64(256 << 20)
+          else {
+            throw BootAndRecoveryStagingError.recoveryStagingFailed(
+              "invalid Recovery installation data file"
+            )
+          }
+          guard files[relative] == nil else {
+            throw BootAndRecoveryStagingError.recoveryStagingFailed(
+              "duplicate canonical entry in Recovery installation data"
+            )
+          }
+          files[relative] = try readFileDescriptor(fileFD, expectedSize: Int(openStat.st_size))
+        } else {
+          throw BootAndRecoveryStagingError.recoveryStagingFailed(
+            "non-regular entry in Recovery installation data"
+          )
+        }
+      }
+    }
 
     private func readBoundedPayload(at url: URL, maxBytes: Int) throws -> Data {
       let bytes: Data
@@ -1427,6 +2037,30 @@
         throw BootAndRecoveryStagingError.recoveryStagingFailed(
           "empty payload \(url.lastPathComponent)"
         )
+      }
+      return bytes
+    }
+
+    private func readRelativeBoundedPayload(
+      under root: URL,
+      relativePath: String,
+      maxBytes: Int
+    ) throws -> Data {
+      let components = relativePath.split(separator: "/").map(String.init)
+      let bytes: Data
+      do {
+        bytes = try AtomicProtectedFileWriter.readRelativeRegularFile(
+          under: root,
+          components: components,
+          maximumBytes: maxBytes
+        )
+      } catch {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "missing or unsafe payload \(relativePath)"
+        )
+      }
+      guard !bytes.isEmpty else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed("empty payload \(relativePath)")
       }
       return bytes
     }
@@ -1473,13 +2107,22 @@
       guard sourceFD >= 0 else {
         throw BootAndRecoveryStagingError.recoveryStagingFailed("cannot open Recovery template")
       }
+      var rootStat = stat()
+      guard fstat(sourceFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+        Darwin.close(sourceFD)
+        throw BootAndRecoveryStagingError.recoveryStagingFailed("unsafe Recovery template root")
+      }
+      let rootMode = mode_t(rootStat.st_mode & 0o755)
       try FileManager.default.createDirectory(
         at: destination,
-        withIntermediateDirectories: false,
-        attributes: [.posixPermissions: 0o755]
+        withIntermediateDirectories: false
       )
+      guard Darwin.chmod(destination.path, rootMode) == 0 else {
+        throw BootAndRecoveryStagingError.recoveryStagingFailed("cannot set template root mode")
+      }
       try copyDirectoryDescriptor(
         sourceFD: sourceFD,
+        rootDevice: rootStat.st_dev,
         relativePrefix: "",
         destinationRoot: destination
       )
@@ -1487,57 +2130,95 @@
 
     private func copyDirectoryDescriptor(
       sourceFD: Int32,
+      rootDevice: dev_t,
       relativePrefix: String,
       destinationRoot: URL
     ) throws {
       guard let dir = fdopendir(sourceFD) else {
         Darwin.close(sourceFD)
         throw BootAndRecoveryStagingError.recoveryStagingFailed(
-          "cannot enumerate template directory")
+          "cannot enumerate template directory"
+        )
       }
       defer { closedir(dir) }
 
       var names = [String]()
-      while let entry = readdir(dir) {
-        let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
-          ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-            String(cString: $0)
+      var seenNames = Set<String>()
+      while true {
+        errno = 0
+        guard let entry = readdir(dir) else {
+          if errno != 0 {
+            throw BootAndRecoveryStagingError.recoveryStagingFailed(
+              "readdir failed on Recovery template"
+            )
           }
+          break
+        }
+        guard let name = RecoveryBundleInventory.strictEntryName(from: entry.pointee) else {
+          throw BootAndRecoveryStagingError.recoveryStagingFailed(
+            "non-UTF-8 entry in Recovery template"
+          )
         }
         if name == "." || name == ".." { continue }
+        guard seenNames.insert(name).inserted else {
+          throw BootAndRecoveryStagingError.recoveryStagingFailed(
+            "duplicate canonical entry in Recovery template"
+          )
+        }
         names.append(name)
       }
-      names.sort()
+      names.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
 
       for name in names {
         let relative = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
         var entryStat = stat()
-        guard fstatat(sourceFD, name, &entryStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+        guard fstatat(dirfd(dir), name, &entryStat, AT_SYMLINK_NOFOLLOW) == 0,
+          entryStat.st_dev == rootDevice
+        else {
           throw BootAndRecoveryStagingError.recoveryStagingFailed("unreadable template entry")
         }
         let fileType = entryStat.st_mode & S_IFMT
         let targetURL = destinationRoot.appendingPathComponent(relative)
         if fileType == S_IFDIR {
           let childFD = openat(
-            sourceFD,
+            dirfd(dir),
             name,
             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
           )
           guard childFD >= 0 else {
             throw BootAndRecoveryStagingError.recoveryStagingFailed("unsafe template directory")
           }
+          var childStat = stat()
+          guard fstat(childFD, &childStat) == 0,
+            (childStat.st_mode & S_IFMT) == S_IFDIR,
+            childStat.st_dev == rootDevice
+          else {
+            Darwin.close(childFD)
+            throw BootAndRecoveryStagingError.recoveryStagingFailed("unsafe template directory")
+          }
+          let dirMode = mode_t(childStat.st_mode & 0o755)
           try FileManager.default.createDirectory(
             at: targetURL,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o755]
+            withIntermediateDirectories: false
           )
+          guard Darwin.chmod(targetURL.path, dirMode) == 0 else {
+            Darwin.close(childFD)
+            throw BootAndRecoveryStagingError.recoveryStagingFailed(
+              "cannot set template directory mode"
+            )
+          }
           try copyDirectoryDescriptor(
             sourceFD: childFD,
+            rootDevice: rootDevice,
             relativePrefix: relative,
             destinationRoot: destinationRoot
           )
         } else if fileType == S_IFREG {
-          let fileFD = openat(sourceFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+          let fileFD = openat(
+            dirfd(dir),
+            name,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+          )
           guard fileFD >= 0 else {
             throw BootAndRecoveryStagingError.recoveryStagingFailed("unsafe template file")
           }
@@ -1545,6 +2226,7 @@
           var openedStat = stat()
           guard fstat(fileFD, &openedStat) == 0,
             (openedStat.st_mode & S_IFMT) == S_IFREG,
+            openedStat.st_dev == rootDevice,
             openedStat.st_size >= 0,
             openedStat.st_size <= Int64(RecoveryBundleInventory.maxFileBytes)
           else {
@@ -1554,19 +2236,23 @@
             fileFD,
             expectedSize: Int(openedStat.st_size)
           )
-          if name.hasPrefix("._"), name.count > 2, name != "._..",
+          if let companion = RecoveryBundleInventory.appleDoubleCompanionName(for: name),
             bytes.count >= RecoveryBundleInventory.appleDoubleMagic.count,
             Array(bytes.prefix(RecoveryBundleInventory.appleDoubleMagic.count))
               == RecoveryBundleInventory.appleDoubleMagic
           {
-            let companion = name == "._." ? "." : String(name.dropFirst(2))
             var compStat = stat()
-            if fstatat(sourceFD, companion, &compStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            if fstatat(dirfd(dir), companion, &compStat, AT_SYMLINK_NOFOLLOW) == 0 {
               continue
             }
           }
+          // Preserve exact non-group/world-writable POSIX permissions from the
+          // approved template so exact mode parity holds on exact-match skip.
+          let sanitizedMode = mode_t(openedStat.st_mode & 0o755)
           let mode: mode_t =
-            relative == RecoveryBundleInventory.executableRelativePath ? 0o755 : 0o644
+            relative == RecoveryBundleInventory.executableRelativePath
+            ? (sanitizedMode | 0o700)
+            : sanitizedMode
           try AtomicProtectedFileWriter.write(bytes, to: targetURL, mode: mode)
         } else {
           throw BootAndRecoveryStagingError.recoveryStagingFailed(

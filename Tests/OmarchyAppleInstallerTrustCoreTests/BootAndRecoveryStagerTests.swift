@@ -9,6 +9,8 @@
   final class BootAndRecoveryStagerTests: XCTestCase {
     private let espUUIDLower = "180190f8-1111-4222-8333-444444444444"
     private let espUUIDUpper = "180190F8-1111-4222-8333-444444444444"
+    private let validPinnedRequirement =
+      #"cdhash H"0123456789abcdef0123456789abcdef01234567""#
 
     // MARK: - Path 1: Blank-Config Aurora Stage 1 Fill + Proxy Window & Boundary Checks
 
@@ -58,7 +60,6 @@
       var overlapping = Data(repeating: 0, count: 64)
       overlapping.append(Data("AURORA-S1-CFG01\0".utf8))
       overlapping.append(contentsOf: [1, 0, 0, 0])
-      // Too short for 260-byte config block before STACKBOT
       overlapping.append(Data(repeating: 0, count: 200))
       overlapping.append(Data("STACKBOT".utf8))
       XCTAssertThrowsError(
@@ -94,12 +95,12 @@
         )
       )
 
-      // Uppercase UUID & invalid Stage 2 paths rejected.
+      // Uppercase UUID & invalid Stage 2 paths (including trailing newline) rejected.
       XCTAssertThrowsError(
         try Stage1BootObjectBuilder.fillAuroraStage1(
           image: blank, espUUID: espUUIDUpper, stage2Path: "m1n1/boot.bin", proxyWindowMs: 0))
       for badPath in [
-        "", "/m1n1/boot.bin", "m1n1/../boot.bin", "m1n1;boot.bin",
+        "", "/m1n1/boot.bin", "m1n1/../boot.bin", "m1n1;boot.bin", "m1n1/boot.bin\n",
         String(repeating: "a", count: 192),
       ] {
         XCTAssertThrowsError(
@@ -136,7 +137,7 @@
       )
       XCTAssertEqual(RemovalEvidence.efiPartitions(bootObject: plain), [espUUIDLower])
 
-      // With extra config vars, DTB (0xD00DFEED), and u-boot.bin appended
+      // With opt-in extra config vars, DTB (0xD00DFEED), and u-boot.bin appended
       var dtb = Data([0xD0, 0x0D, 0xFE, 0xED])
       dtb.append(Data(repeating: 0x11, count: 60))
       let uBoot = Data("U-BOOT-PAYLOAD".utf8)
@@ -232,7 +233,7 @@
 
     // MARK: - Path 4: Confined Mach-O Stage 1 (Delegating to AuraStage1)
 
-    func testConfinedMachOStage1StrategyFillAndRetargetDelegateToAuraStage1() throws {
+    func testConfinedMachOStage1StrategyFillAndRetargetEnforceTextExecContainment() throws {
       let members = [
         "esp/EFI/BOOT/BOOTAA64.EFI",
         "esp/aurora/stage1.macho",
@@ -261,6 +262,24 @@
         )
       )
       XCTAssertEqual(m4Strategy.bootMode, .macho)
+
+      // M5 Max (0x6050) selects confined Mach-O with shared boot-ctxr.bin
+      let m5Strategy = try Stage1BootObjectBuilder.resolveStrategy(
+        deviceClass: "j775cap",
+        chipID: 0x6050,
+        osFirmware: "26.6.2",
+        espMembers: members,
+        nativeRecoveryGUI: true
+      )
+      XCTAssertEqual(
+        m5Strategy,
+        .confinedMachO(
+          ConfinedStage1Selection(
+            stage1Member: "esp/aurora/stage1.macho",
+            stage2Member: "esp/m1n1/boot-ctxr.bin"
+          )
+        )
+      )
 
       // Neo (A18 Pro, 0x8140) with Mach-O selects shared boot-ctxr.bin (never falls back to raw!)
       let neoMachO = try Stage1BootObjectBuilder.resolveStrategy(
@@ -305,14 +324,15 @@
       XCTAssertEqual(parsed.espUUID, espUUIDLower)
       XCTAssertEqual(parsed.stage2Path, "m1n1/boot-ctxr.bin")
 
-      // Retarget delegates to Stage1Configuration.retargeted
+      // Retarget delegates to Stage1Configuration.retargeted and enforces __TEXT_EXEC containment
       let retargeted = try Stage1BootObjectBuilder.retargetMachOStage1(
         image: filled,
         stage2Path: "m1n1/boot-alt.bin"
       )
       XCTAssertEqual(try Stage1Configuration.read(retargeted).stage2Path, "m1n1/boot-alt.bin")
 
-      // Config block placed outside __TEXT_EXEC (in __PRELINK_INFO) MUST be rejected!
+      // Config block placed outside __TEXT_EXEC (in __PRELINK_INFO) MUST be rejected by BOTH
+      // fillMachOStage1 AND retargetMachOStage1!
       let outsideMachO = makeMinimalValidMachOStage1(
         rawStage1: Data(repeating: 0, count: 0x1000),
         putConfigBlockInPrelinkInfo: true
@@ -320,11 +340,17 @@
       XCTAssertThrowsError(
         try Stage1BootObjectBuilder.fillMachOStage1(image: outsideMachO, espUUID: espUUIDLower)
       )
+      XCTAssertThrowsError(
+        try Stage1BootObjectBuilder.retargetMachOStage1(
+          image: outsideMachO,
+          stage2Path: "m1n1/boot-alt.bin"
+        )
+      )
     }
 
-    // MARK: - Per-Board ESP Layout (Issue #288 Fix)
+    // MARK: - Per-Board ESP Layout (Issue #288 Fix + Stale Case-Varied Sweep)
 
-    func testPerBoardESPLayoutNeverLeavesStage1J700OnM1OrM2AndCleansOnDisk() throws {
+    func testPerBoardESPLayoutNeverLeavesStage1J700OnM1OrM2AndSweepsCaseVariedStaleFiles() throws {
       let members = [
         "esp/EFI/BOOT/BOOTAA64.EFI",
         "esp/aurora/stage1.bin",
@@ -371,7 +397,7 @@
         ]
       )
 
-      // Confined Mach-O (Neo/M4) drops ALL raw stage1-*.bin and maps confined Stage 2 cleanly
+      // Confined Mach-O (Neo/M4/M5) drops ALL raw stage1-*.bin and maps confined Stage 2 cleanly
       let neoMachOLayout = try ESPBoardLayout.plan(
         deviceClass: "j700ap",
         osFirmware: "26.6.2",
@@ -409,7 +435,8 @@
         ]
       )
 
-      // Verify on-disk ESP application removes stage1-j700.bin, prunes empty aurora/, strips AppleDouble.
+      // Verify on-disk ESP application removes stage1-j700.bin, sweeps pre-existing foreign
+      // case-varied stale files not even in allPayloadMembers, prunes empty aurora/, and strips AppleDouble.
       let espRoot = FileManager.default.temporaryDirectory
         .appendingPathComponent("esp-layout-\(UUID().uuidString)", isDirectory: true)
       try FileManager.default.createDirectory(at: espRoot, withIntermediateDirectories: true)
@@ -421,6 +448,11 @@
           at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(member.utf8).write(to: file)
       }
+      // Seed stale foreign board payloads outside allPayloadMembers (simulating reuse/upgrade)
+      let staleAurora = espRoot.appendingPathComponent("aurora/STAGE1-J999.BIN")
+      let staleBoot = espRoot.appendingPathComponent("m1n1/BOOT-CTXR-J999.BIN")
+      try Data("stale".utf8).write(to: staleAurora)
+      try Data("stale".utf8).write(to: staleBoot)
       // Seed genuine AppleDouble sidecar beside m1n1/boot.bin
       let sidecar = espRoot.appendingPathComponent("m1n1/._boot.bin")
       try Data([0x00, 0x05, 0x16, 0x07, 0x00, 0x02]).write(to: sidecar)
@@ -436,6 +468,8 @@
       XCTAssertFalse(
         FileManager.default.fileExists(
           atPath: espRoot.appendingPathComponent("aurora/stage1-j700.bin").path))
+      XCTAssertFalse(FileManager.default.fileExists(atPath: staleAurora.path))
+      XCTAssertFalse(FileManager.default.fileExists(atPath: staleBoot.path))
       XCTAssertFalse(
         FileManager.default.fileExists(atPath: espRoot.appendingPathComponent("aurora").path))
       XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
@@ -445,31 +479,59 @@
       )
     }
 
-    // MARK: - In-Session install.conf (Descriptor-Relative, Replay Prevention, Retry Path)
+    // MARK: - In-Session install.conf (Bound Extent, Durable Replay Guard, Authorized Retry Path)
 
-    func testInSessionInstallConfWritesAtomicallyPreventsReplayAndPreservesRetryPath() throws {
-      let espRoot = FileManager.default.temporaryDirectory
+    func testInSessionInstallConfEnforcesTargetBindingDurableReplayAndRetryAuthorization() throws {
+      let tempRoot = FileManager.default.temporaryDirectory
         .appendingPathComponent("esp-in-session-\(UUID().uuidString)", isDirectory: true)
+      let espRoot = tempRoot.appendingPathComponent("ESP", isDirectory: true)
       try FileManager.default.createDirectory(at: espRoot, withIntermediateDirectories: true)
-      defer { try? FileManager.default.removeItem(at: espRoot) }
+      defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+      let targetBinding = InSessionInstallConfTargetBinding(
+        storeIdentifier: "disk0",
+        offsetBytes: 100_000_000_000,
+        lengthBytes: 100_000_000_000
+      )
+      let storeFile = tempRoot.appendingPathComponent("consumed.json")
+      let durableStore = DurableInstallConfConsumptionStore(fileURL: storeFile)
+      let matchingPartitions: @Sendable (String) throws -> [InstallConfESPPartition] = { _ in
+        [
+          InstallConfESPPartition(
+            identifier: "disk0s5",
+            storeIdentifier: "disk0",
+            type: "EFI",
+            name: "EFI - OMARC",
+            offsetBytes: 102_500_000_000,
+            lengthBytes: 524_288_000
+          )
+        ]
+      }
+      let openESP: @Sendable (String, URL) throws -> Int32 = { identifier, url in
+        XCTAssertEqual(identifier, "disk0s5")
+        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw InstallConfESPError.mountFailed }
+        return fd
+      }
 
       let syncCounter = SyncCounter()
       let writer = InSessionInstallConfWriter(
-        openMount: { _, url in
-          let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-          guard fd >= 0 else { throw InstallConfESPError.mountFailed }
-          return fd
-        },
+        approvedTarget: targetBinding,
+        partitionsProvider: matchingPartitions,
+        consumptionStore: durableStore,
+        openMount: openESP,
         synchronizeDirectory: { _ in syncCounter.increment() }
       )
       let stager = BootAndRecoveryStager(installConfWriter: writer)
       let conf = try InstallConf(encrypt: false, lane: "edge")
 
-      // Non-enterRecovery next action refused
+      // 1. Non-enterRecovery next action refused
       XCTAssertThrowsError(
         try stager.stageInstallConf(
           conf,
-          partitionIdentifier: "disk0s5",
+          storeIdentifier: targetBinding.storeIdentifier,
+          offsetBytes: targetBinding.offsetBytes,
+          lengthBytes: targetBinding.lengthBytes,
           mountedAt: espRoot,
           operation: .install,
           nextAction: .verifyInstalledSystem
@@ -481,10 +543,25 @@
         )
       }
 
-      // First valid write succeeds on mounted ESP
+      // 2. Target extent mismatch refused fail-closed!
+      XCTAssertThrowsError(
+        try stager.stageInstallConf(
+          conf,
+          storeIdentifier: "disk0",
+          offsetBytes: targetBinding.offsetBytes + 4096,
+          lengthBytes: targetBinding.lengthBytes,
+          mountedAt: espRoot
+        )
+      ) {
+        XCTAssertEqual($0 as? BootAndRecoveryStagingError, .installConfFailed(.targetMismatch))
+      }
+
+      // 3. First valid write succeeds on mounted ESP
       let outcome = try stager.stageInstallConf(
         conf,
-        partitionIdentifier: "disk0s5",
+        storeIdentifier: targetBinding.storeIdentifier,
+        offsetBytes: targetBinding.offsetBytes,
+        lengthBytes: targetBinding.lengthBytes,
         mountedAt: espRoot,
         operation: .install,
         nextAction: .enterRecovery
@@ -494,84 +571,129 @@
         try Data(contentsOf: espRoot.appendingPathComponent("omarchy/install.conf")),
         conf.serializedData
       )
-      XCTAssertGreaterThanOrEqual(syncCounter.count, 2)  // directory + newly created parent
+      XCTAssertGreaterThanOrEqual(syncCounter.count, 2)
 
-      // Replay in same session rejected fail-closed!
+      // 4. Replay in a BRAND-NEW writer instance backed by the SAME DurableInstallConfConsumptionStore
+      //    is rejected fail-closed (survives helper restart!).
+      let restartedWriter = InSessionInstallConfWriter(
+        approvedTarget: targetBinding,
+        partitionsProvider: matchingPartitions,
+        consumptionStore: DurableInstallConfConsumptionStore(fileURL: storeFile),
+        openMount: openESP
+      )
       XCTAssertThrowsError(
-        try stager.stageInstallConf(
+        try restartedWriter.write(
           try InstallConf(encrypt: true, lane: "stable"),
-          partitionIdentifier: "disk0s5",
+          storeIdentifier: targetBinding.storeIdentifier,
+          offsetBytes: targetBinding.offsetBytes,
+          lengthBytes: targetBinding.lengthBytes,
           mountedAt: espRoot
-        )
-      ) {
-        XCTAssertEqual($0 as? BootAndRecoveryStagingError, .installConfFailed(.replayRejected))
-      }
-
-      // Readback mismatch after confirmed atomic rename returns .unconfirmed AND blocks replay!
-      let unconfirmedWriter = InSessionInstallConfWriter(
-        openMount: { _, url in
-          Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        },
-        contentsOf: { _ in Data("corrupted".utf8) }
-      )
-      let retryOutcome = try unconfirmedWriter.write(
-        try InstallConf(encrypt: true, lane: "rc"),
-        partitionIdentifier: "disk0s5",
-        mountedAt: espRoot,
-        operation: .retryRecoveryAuthorization,
-        nextAction: .enterRecovery
-      )
-      XCTAssertEqual(retryOutcome, .unconfirmed(encrypt: true))
-      XCTAssertTrue(unconfirmedWriter.isConsumed)
-      XCTAssertThrowsError(
-        try unconfirmedWriter.write(
-          conf,
-          partitionIdentifier: "disk0s5",
-          mountedAt: espRoot,
-          operation: .retryRecoveryAuthorization,
-          nextAction: .enterRecovery
         )
       ) {
         XCTAssertEqual($0 as? InSessionInstallConfError, .replayRejected)
       }
 
-      // Symlink omarchy directory must be refused without touching target outside ESP.
-      let linkESP = FileManager.default.temporaryDirectory
-        .appendingPathComponent("esp-symlink-\(UUID().uuidString)", isDirectory: true)
-      let outside = FileManager.default.temporaryDirectory
-        .appendingPathComponent("esp-outside-\(UUID().uuidString)", isDirectory: true)
+      // 5. .retryRecoveryAuthorization without explicit authorization token MUST fail closed!
+      XCTAssertThrowsError(
+        try restartedWriter.write(
+          try InstallConf(encrypt: true, lane: "rc"),
+          storeIdentifier: targetBinding.storeIdentifier,
+          offsetBytes: targetBinding.offsetBytes,
+          lengthBytes: targetBinding.lengthBytes,
+          mountedAt: espRoot,
+          operation: .retryRecoveryAuthorization,
+          nextAction: .enterRecovery
+        )
+      ) {
+        XCTAssertEqual($0 as? InSessionInstallConfError, .retryAuthorizationRequired)
+      }
+
+      // 6. Explicit InSessionInstallConfRetryAuthorization allows ONE authorized retry;
+      //    readback mismatch returns .unconfirmed(encrypt:) AND blocks reuse of that token!
+      let retryAuth = InSessionInstallConfRetryAuthorization(binding: targetBinding)
+      let unconfirmedWriter = InSessionInstallConfWriter(
+        approvedTarget: targetBinding,
+        partitionsProvider: matchingPartitions,
+        consumptionStore: DurableInstallConfConsumptionStore(fileURL: storeFile),
+        openMount: openESP,
+        contentsOf: { _ in Data("corrupted".utf8) }
+      )
+      let retryOutcome = try unconfirmedWriter.write(
+        try InstallConf(encrypt: true, lane: "rc"),
+        storeIdentifier: targetBinding.storeIdentifier,
+        offsetBytes: targetBinding.offsetBytes,
+        lengthBytes: targetBinding.lengthBytes,
+        mountedAt: espRoot,
+        operation: .retryRecoveryAuthorization,
+        nextAction: .enterRecovery,
+        retryAuthorization: retryAuth
+      )
+      XCTAssertEqual(retryOutcome, .unconfirmed(encrypt: true))
+      XCTAssertThrowsError(
+        try unconfirmedWriter.write(
+          conf,
+          storeIdentifier: targetBinding.storeIdentifier,
+          offsetBytes: targetBinding.offsetBytes,
+          lengthBytes: targetBinding.lengthBytes,
+          mountedAt: espRoot,
+          operation: .retryRecoveryAuthorization,
+          nextAction: .enterRecovery,
+          retryAuthorization: retryAuth
+        )
+      ) {
+        XCTAssertEqual($0 as? InSessionInstallConfError, .replayRejected)
+      }
+
+      // 7. Symlink omarchy directory must be refused without touching sentinel outside ESP or consuming.
+      let linkESP = tempRoot.appendingPathComponent("LinkESP", isDirectory: true)
+      let outside = tempRoot.appendingPathComponent("Outside", isDirectory: true)
       try FileManager.default.createDirectory(at: linkESP, withIntermediateDirectories: true)
       try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
-      defer {
-        try? FileManager.default.removeItem(at: linkESP)
-        try? FileManager.default.removeItem(at: outside)
-      }
       let sentinel = outside.appendingPathComponent("install.conf")
       try Data("untouched".utf8).write(to: sentinel)
       try FileManager.default.createSymbolicLink(
         at: linkESP.appendingPathComponent("omarchy"),
         withDestinationURL: outside
       )
+      let freshStore = InMemoryInstallConfConsumptionStore()
       let linkWriter = InSessionInstallConfWriter(
-        openMount: { _, url in
-          Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        }
+        approvedTarget: targetBinding,
+        partitionsProvider: matchingPartitions,
+        consumptionStore: freshStore,
+        openMount: openESP
       )
       XCTAssertThrowsError(
-        try linkWriter.write(conf, partitionIdentifier: "disk0s5", mountedAt: linkESP)
+        try linkWriter.write(
+          conf,
+          storeIdentifier: targetBinding.storeIdentifier,
+          offsetBytes: targetBinding.offsetBytes,
+          lengthBytes: targetBinding.lengthBytes,
+          mountedAt: linkESP
+        )
       ) {
         XCTAssertEqual($0 as? InSessionInstallConfError, .espError(.writeFailed))
       }
       XCTAssertEqual(try Data(contentsOf: sentinel), Data("untouched".utf8))
-      XCTAssertFalse(linkWriter.isConsumed)
+      XCTAssertFalse(try freshStore.isConsumed(key: targetBinding.canonicalKey))
     }
 
-    // MARK: - Single-Pass Fresh Recovery Staging
+    // MARK: - Single-Pass Fresh Recovery Staging (B6 + B7 Hardening)
 
-    func testFreshRecoveryStagingEnforcesCompiledCustomBootArgsCeiling() throws {
-      for (deviceID, expectedCustomArgs) in [
-        ("apple,j314s", false),
-        ("apple,j700", true),
+    func testFreshRecoveryStagingEnforcesSigningLiveHostVerificationCeilingAndNonDestructiveResume()
+      throws
+    {
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444"
+      )
+
+      // 1. Compiled capability ceiling & live host/diskutil verification (M1 Pro vs Neo)
+      for (deviceID, chipID, expectedCustomArgs) in [
+        ("apple,j314s", UInt32(0x6000), false),
+        ("apple,j700", UInt32(0x8140), true),
       ] {
         let root = FileManager.default.temporaryDirectory
           .appendingPathComponent("fresh-stage-\(UUID().uuidString)", isDirectory: true)
@@ -585,16 +707,42 @@
         try createMinimalRecoveryTemplate(at: template)
         try createStubAndESPFixtures(system: system, esp: esp)
 
-        let target = RecoveryAccountTarget(
-          volumeName: "Omarchy",
-          systemUUID: "11111111-1111-4111-8111-111111111111",
-          dataUUID: "22222222-2222-4222-8222-222222222222",
-          groupUUID: "33333333-3333-4333-8333-333333333333",
-          prebootUUID: "44444444-4444-4444-8444-444444444444"
+        let liveVerifier = makeMockLiveRecoveryVerifier(
+          deviceIdentifier: deviceID,
+          chipID: chipID,
+          target: target,
+          espUUID: espUUIDUpper,
+          system: system,
+          esp: esp
         )
         let stager = BootAndRecoveryStager(
-          signatureVerifier: AlwaysPassBundleVerifier()
+          signatureVerifier: AlwaysPassBundleVerifier(),
+          targetVerifier: liveVerifier
         )
+
+        // Weak / arbitrary signing requirement ("always") MUST be rejected!
+        XCTAssertThrowsError(
+          try stager.stageFreshRecovery(
+            FreshRecoveryStagingRequest(
+              target: target,
+              espUUID: espUUIDUpper,
+              deviceIdentifier: deviceID,
+              bootMode: .raw,
+              systemVolumeURL: system,
+              espMountURL: esp,
+              bootObjectURL: system.appendingPathComponent("boot.bin"),
+              templateAppURL: template,
+              signingRequirement: "always"
+            )
+          )
+        ) {
+          XCTAssertEqual(
+            $0 as? BootAndRecoveryStagingError,
+            .invalidSigningRequirement("always")
+          )
+        }
+
+        // Valid pinned CDHash requirement succeeds
         let result = try stager.stageFreshRecovery(
           FreshRecoveryStagingRequest(
             target: target,
@@ -605,7 +753,7 @@
             espMountURL: esp,
             bootObjectURL: system.appendingPathComponent("boot.bin"),
             templateAppURL: template,
-            signingRequirement: "pinned-test"
+            signingRequirement: validPinnedRequirement
           )
         )
         XCTAssertEqual(result.configuration.allowCustomBootArguments, expectedCustomArgs, deviceID)
@@ -624,52 +772,223 @@
         XCTAssertTrue(
           FileManager.default.fileExists(atPath: system.appendingPathComponent("setup").path)
         )
-      }
 
-      // Interrupted publication journal from a different operation fails closed.
-      let conflictRoot = FileManager.default.temporaryDirectory
-        .appendingPathComponent("fresh-conflict-\(UUID().uuidString)", isDirectory: true)
-      try FileManager.default.createDirectory(at: conflictRoot, withIntermediateDirectories: true)
-      defer { try? FileManager.default.removeItem(at: conflictRoot) }
-      let system = conflictRoot.appendingPathComponent("SystemStub", isDirectory: true)
-      let esp = conflictRoot.appendingPathComponent("ESP", isDirectory: true)
-      let template = conflictRoot.appendingPathComponent(
-        "Template/Omarchy Installer.app", isDirectory: true)
-      try createMinimalRecoveryTemplate(at: template)
-      try createStubAndESPFixtures(system: system, esp: esp)
-      try Data(
-        #"{"identityDigest":"0000000000000000000000000000000000000000000000000000000000000000","launcherBase64":"","markerBase64":"","markerMode":420}"#
-          .utf8
-      ).write(to: system.appendingPathComponent(".omarchy-recovery-publication.json"))
-      let target = RecoveryAccountTarget(
-        volumeName: "Omarchy",
-        systemUUID: "11111111-1111-4111-8111-111111111111",
-        dataUUID: "22222222-2222-4222-8222-222222222222",
-        groupUUID: "33333333-3333-4333-8333-333333333333",
-        prebootUUID: "44444444-4444-4444-8444-444444444444"
-      )
-      XCTAssertThrowsError(
-        try BootAndRecoveryStager(signatureVerifier: AlwaysPassBundleVerifier()).stageFreshRecovery(
+        // Re-running identical fresh staging on already-staged volume verifies & succeeds
+        // non-destructively!
+        let rerun = try stager.stageFreshRecovery(
           FreshRecoveryStagingRequest(
             target: target,
             espUUID: espUUIDUpper,
-            deviceIdentifier: "apple,j314s",
+            deviceIdentifier: deviceID,
             bootMode: .raw,
             systemVolumeURL: system,
             espMountURL: esp,
             bootObjectURL: system.appendingPathComponent("boot.bin"),
             templateAppURL: template,
-            signingRequirement: "pinned-test"
+            signingRequirement: validPinnedRequirement
           )
         )
+        XCTAssertEqual(rerun, result)
+      }
+
+      // 2. Host device mismatch and M1 Mach-O boot-mode mismatch fail closed inside HelperLiveRecoveryStagingVerifier!
+      let mismatchRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("fresh-mismatch-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: mismatchRoot, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: mismatchRoot) }
+      let mSystem = mismatchRoot.appendingPathComponent("SystemStub", isDirectory: true)
+      let mESP = mismatchRoot.appendingPathComponent("ESP", isDirectory: true)
+      let mTemplate = mismatchRoot.appendingPathComponent(
+        "Template/Omarchy Installer.app", isDirectory: true)
+      try createMinimalRecoveryTemplate(at: mTemplate)
+      try createStubAndESPFixtures(system: mSystem, esp: mESP)
+
+      let m1Verifier = makeMockLiveRecoveryVerifier(
+        deviceIdentifier: "apple,j314s",
+        chipID: 0x6000,
+        target: target,
+        espUUID: espUUIDUpper,
+        system: mSystem,
+        esp: mESP
+      )
+      let m1Stager = BootAndRecoveryStager(
+        signatureVerifier: AlwaysPassBundleVerifier(),
+        targetVerifier: m1Verifier
+      )
+      // Claiming apple,j700 on an M1 Pro host fails closed!
+      XCTAssertThrowsError(
+        try m1Stager.stageFreshRecovery(
+          FreshRecoveryStagingRequest(
+            target: target,
+            espUUID: espUUIDUpper,
+            deviceIdentifier: "apple,j700",
+            bootMode: .raw,
+            systemVolumeURL: mSystem,
+            espMountURL: mESP,
+            bootObjectURL: mSystem.appendingPathComponent("boot.bin"),
+            templateAppURL: mTemplate,
+            signingRequirement: validPinnedRequirement
+          )
+        )
+      )
+      // Requesting Mach-O boot mode on non-execute-window M1 Pro fails closed!
+      XCTAssertThrowsError(
+        try m1Stager.stageFreshRecovery(
+          FreshRecoveryStagingRequest(
+            target: target,
+            espUUID: espUUIDUpper,
+            deviceIdentifier: "apple,j314s",
+            bootMode: .macho,
+            systemVolumeURL: mSystem,
+            espMountURL: mESP,
+            bootObjectURL: mSystem.appendingPathComponent("boot.bin"),
+            templateAppURL: mTemplate,
+            signingRequirement: validPinnedRequirement
+          )
+        )
+      )
+
+      // 3. Interrupted publication journal from a DIFFERENT identity (using exact omarchy_recovery.py
+      //    schema) fails closed AND NEVER deletes pre-existing Omarchy Installer.app!
+      let conflictRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("fresh-conflict-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: conflictRoot, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: conflictRoot) }
+      let cSystem = conflictRoot.appendingPathComponent("SystemStub", isDirectory: true)
+      let cESP = conflictRoot.appendingPathComponent("ESP", isDirectory: true)
+      let cTemplate = conflictRoot.appendingPathComponent(
+        "Template/Omarchy Installer.app", isDirectory: true)
+      try createMinimalRecoveryTemplate(at: cTemplate)
+      try createStubAndESPFixtures(system: cSystem, esp: cESP)
+      let existingApp = cSystem.appendingPathComponent(
+        InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
+      try createMinimalRecoveryTemplate(at: existingApp, executablePayload: "existing-untouched")
+
+      let foreignJournal: [String: Any] = [
+        "identity": [
+          "configuration": ["schema": 2, "volumeName": "DifferentOS"],
+          "files": ["manifest.json": ["bytes": 1, "sha256": String(repeating: "0", count: 64)]],
+          "template": ["schema": 1, "buildMode": "recovery", "files": [:]],
+        ],
+        "launcher": "",
+        "marker": "",
+        "markerMode": 0o644,
+      ]
+      let journalURL = cSystem.appendingPathComponent(".omarchy-recovery-publication.json")
+      try AtomicProtectedFileWriter.write(
+        try JSONSerialization.data(withJSONObject: foreignJournal),
+        to: journalURL,
+        mode: 0o600
+      )
+
+      let cStager = BootAndRecoveryStager(
+        signatureVerifier: AlwaysPassBundleVerifier(),
+        targetVerifier: makeMockLiveRecoveryVerifier(
+          deviceIdentifier: "apple,j314s",
+          chipID: 0x6000,
+          target: target,
+          espUUID: espUUIDUpper,
+          system: cSystem,
+          esp: cESP
+        )
+      )
+      XCTAssertThrowsError(
+        try cStager.stageFreshRecovery(
+          FreshRecoveryStagingRequest(
+            target: target,
+            espUUID: espUUIDUpper,
+            deviceIdentifier: "apple,j314s",
+            bootMode: .raw,
+            systemVolumeURL: cSystem,
+            espMountURL: cESP,
+            bootObjectURL: cSystem.appendingPathComponent("boot.bin"),
+            templateAppURL: cTemplate,
+            signingRequirement: validPinnedRequirement
+          )
+        )
+      )
+      // Pre-existing Omarchy Installer.app MUST remain completely untouched!
+      XCTAssertEqual(
+        try Data(contentsOf: existingApp.appendingPathComponent("Contents/MacOS/OmarchyRecovery")),
+        Data("existing-untouched".utf8)
+      )
+
+      // 4. Removing the foreign journal still refuses to overwrite a mismatched pre-existing app!
+      try FileManager.default.removeItem(at: journalURL)
+      XCTAssertThrowsError(
+        try cStager.stageFreshRecovery(
+          FreshRecoveryStagingRequest(
+            target: target,
+            espUUID: espUUIDUpper,
+            deviceIdentifier: "apple,j314s",
+            bootMode: .raw,
+            systemVolumeURL: cSystem,
+            espMountURL: cESP,
+            bootObjectURL: cSystem.appendingPathComponent("boot.bin"),
+            templateAppURL: cTemplate,
+            signingRequirement: validPinnedRequirement
+          )
+        )
+      )
+      XCTAssertEqual(
+        try Data(contentsOf: existingApp.appendingPathComponent("Contents/MacOS/OmarchyRecovery")),
+        Data("existing-untouched".utf8)
       )
     }
 
     // MARK: - Synthetic Fixture Builders
 
+    private func makeMockLiveRecoveryVerifier(
+      deviceIdentifier: String,
+      chipID: UInt32,
+      target: RecoveryAccountTarget,
+      espUUID: String,
+      system: URL,
+      esp: URL
+    ) -> HelperLiveRecoveryStagingVerifier {
+      let suffix =
+        deviceIdentifier.hasPrefix("apple,")
+        ? String(deviceIdentifier.dropFirst("apple,".count))
+        : deviceIdentifier
+      let hostReader = StaticHostFirmwareReader(
+        profile: HostFirmwareProfile(
+          deviceClass: "\(suffix)ap",
+          chipID: chipID,
+          systemFirmwareVersion: "11881.101.1",
+          macOSVersion: "15.4",
+          sfrRestoreVersion: "14.8.3"
+        )
+      )
+      return HelperLiveRecoveryStagingVerifier(
+        hostReader: hostReader,
+        diskInfo: { arg in
+          if arg == system.path {
+            return [
+              "VolumeUUID": target.systemUUID,
+              "APFSVolumeGroupID": target.groupUUID,
+              "VolumeName": target.volumeName,
+              "MountPoint": system.path,
+            ]
+          }
+          if arg == target.prebootUUID {
+            return ["VolumeUUID": target.prebootUUID]
+          }
+          if arg == esp.path {
+            return [
+              "DiskUUID": espUUID,
+              "Content": "EFI",
+              "MountPoint": esp.path,
+            ]
+          }
+          throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+            "unexpected diskInfo \(arg)")
+        },
+        expectedJournalOwner: geteuid()
+      )
+    }
+
     private func makeBlankAuroraRawStage1(version: UInt32 = 1) -> Data {
       var data = Data(repeating: 0, count: 0x820)
-      // Insert AURALOAD header at 0x808 with memory size 1 MiB (fits 16 MiB auraSlot)
       data.replaceSubrange(0x808..<0x810, with: Data("AURALOAD".utf8))
       var memSize = UInt64(1 << 20).littleEndian
       withUnsafeBytes(of: &memSize) { data.replaceSubrange(0x818..<0x820, with: $0) }
@@ -677,14 +996,12 @@
       data.append(Data("AURORA-S1-CFG01\0".utf8))
       var verLE = version.littleEndian
       withUnsafeBytes(of: &verLE) { data.append(contentsOf: $0) }
-      data.append(Data(repeating: 0, count: 240))  // remaining body (236) + CRC (4)
+      data.append(Data(repeating: 0, count: 240))
       data.append(Data("##aura_ver##1.0.0\0".utf8))
       data.append(Data("STACKBOT".utf8))
       return data
     }
 
-    /// Constructs a valid minimal arm64 MH_FILESET Mach-O boot object accepted
-    /// by `RecoveryAccountCore.MachOBootObject.check` and `expandExecuteWindow`.
     private func makeMinimalValidMachOStage1(
       rawStage1: Data,
       putConfigBlockInPrelinkInfo: Bool = false
@@ -702,11 +1019,9 @@
 
       func segmentCmd(
         name: String, vmaddr: UInt64, vmsize: UInt64, fileoff: UInt64, filesize: UInt64
-      )
-        -> Data
-      {
+      ) -> Data {
         var cmd = Data()
-        appendU32(&cmd, 0x19)  // LC_SEGMENT_64
+        appendU32(&cmd, 0x19)
         appendU32(&cmd, 72)
         var nameBytes = Array(name.utf8.prefix(16))
         nameBytes.append(contentsOf: [UInt8](repeating: 0, count: 16 - nameBytes.count))
@@ -715,19 +1030,19 @@
         appendU64(&cmd, vmsize)
         appendU64(&cmd, fileoff)
         appendU64(&cmd, filesize)
-        appendU32(&cmd, 7)  // maxprot
-        appendU32(&cmd, 5)  // initprot
-        appendU32(&cmd, 0)  // nsects
-        appendU32(&cmd, 0)  // flags
+        appendU32(&cmd, 7)
+        appendU32(&cmd, 5)
+        appendU32(&cmd, 0)
+        appendU32(&cmd, 0)
         return cmd
       }
 
       var unixThread = Data()
       let threadLen = UInt32(16 + 34 * 8)
-      appendU32(&unixThread, 0x5)  // LC_UNIXTHREAD
+      appendU32(&unixThread, 0x5)
       appendU32(&unixThread, threadLen)
-      appendU32(&unixThread, 6)  // ARM_THREAD_STATE64
-      appendU32(&unixThread, 68)  // count in 32-bit words
+      appendU32(&unixThread, 6)
+      appendU32(&unixThread, 68)
       for reg in 0..<34 {
         let value: UInt64 = reg == 32 ? (baseVM + textExecOff + 0x800) : 0
         appendU64(&unixThread, value)
@@ -767,14 +1082,14 @@
       loadCommands.append(unixThread)
 
       var header = Data()
-      appendU32(&header, 0xFEED_FACF)  // MH_MAGIC_64
-      appendU32(&header, 0x0100_000C)  // CPU_TYPE_ARM64
-      appendU32(&header, 0)  // cpusubtype
-      appendU32(&header, 12)  // MH_FILESET
-      appendU32(&header, 5)  // ncmds
-      appendU32(&header, UInt32(loadCommands.count))  // sizeofcmds
-      appendU32(&header, 0)  // flags
-      appendU32(&header, 0)  // reserved
+      appendU32(&header, 0xFEED_FACF)
+      appendU32(&header, 0x0100_000C)
+      appendU32(&header, 0)
+      appendU32(&header, 12)
+      appendU32(&header, 5)
+      appendU32(&header, UInt32(loadCommands.count))
+      appendU32(&header, 0)
+      appendU32(&header, 0)
 
       var image = Data(repeating: 0, count: totalSize)
       image.replaceSubrange(0..<header.count, with: header)
@@ -787,6 +1102,8 @@
         var memSize = UInt64(1 << 20).littleEndian
         withUnsafeBytes(of: &memSize) { minimalAura.replaceSubrange(0x818..<0x820, with: $0) }
         image.replaceSubrange(execStart..<(execStart + minimalAura.count), with: minimalAura)
+        // Place a valid filled config block inside __PRELINK_INFO so Stage1Configuration.read
+        // would find it if __TEXT_EXEC containment were not enforced!
         var strayBlock = Data("AURORA-S1-CFG01\0".utf8)
         appendU32(&strayBlock, 1)
         strayBlock.append(Data(repeating: 0, count: 240))
@@ -808,7 +1125,10 @@
       withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
     }
 
-    private func createMinimalRecoveryTemplate(at appURL: URL) throws {
+    private func createMinimalRecoveryTemplate(
+      at appURL: URL,
+      executablePayload: String = "synthetic-recovery-binary"
+    ) throws {
       let fm = FileManager.default
       try fm.createDirectory(
         at: appURL.appendingPathComponent("Contents/MacOS"),
@@ -823,11 +1143,13 @@
         "OmarchyRecoveryBuildMode": "recovery",
         "OmarchyRecoveryDataLayout": "external-install-data-v1",
       ]
+      let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
       try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-        .write(to: appURL.appendingPathComponent("Contents/Info.plist"))
+        .write(to: infoURL)
+      _ = Darwin.chmod(infoURL.path, 0o644)
       let exec = appURL.appendingPathComponent("Contents/MacOS/OmarchyRecovery")
-      try Data("synthetic-recovery-binary".utf8).write(to: exec)
-      try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exec.path)
+      try Data(executablePayload.utf8).write(to: exec)
+      _ = Darwin.chmod(exec.path, 0o755)
     }
 
     private func createStubAndESPFixtures(system: URL, esp: URL) throws {
@@ -856,6 +1178,11 @@
       try Data("LINK firmware\n".utf8).write(
         to: esp.appendingPathComponent("vendorfw/manifest.txt"))
     }
+  }
+
+  private struct StaticHostFirmwareReader: HostFirmwareReading {
+    let profile: HostFirmwareProfile
+    func read() throws -> HostFirmwareProfile { profile }
   }
 
   private final class SyncCounter: @unchecked Sendable {

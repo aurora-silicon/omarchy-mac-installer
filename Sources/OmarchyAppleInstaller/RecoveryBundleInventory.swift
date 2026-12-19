@@ -28,13 +28,34 @@
     }
   }
 
+  /// Full security audit of a Recovery bundle: exact file inventory plus exact
+  /// POSIX modes of every file and directory (used for exact-match skip so mode
+  /// drift never slips past byte-only inventory checks).
+  public struct RecoveryBundleAudit: Equatable, Sendable {
+    public let inventory: RecoveryBundleInventory
+    public let fileModes: [String: UInt16]
+    public let directoryModes: [String: UInt16]
+
+    public init(
+      inventory: RecoveryBundleInventory,
+      fileModes: [String: UInt16],
+      directoryModes: [String: UInt16]
+    ) {
+      self.inventory = inventory
+      self.fileModes = fileModes
+      self.directoryModes = directoryModes
+    }
+  }
+
   /// Exact approved file inventory of `Omarchy Installer.app` (schema 1),
   /// matching `omarchy_recovery.app_inventory` and `NativeRecoveryTemplate`.
   ///
   /// Fresh Recovery skip decisions ALWAYS compare exact file paths, byte
-  /// lengths, SHA-256 digests, regular-file / non-symlink safety, signing
-  /// identity, and target compatibility — NEVER `CFBundleShortVersionString`
-  /// (which `Recovery/build-app.sh` hardcodes to `0.1`).
+  /// lengths, SHA-256 digests, POSIX modes, `st_nlink == 1`, `st_dev`
+  /// containment, ACL/xattr/BSD-flag cleanliness, helper-enforced signing
+  /// identity, and full `InstallConfiguration` / chip-mode / compiled-ceiling
+  /// compatibility — NEVER `CFBundleShortVersionString` (which
+  /// `Recovery/build-app.sh` hardcodes to `0.1`).
   public struct RecoveryBundleInventory: Codable, Equatable, Sendable {
     public static let expectedSchema = 1
     public static let expectedBuildMode = "recovery"
@@ -69,29 +90,51 @@
       public let requireExecutableBit: Bool
       public let ignoreAppleDoubleSidecars: Bool
       public let requireLocalizedLaunchName: Bool
+      public let rejectHardlinks: Bool
+      public let rejectExtendedAttributesAndACLs: Bool
+      public let allowMacOSProvenanceXattr: Bool
+      public let rejectBSDFlags: Bool
 
       public init(
         requiredOwner: uid_t? = nil,
         rejectGroupOrWorldWritable: Bool = true,
         requireExecutableBit: Bool = true,
         ignoreAppleDoubleSidecars: Bool = false,
-        requireLocalizedLaunchName: Bool = false
+        requireLocalizedLaunchName: Bool = false,
+        rejectHardlinks: Bool = true,
+        rejectExtendedAttributesAndACLs: Bool = true,
+        allowMacOSProvenanceXattr: Bool = true,
+        rejectBSDFlags: Bool = true
       ) {
         self.requiredOwner = requiredOwner
         self.rejectGroupOrWorldWritable = rejectGroupOrWorldWritable
         self.requireExecutableBit = requireExecutableBit
         self.ignoreAppleDoubleSidecars = ignoreAppleDoubleSidecars
         self.requireLocalizedLaunchName = requireLocalizedLaunchName
+        self.rejectHardlinks = rejectHardlinks
+        self.rejectExtendedAttributesAndACLs = rejectExtendedAttributesAndACLs
+        self.allowMacOSProvenanceXattr = allowMacOSProvenanceXattr
+        self.rejectBSDFlags = rejectBSDFlags
       }
     }
 
-    /// Computes and validates the exact file inventory of `appURL` using
-    /// descriptor-relative `openat` + `AT_SYMLINK_NOFOLLOW` traversal so
-    /// symlinks, special files, and concurrent path swaps are always rejected.
+    /// Computes and validates the exact file inventory of `appURL`.
     public static func compute(
       for appURL: URL,
       options: WalkOptions = WalkOptions()
     ) throws -> RecoveryBundleInventory {
+      try computeAudit(for: appURL, options: options).inventory
+    }
+
+    /// Computes and validates the exact file inventory AND POSIX mode map of
+    /// `appURL` using descriptor-relative `openat` + `AT_SYMLINK_NOFOLLOW` +
+    /// `O_NONBLOCK` traversal enforcing single-filesystem (`st_dev`)
+    /// containment, `st_nlink == 1`, `readdir` `errno` checks, and
+    /// ACL/xattr/resource-fork/BSD-flag rejection.
+    public static func computeAudit(
+      for appURL: URL,
+      options: WalkOptions = WalkOptions()
+    ) throws -> RecoveryBundleAudit {
       let rootFD = Darwin.open(
         appURL.path,
         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
@@ -102,13 +145,15 @@
       var rootStat = stat()
       guard fstat(rootFD, &rootStat) == 0,
         (rootStat.st_mode & S_IFMT) == S_IFDIR,
-        isAcceptablePermissions(rootStat, options: options)
+        isAcceptablePermissions(rootStat, options: options),
+        isCleanMetadata(descriptor: rootFD, status: rootStat, options: options)
       else {
         Darwin.close(rootFD)
         throw RecoveryBundleInventoryError.missingOrUnsafeBundle
       }
 
-      var state = WalkState()
+      var state = WalkState(rootDevice: rootStat.st_dev)
+      state.directoryModes[""] = UInt16(rootStat.st_mode & 0o7777)
       try walkDirectory(
         descriptor: rootFD,
         relativePrefix: "",
@@ -158,12 +203,17 @@
         throw RecoveryBundleInventoryError.invalidExecutable
       }
       if options.requireExecutableBit {
-        guard let mode = state.executableMode, (mode & 0o111) != 0 else {
+        guard let mode = state.fileModes[executableRelativePath], (mode & 0o111) != 0 else {
           throw RecoveryBundleInventoryError.invalidExecutable
         }
       }
 
-      return RecoveryBundleInventory(files: state.files)
+      let inventory = RecoveryBundleInventory(files: state.files)
+      return RecoveryBundleAudit(
+        inventory: inventory,
+        fileModes: state.fileModes,
+        directoryModes: state.directoryModes
+      )
     }
 
     /// Parses and validates a serialized `omarchy-recovery-app.json` manifest.
@@ -220,18 +270,25 @@
         O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
       )
       guard rootFD >= 0 else { return }
-      try removeAppleDoubleInDirectory(descriptor: rootFD)
+      var rootStat = stat()
+      guard fstat(rootFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+        Darwin.close(rootFD)
+        return
+      }
+      try removeAppleDoubleInDirectory(descriptor: rootFD, rootDevice: rootStat.st_dev)
     }
 
     // MARK: - Descriptor-Relative Traversal
 
     private struct WalkState {
+      let rootDevice: dev_t
       var files = [String: RecoveryBundleFileIdentity]()
+      var fileModes = [String: UInt16]()
+      var directoryModes = [String: UInt16]()
       var entryCount = 0
       var totalBytes = 0
       var infoPlistData: Data?
       var localizedStringsData: Data?
-      var executableMode: mode_t?
     }
 
     private static func walkDirectory(
@@ -247,16 +304,26 @@
       defer { closedir(dir) }
 
       var names = [String]()
-      while let entryPointer = readdir(dir) {
-        let name = withUnsafePointer(to: entryPointer.pointee.d_name) { ptr in
-          ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-            String(cString: $0)
+      var seenNames = Set<String>()
+      while true {
+        errno = 0
+        guard let entryPointer = readdir(dir) else {
+          if errno != 0 {
+            throw RecoveryBundleInventoryError.missingOrUnsafeBundle
           }
+          break
+        }
+        guard let name = Self.strictEntryName(from: entryPointer.pointee) else {
+          throw RecoveryBundleInventoryError.unsafeEntry(relativePrefix)
         }
         if name == "." || name == ".." { continue }
+        guard seenNames.insert(name).inserted else {
+          let collision = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
+          throw RecoveryBundleInventoryError.unsafeEntry(collision)
+        }
         names.append(name)
       }
-      names.sort()
+      names.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
 
       for name in names {
         let relative = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
@@ -273,6 +340,10 @@
         guard fstatat(descriptor, name, &entryStat, AT_SYMLINK_NOFOLLOW) == 0 else {
           throw RecoveryBundleInventoryError.unsafeEntry(relative)
         }
+        guard entryStat.st_dev == state.rootDevice else {
+          throw RecoveryBundleInventoryError.unsafeEntry(relative)
+        }
+
         let fileType = entryStat.st_mode & S_IFMT
         if fileType == S_IFDIR {
           guard isAcceptablePermissions(entryStat, options: options) else {
@@ -289,13 +360,19 @@
           var childStat = stat()
           guard fstat(childFD, &childStat) == 0,
             (childStat.st_mode & S_IFMT) == S_IFDIR,
-            childStat.st_dev == entryStat.st_dev,
+            childStat.st_dev == state.rootDevice,
             childStat.st_ino == entryStat.st_ino,
-            isAcceptablePermissions(childStat, options: options)
+            isAcceptablePermissions(childStat, options: options),
+            isCleanMetadata(descriptor: childFD, status: childStat, options: options)
           else {
             Darwin.close(childFD)
             throw RecoveryBundleInventoryError.unsafeEntry(relative)
           }
+          guard state.directoryModes[relative] == nil else {
+            Darwin.close(childFD)
+            throw RecoveryBundleInventoryError.unsafeEntry(relative)
+          }
+          state.directoryModes[relative] = UInt16(childStat.st_mode & 0o7777)
           try walkDirectory(
             descriptor: childFD,
             relativePrefix: relative,
@@ -316,11 +393,14 @@
         guard isAcceptablePermissions(entryStat, options: options) else {
           throw RecoveryBundleInventoryError.unsafeEntry(relative)
         }
+        if options.rejectHardlinks, entryStat.st_nlink != 1 {
+          throw RecoveryBundleInventoryError.unsafeEntry(relative)
+        }
         guard entryStat.st_size >= 0, entryStat.st_size <= Int64(maxFileBytes) else {
           throw RecoveryBundleInventoryError.unsafeEntry(relative)
         }
 
-        let fileFD = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fileFD = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fileFD >= 0 else {
           throw RecoveryBundleInventoryError.unsafeEntry(relative)
         }
@@ -328,10 +408,12 @@
         var openedStat = stat()
         guard fstat(fileFD, &openedStat) == 0,
           (openedStat.st_mode & S_IFMT) == S_IFREG,
-          openedStat.st_dev == entryStat.st_dev,
+          openedStat.st_dev == state.rootDevice,
           openedStat.st_ino == entryStat.st_ino,
           openedStat.st_size == entryStat.st_size,
-          isAcceptablePermissions(openedStat, options: options)
+          !options.rejectHardlinks || openedStat.st_nlink == 1,
+          isAcceptablePermissions(openedStat, options: options),
+          isCleanMetadata(descriptor: fileFD, status: openedStat, options: options)
         else {
           throw RecoveryBundleInventoryError.unsafeEntry(relative)
         }
@@ -345,14 +427,16 @@
 
         let data = try readExact(descriptor: fileFD, expectedSize: expectedSize, relative: relative)
         let digestHex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard state.files[relative] == nil else {
+          throw RecoveryBundleInventoryError.unsafeEntry(relative)
+        }
         state.files[relative] = RecoveryBundleFileIdentity(sha256: digestHex, bytes: data.count)
+        state.fileModes[relative] = UInt16(openedStat.st_mode & 0o7777)
 
         if relative == infoPlistRelativePath {
           state.infoPlistData = data
         } else if relative == localizedInfoPlistRelativePath {
           state.localizedStringsData = data
-        } else if relative == executableRelativePath {
-          state.executableMode = openedStat.st_mode
         }
       }
     }
@@ -361,10 +445,89 @@
       if let owner = options.requiredOwner, status.st_uid != owner {
         return false
       }
+      // Always reject setuid, setgid, and sticky bits inside Recovery app bundles.
+      if (status.st_mode & 0o7000) != 0 {
+        return false
+      }
       if options.rejectGroupOrWorldWritable, (status.st_mode & 0o022) != 0 {
         return false
       }
       return true
+    }
+
+    private static func isCleanMetadata(
+      descriptor: Int32,
+      status: stat,
+      options: WalkOptions
+    ) -> Bool {
+      if options.rejectBSDFlags, status.st_flags != 0 {
+        return false
+      }
+      guard options.rejectExtendedAttributesAndACLs else {
+        return true
+      }
+      // Reject any extended ACL entries on bundle files or directories.
+      if let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) {
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        var entry: acl_entry_t?
+        if acl_get_entry(acl, ACL_FIRST_ENTRY.rawValue, &entry) == 0 {
+          return false
+        }
+      }
+      // Reject extended attributes (including com.apple.ResourceFork and
+      // com.apple.quarantine), optionally permitting only macOS's automatic
+      // com.apple.provenance tag.
+      let size = flistxattr(descriptor, nil, 0, 0)
+      if size < 0 {
+        // ENOTSUP / EPERM on filesystems without xattrs is fine; fail closed on unexpected errors.
+        return errno == ENOTSUP
+      }
+      if size > 0 {
+        var buffer = [CChar](repeating: 0, count: size)
+        let readSize = flistxattr(descriptor, &buffer, size, 0)
+        guard readSize >= 0 else { return false }
+        var start = 0
+        while start < readSize {
+          var end = start
+          while end < readSize && buffer[end] != 0 { end += 1 }
+          guard
+            let attrName = String(
+              bytes: buffer[start..<end].map { UInt8(bitPattern: $0) },
+              encoding: .utf8
+            )
+          else {
+            return false
+          }
+          if !(options.allowMacOSProvenanceXattr && attrName == "com.apple.provenance") {
+            return false
+          }
+          start = end + 1
+        }
+      }
+      return true
+    }
+
+    internal static func strictEntryName(from entry: dirent) -> String? {
+      let length = Int(entry.d_namlen)
+      return withUnsafeBytes(of: entry.d_name) { raw -> String? in
+        guard length >= 0, length <= raw.count else { return nil }
+        return String(bytes: raw.prefix(length), encoding: .utf8)
+      }
+    }
+
+    internal static func appleDoubleCompanionName(for name: String) -> String? {
+      let bytes = Array(name.utf8)
+      guard bytes.count > 2, bytes[0] == 0x2E, bytes[1] == 0x5F else {
+        return nil
+      }
+      if bytes == [0x2E, 0x5F, 0x2E, 0x2E] {
+        // Never treat "._.." as an AppleDouble sidecar.
+        return nil
+      }
+      if bytes == [0x2E, 0x5F, 0x2E] {
+        return "."
+      }
+      return String(bytes: bytes.dropFirst(2), encoding: .utf8)
     }
 
     private static func isAppleDoubleSidecar(
@@ -372,17 +535,16 @@
       in directoryFD: Int32,
       fileStat: stat
     ) -> Bool {
-      guard name.hasPrefix("._"), name.count > 2, name != "._..",
-        (fileStat.st_mode & S_IFMT) == S_IFREG
+      guard (fileStat.st_mode & S_IFMT) == S_IFREG,
+        let companion = Self.appleDoubleCompanionName(for: name)
       else {
         return false
       }
-      let companion = name == "._." ? "." : String(name.dropFirst(2))
       var companionStat = stat()
       guard fstatat(directoryFD, companion, &companionStat, AT_SYMLINK_NOFOLLOW) == 0 else {
         return false
       }
-      let fd = openat(directoryFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      let fd = openat(directoryFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
       guard fd >= 0 else { return false }
       defer { Darwin.close(fd) }
       var header = [UInt8](repeating: 0, count: appleDoubleMagic.count)
@@ -390,7 +552,10 @@
       return count == appleDoubleMagic.count && header == appleDoubleMagic
     }
 
-    private static func removeAppleDoubleInDirectory(descriptor: Int32) throws {
+    private static func removeAppleDoubleInDirectory(
+      descriptor: Int32,
+      rootDevice: dev_t
+    ) throws {
       guard let dir = fdopendir(descriptor) else {
         Darwin.close(descriptor)
         return
@@ -398,20 +563,27 @@
       defer { closedir(dir) }
 
       var names = [String]()
-      while let entryPointer = readdir(dir) {
-        let name = withUnsafePointer(to: entryPointer.pointee.d_name) { ptr in
-          ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-            String(cString: $0)
+      while true {
+        errno = 0
+        guard let entryPointer = readdir(dir) else {
+          if errno != 0 {
+            throw RecoveryBundleInventoryError.missingOrUnsafeBundle
           }
+          break
+        }
+        guard let name = Self.strictEntryName(from: entryPointer.pointee) else {
+          continue
         }
         if name == "." || name == ".." { continue }
         names.append(name)
       }
-      names.sort()
+      names.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
 
       for name in names {
         var entryStat = stat()
-        guard fstatat(descriptor, name, &entryStat, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+        guard fstatat(descriptor, name, &entryStat, AT_SYMLINK_NOFOLLOW) == 0,
+          entryStat.st_dev == rootDevice
+        else { continue }
         let fileType = entryStat.st_mode & S_IFMT
         if fileType == S_IFDIR {
           let childFD = openat(
@@ -420,7 +592,7 @@
             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
           )
           if childFD >= 0 {
-            try removeAppleDoubleInDirectory(descriptor: childFD)
+            try removeAppleDoubleInDirectory(descriptor: childFD, rootDevice: rootDevice)
           }
         } else if fileType == S_IFREG,
           isAppleDoubleSidecar(name: name, in: descriptor, fileStat: entryStat)
@@ -473,14 +645,17 @@
     case appMissing
     case unsafeOrCorruptBundle
     case inventoryMismatch
+    case modeMismatch
     case signatureRejected
     case legacyInstallDataLayout
     case targetConfigMismatch
+    case bootModeMismatch
     case customBootArgumentsCeilingMismatch
   }
 
   /// Outcome of evaluating whether an already-staged Recovery app passes exact
-  /// approved inventory, signing identity, and compiled target compatibility.
+  /// approved inventory, POSIX mode parity, helper-enforced signing identity,
+  /// and full `InstallConfiguration` / chip-mode / compiled-ceiling checks.
   public enum RecoveryStagedBundleEvaluation: Equatable, Sendable {
     case exactMatchSkipAllowed(RecoveryBundleInventory)
     case requiresUpdate(RecoveryStagedBundleMismatchReason)
@@ -491,15 +666,21 @@
   public enum RecoveryStagedBundleEvaluator {
     public static func evaluate(
       stagedAppURL: URL,
-      approvedSourceInventory: RecoveryBundleInventory,
+      approvedSourceAudit: RecoveryBundleAudit,
       systemURL: URL,
       target: RecoveryAccountTarget,
       signingRequirement: String,
       expectedDeviceIdentifier: String?,
+      expectedChipID: UInt64?,
+      expectedBootMode: RecoveryBootMode? = nil,
       walkOptions: RecoveryBundleInventory.WalkOptions = .init(),
       signatureVerifier: any BundleCodeSigningVerifying = LiveCodesignBundleVerifier(),
       protectedRead: (URL, Int) throws -> Data = RecoveryAccountInstaller.protectedRead
     ) -> RecoveryStagedBundleEvaluation {
+      guard HelperCodeSigningIdentity.isAcceptedRecoveryRequirement(signingRequirement) else {
+        return .requiresUpdate(.signatureRejected)
+      }
+
       // 1. External InstallData must already exist (never skip legacy embedded layout).
       guard let installDataDir = try? RecoveryInstallData.directory(system: systemURL) else {
         return .requiresUpdate(.legacyInstallDataLayout)
@@ -509,19 +690,24 @@
         return .requiresUpdate(.legacyInstallDataLayout)
       }
 
-      // 2. Validate target binding and compiled allowCustomBootArguments ceiling.
+      // 2. Validate full InstallConfiguration, RecoveryOwner bootstrap, chip boot
+      //    mode, and compiled allowCustomBootArguments ceiling.
       guard let configBytes = try? protectedRead(configURL, 65_536) else {
         return .requiresUpdate(.targetConfigMismatch)
       }
       switch validateTargetConfig(
         configBytes,
         target: target,
-        expectedDeviceIdentifier: expectedDeviceIdentifier
+        expectedDeviceIdentifier: expectedDeviceIdentifier,
+        expectedChipID: expectedChipID,
+        expectedBootMode: expectedBootMode
       ) {
       case .valid:
         break
       case .mismatch:
         return .requiresUpdate(.targetConfigMismatch)
+      case .bootModeMismatch:
+        return .requiresUpdate(.bootModeMismatch)
       case .customBootArgumentsCeilingMismatch:
         return .requiresUpdate(.customBootArgumentsCeilingMismatch)
       }
@@ -535,19 +721,23 @@
         return .requiresUpdate(.unsafeOrCorruptBundle)
       }
 
-      // 4. Exact inventory comparison (paths, byte lengths, SHA-256 digests,
-      //    no symlinks, modes, metadata — NEVER version strings!).
-      let observedInventory: RecoveryBundleInventory
+      // 4. Exact inventory + POSIX mode + ACL/xattr/nlink/st_dev audit (NEVER version strings!).
+      let observedAudit: RecoveryBundleAudit
       do {
-        observedInventory = try RecoveryBundleInventory.compute(
+        observedAudit = try RecoveryBundleInventory.computeAudit(
           for: stagedAppURL,
           options: walkOptions
         )
       } catch {
         return .requiresUpdate(.unsafeOrCorruptBundle)
       }
-      guard observedInventory == approvedSourceInventory else {
+      guard observedAudit.inventory == approvedSourceAudit.inventory else {
         return .requiresUpdate(.inventoryMismatch)
+      }
+      guard observedAudit.fileModes == approvedSourceAudit.fileModes,
+        observedAudit.directoryModes == approvedSourceAudit.directoryModes
+      else {
+        return .requiresUpdate(.modeMismatch)
       }
 
       // 5. Helper-enforced code-signing identity verification.
@@ -557,44 +747,95 @@
         return .requiresUpdate(.signatureRejected)
       }
 
-      return .exactMatchSkipAllowed(observedInventory)
+      return .exactMatchSkipAllowed(observedAudit.inventory)
     }
 
     private enum TargetConfigCheckResult {
       case valid
       case mismatch
+      case bootModeMismatch
       case customBootArgumentsCeilingMismatch
     }
 
+    /// Strict parity with `Recovery/Sources/InstallConfiguration.swift:25-57`
+    /// and `Recovery/Sources/RecoveryOwner.swift:14-24`, plus chip boot-mode
+    /// and `CompiledHardwareCapabilityCeiling` verification.
     private static func validateTargetConfig(
       _ data: Data,
       target: RecoveryAccountTarget,
-      expectedDeviceIdentifier: String?
+      expectedDeviceIdentifier: String?,
+      expectedChipID: UInt64?,
+      expectedBootMode: RecoveryBootMode?
     ) -> TargetConfigCheckResult {
+      let requiredKeys: Set<String> = [
+        "schema", "volumeName", "systemUUID", "groupUUID", "prebootUUID", "espUUID",
+        "bootMode", "stage2Path", "bootstrap",
+      ]
       guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        Set(object.keys).subtracting(["allowCustomBootArguments"]) == requiredKeys,
         let schemaNumber = object["schema"] as? NSNumber,
         CFGetTypeID(schemaNumber as CFTypeRef) != CFBooleanGetTypeID(),
         !CFNumberIsFloatType(schemaNumber),
         schemaNumber.intValue == 2,
-        object["systemUUID"] as? String == target.systemUUID,
-        object["groupUUID"] as? String == target.groupUUID,
-        object["prebootUUID"] as? String == target.prebootUUID,
-        object["volumeName"] as? String == target.volumeName,
+        let volumeName = object["volumeName"] as? String,
+        !volumeName.isEmpty, volumeName.count <= 80, !volumeName.contains("/"),
+        volumeName.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }),
+        volumeName == target.volumeName,
+        let systemUUID = object["systemUUID"] as? String,
+        NativeRawPartitionWriter.canonicalUUID(systemUUID, uppercase: true) == systemUUID,
+        systemUUID == target.systemUUID,
+        let groupUUID = object["groupUUID"] as? String,
+        NativeRawPartitionWriter.canonicalUUID(groupUUID, uppercase: true) == groupUUID,
+        groupUUID == target.groupUUID,
+        let prebootUUID = object["prebootUUID"] as? String,
+        NativeRawPartitionWriter.canonicalUUID(prebootUUID, uppercase: true) == prebootUUID,
+        prebootUUID == target.prebootUUID,
         let espUUID = object["espUUID"] as? String,
         NativeRawPartitionWriter.canonicalUUID(espUUID, uppercase: true) == espUUID,
-        let bootMode = object["bootMode"] as? String,
-        let stage2Path = object["stage2Path"] as? String
+        let bootModeRaw = object["bootMode"] as? String,
+        let bootMode = RecoveryBootMode(rawValue: bootModeRaw),
+        let stage2Path = object["stage2Path"] as? String,
+        stage2Path == bootMode.stage2ESPPath
       else {
         return .mismatch
       }
 
-      switch bootMode {
-      case "raw":
-        guard stage2Path == AuraStage1Format.standardStage2Path else { return .mismatch }
-      case "macho":
-        guard stage2Path == AuraStage1Format.confinedStage2Path else { return .mismatch }
-      default:
-        return .mismatch
+      // Validate full RecoveryOwner bootstrap record if non-null.
+      if !(object["bootstrap"] is NSNull) {
+        guard let bootstrap = object["bootstrap"] as? [String: Any],
+          Set(bootstrap.keys) == ["mode", "sourceSystemUUID", "sourceGroupUUID", "ownerUUIDs"],
+          bootstrap["mode"] as? String == "source-volume-owner",
+          let sourceSystem = bootstrap["sourceSystemUUID"] as? String,
+          NativeRawPartitionWriter.canonicalUUID(sourceSystem, uppercase: true) == sourceSystem,
+          sourceSystem != systemUUID,
+          let sourceGroup = bootstrap["sourceGroupUUID"] as? String,
+          NativeRawPartitionWriter.canonicalUUID(sourceGroup, uppercase: true) == sourceGroup,
+          sourceGroup != groupUUID,
+          let owners = bootstrap["ownerUUIDs"] as? [String],
+          !owners.isEmpty, owners.count <= 32,
+          Set(owners).count == owners.count,
+          owners.allSatisfy({ NativeRawPartitionWriter.canonicalUUID($0, uppercase: true) == $0 })
+        else {
+          return .mismatch
+        }
+      }
+
+      // Validate expected chip / boot mode compatibility.
+      if let expectedBootMode {
+        guard bootMode == expectedBootMode else {
+          return .bootModeMismatch
+        }
+      } else if let chipID = expectedChipID {
+        let usesWindow = AuraStage1Format.usesExecuteWindow(chipID: chipID)
+        if !usesWindow {
+          guard bootMode == .raw else { return .bootModeMismatch }
+        } else if expectedDeviceIdentifier != "apple,j700" {
+          // Non-Neo execute-window chips (M4/M5+) always require Mach-O Stage 1.
+          guard bootMode == .macho else { return .bootModeMismatch }
+        }
+      } else {
+        // Without a verified chip ID or explicit boot mode, fail closed on skip.
+        return .bootModeMismatch
       }
 
       let observedCustomBootArgs: Bool
@@ -617,8 +858,6 @@
           return .customBootArgumentsCeilingMismatch
         }
       } else if observedCustomBootArgs {
-        // Without a verified host device identifier, never skip-trust a config
-        // that requests custom bputil boot arguments.
         return .customBootArgumentsCeilingMismatch
       }
 

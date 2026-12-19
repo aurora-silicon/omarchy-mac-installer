@@ -48,6 +48,25 @@
     public static func isValidRecoveryPinnedCDHashRequirement(_ requirement: String) -> Bool {
       requirement.range(of: recoveryPinnedCDHashPattern, options: .regularExpression) != nil
     }
+
+    /// Validates that `requirement` is one of the two helper-enforced native
+    /// Recovery template identities: either an exact pinned CDHash
+    /// (`cdhash H"..."`) or a TN3127 Developer ID Application requirement for
+    /// `RecoveryTemplateIdentity.identifier` and a 10-character team ID.
+    public static func isAcceptedRecoveryRequirement(_ requirement: String) -> Bool {
+      if isValidRecoveryPinnedCDHashRequirement(requirement) {
+        return true
+      }
+      let escapedID = NSRegularExpression.escapedPattern(
+        for: RecoveryTemplateIdentity.identifier
+      )
+      let developerIDPattern =
+        #"\Aanchor apple generic and identifier ""# + escapedID + #"""#
+        + #" and certificate 1\[field\.1\.2\.840\.113635\.100\.6\.2\.6\]"#
+        + #" and certificate leaf\[field\.1\.2\.840\.113635\.100\.6\.1\.13\]"#
+        + #" and certificate leaf\[subject\.OU\] = "[A-Z0-9]{10}"\z"#
+      return requirement.range(of: developerIDPattern, options: .regularExpression) != nil
+    }
   }
 
   /// Injectable code-signing verifier so Recovery bundle and template checks
@@ -56,12 +75,13 @@
     func verifyBundle(at url: URL, requirement: String) throws
   }
 
-  /// Live `/usr/bin/codesign --verify --deep --strict -R=<requirement>` verifier.
+  /// Live `/usr/bin/codesign --verify --deep --strict -R=<requirement>` verifier
+  /// enforcing that `requirement` is a valid helper-derived Recovery identity.
   public struct LiveCodesignBundleVerifier: BundleCodeSigningVerifying {
     public init() {}
 
     public func verifyBundle(at url: URL, requirement: String) throws {
-      guard !requirement.isEmpty else {
+      guard HelperCodeSigningIdentity.isAcceptedRecoveryRequirement(requirement) else {
         throw RecoveryBundleInventoryError.signatureRejected
       }
       let result = try AccountNativeCommand.run(

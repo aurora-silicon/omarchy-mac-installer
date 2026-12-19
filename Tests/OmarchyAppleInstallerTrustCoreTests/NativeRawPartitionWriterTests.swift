@@ -1,5 +1,4 @@
 #if os(macOS)
-  import CryptoKit
   import Darwin
   import Foundation
   import OmarchyInstallerSystem
@@ -8,7 +7,10 @@
   @testable import OmarchyAppleInstallerTrustCore
 
   final class NativeRawPartitionWriterTests: XCTestCase {
-    private let validUUID = "180190F8-0000-4000-8000-000000000001"
+    private let stubUUID = "11111111-1111-4111-8111-111111111111"
+    private let efiUUID = "22222222-2222-4222-8222-222222222222"
+    private let bootUUID = "33333333-3333-4333-8333-333333333333"
+    private let rootUUID = "44444444-4444-4444-8444-444444444444"
     private let validPlanDigest = String(repeating: "a", count: 64)
 
     func testCShimSynchronizeRawDiskCompilesAndRejectsNonDiskDescriptor() throws {
@@ -40,6 +42,7 @@
       )
       for bad in [
         "", "disk0", "/dev/rdisk0s5", "../disk0s5", "disk0s5/foo", "rdisk0s5", "disk0s5\n",
+        "\ndisk0s5",
       ] {
         XCTAssertThrowsError(try POSIXRawPartitionDeviceOpener.rawDevicePath(for: bad), bad) {
           XCTAssertEqual($0 as? NativeRawPartitionWriterError, .invalidPartitionIdentifier(bad))
@@ -55,7 +58,9 @@
       XCTAssertEqual(streamed.value, 0xCBF4_3926)
     }
 
-    func testWriteHandlesShortWritesSynchronizesAndVerifiesReadbackOnTempFile() throws {
+    func testWriteBuffersUnalignedSourceChunksHandlesShortWritesSynchronizesAndVerifiesReadback()
+      throws
+    {
       let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("raw-writer-\(UUID().uuidString)", isDirectory: true)
       try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -68,55 +73,164 @@
 
       let opener = MockRawPartitionOpener(
         backingFile: backingFile,
-        maxBytesPerWrite: 137  // Force dozens of unaligned short writes
+        maxBytesPerWrite: 4_096  // Simulate short writes at 4 KiB block boundary
       )
       let writer = try NativeRawPartitionWriter(deviceOpener: opener, chunkBytes: 8_192)
+      // Feed tiny 137-byte unaligned fragments from source; writer MUST buffer into
+      // 4 KiB-aligned writes before calling writeChunk.
       let source = DataRawImageSource(
         data: imageBytes,
         expectedCRC32: expectedCRC,
-        expectedSHA256: expectedSHA
+        expectedSHA256: expectedSHA,
+        maxChunkBytes: 137
       )
-      let target = RawPartitionTarget(
+      let (target, auth) = makeAuthorizedTarget(
         partitionIdentifier: "disk0s6",
-        partitionUUID: validUUID,
-        partitionSizeBytes: 65_536
+        uuid: bootUUID,
+        sizeBytes: 65_536,
+        expectedBootSHA256: expectedSHA
       )
 
-      let receipt = try writer.writeImage(source: source, target: target, verifyReadback: true)
+      let receipt = try writer.writeImage(
+        source: source,
+        target: target,
+        authorization: auth,
+        readbackPolicy: .verifyReadback()
+      )
       XCTAssertEqual(receipt.partitionIdentifier, "disk0s6")
-      XCTAssertEqual(receipt.partitionUUID, validUUID.lowercased())
+      XCTAssertEqual(receipt.partitionUUID, bootUUID.lowercased())
       XCTAssertEqual(receipt.partitionSizeBytes, 65_536)
       XCTAssertEqual(receipt.installedBytes, UInt64(imageBytes.count))
       XCTAssertEqual(receipt.contentSHA256, expectedSHA.hexadecimal)
       XCTAssertEqual(receipt.verification, NativeRawPartitionWriter.rawPrefixReadbackVerification)
       XCTAssertEqual(receipt.readbackAttempts, 1)
-      XCTAssertGreaterThan(opener.writeCalls, 200)
+      XCTAssertEqual(opener.writeCalls, 8)
+      XCTAssertTrue(
+        opener.writeBufferSizes.allSatisfy { $0 % 4_096 == 0 },
+        "Every raw device write MUST be 4 KiB aligned: \(opener.writeBufferSizes)"
+      )
       XCTAssertEqual(opener.synchronizeCalls, 1)
       XCTAssertTrue(opener.synchronizedBeforeReadback)
       XCTAssertEqual(try Data(contentsOf: backingFile), imageBytes)
+
+      // Verify exact checkpoint entry snake_case JSON schema (omarchy_asahi.py:2413-2431).
+      let checkpoint = receipt.checkpointEntry(name: "Boot", population: "raw_image_boot.img")
+      let encoded = try JSONEncoder().encode(checkpoint)
+      let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+      XCTAssertEqual(
+        Set(dict.keys),
+        [
+          "name", "partition_identifier", "partition_uuid", "partition_size_bytes",
+          "population", "installed_bytes", "verification", "content_sha256",
+        ]
+      )
+      XCTAssertEqual(dict["partition_uuid"] as? String, bootUUID.lowercased())
+      XCTAssertEqual(dict["population"] as? String, "raw_image_boot.img")
     }
 
-    func testWriteWithoutReadbackUsesWriteFlushedVerification() throws {
+    func testWriteWithoutReadbackRequiresExplicitPolicyAndAuthenticatedSource() throws {
       let tempFile = FileManager.default.temporaryDirectory
         .appendingPathComponent("raw-writer-noread-\(UUID().uuidString).img")
       defer { try? FileManager.default.removeItem(at: tempFile) }
 
       let imageBytes = makePatternData(count: 8_192)
+      let sha = SHA256Digest(hashing: imageBytes)
       let opener = MockRawPartitionOpener(backingFile: tempFile)
       let writer = try NativeRawPartitionWriter(deviceOpener: opener, chunkBytes: 4_096)
+
+      // Unauthenticated source (no CRC, no source SHA, no receipt SHA) fails closed BEFORE open!
+      let (unauthTarget, unauthAuth) = makeAuthorizedTarget(
+        partitionIdentifier: "disk0s7",
+        uuid: rootUUID,
+        sizeBytes: 8_192
+      )
+      XCTAssertThrowsError(
+        try writer.writeImage(
+          source: DataRawImageSource(data: imageBytes),
+          target: unauthTarget,
+          authorization: unauthAuth,
+          readbackPolicy: .writeFlushedOnly
+        )
+      ) {
+        XCTAssertEqual($0 as? NativeRawPartitionWriterError, .unauthenticatedImageSource)
+      }
+      XCTAssertEqual(opener.writeOpenCalls, 0)
+
+      // Authenticated source with explicit .writeFlushedOnly succeeds without readback.
       let receipt = try writer.writeImage(
-        source: DataRawImageSource(data: imageBytes),
-        target: RawPartitionTarget(
-          partitionIdentifier: "disk0s7",
-          partitionUUID: validUUID,
-          partitionSizeBytes: 8_192
-        ),
-        verifyReadback: false
+        source: DataRawImageSource(data: imageBytes, expectedSHA256: sha),
+        target: unauthTarget,
+        authorization: unauthAuth,
+        readbackPolicy: .writeFlushedOnly
       )
       XCTAssertEqual(receipt.verification, NativeRawPartitionWriter.writeFlushedVerification)
       XCTAssertEqual(receipt.readbackAttempts, 0)
       XCTAssertEqual(opener.synchronizeCalls, 1)
       XCTAssertEqual(opener.readOpenCalls, 0)
+    }
+
+    func testWriteRejectsUnauthorizedTargetAndLiveIdentityDriftBeforeOpeningRawDevice() throws {
+      let tempFile = FileManager.default.temporaryDirectory
+        .appendingPathComponent("raw-writer-auth-\(UUID().uuidString).img")
+      defer { try? FileManager.default.removeItem(at: tempFile) }
+
+      let imageBytes = makePatternData(count: 4_096)
+      let sha = SHA256Digest(hashing: imageBytes)
+      let opener = MockRawPartitionOpener(backingFile: tempFile)
+      let writer = try NativeRawPartitionWriter(deviceOpener: opener, chunkBytes: 4_096)
+
+      let (target, auth) = makeAuthorizedTarget(
+        partitionIdentifier: "disk0s6",
+        uuid: bootUUID,
+        sizeBytes: 8_192,
+        expectedBootSHA256: sha
+      )
+
+      // 1. Target partition NOT present in pre-write receipt (e.g. macOS container disk0s2)
+      let foreignTarget = RawPartitionTarget(
+        partitionIdentifier: "disk0s2",
+        partitionUUID: "99999999-9999-4999-8999-999999999999",
+        partitionSizeBytes: 8_192
+      )
+      XCTAssertThrowsError(
+        try writer.writeImage(
+          source: DataRawImageSource(data: imageBytes, expectedSHA256: sha),
+          target: foreignTarget,
+          authorization: auth
+        )
+      ) {
+        XCTAssertEqual(
+          $0 as? NativeRawPartitionWriterError, .unauthorizedPartitionTarget("disk0s2"))
+      }
+      XCTAssertEqual(opener.writeOpenCalls, 0)
+
+      // 2. Live partition UUID drifted since receipt creation -> rejected BEFORE opening /dev/rdisk*
+      let driftedAuth = RawPartitionWriteAuthorization(
+        receipt: auth.receipt,
+        liveVerifier: MockLivePartitionVerifier(
+          partitions: [
+            "disk0s6": StoragePartition(
+              identifier: "disk0s6",
+              uuid: "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+              contentType: "Linux Filesystem",
+              offsetBytes: 3_100_170_752,
+              sizeBytes: 8_192
+            )
+          ]
+        )
+      )
+      XCTAssertThrowsError(
+        try writer.writeImage(
+          source: DataRawImageSource(data: imageBytes, expectedSHA256: sha),
+          target: target,
+          authorization: driftedAuth
+        )
+      ) { error in
+        guard case .livePartitionIdentityMismatch = error as? NativeRawPartitionWriterError else {
+          return XCTFail("Expected livePartitionIdentityMismatch, got \(error)")
+        }
+      }
+      XCTAssertEqual(opener.writeOpenCalls, 0)
     }
 
     func testWriteRejectsInvalidAlignmentSizeCRCAndEOFViolations() throws {
@@ -126,17 +240,20 @@
 
       let opener = MockRawPartitionOpener(backingFile: tempFile)
       let writer = try NativeRawPartitionWriter(deviceOpener: opener, chunkBytes: 4_096)
-      let target = RawPartitionTarget(
+      let (target, auth) = makeAuthorizedTarget(
         partitionIdentifier: "disk0s6",
-        partitionUUID: validUUID,
-        partitionSizeBytes: 8_192
+        uuid: bootUUID,
+        sizeBytes: 8_192
       )
 
       // Unaligned size (not multiple of 4 KiB)
+      let unaligned = Data(repeating: 1, count: 4097)
       XCTAssertThrowsError(
         try writer.writeImage(
-          source: DataRawImageSource(data: Data(repeating: 1, count: 4097)),
-          target: target
+          source: DataRawImageSource(
+            data: unaligned, expectedSHA256: SHA256Digest(hashing: unaligned)),
+          target: target,
+          authorization: auth
         )
       ) {
         XCTAssertEqual(
@@ -146,10 +263,13 @@
       }
 
       // Larger than partition
+      let oversized = Data(repeating: 1, count: 12_288)
       XCTAssertThrowsError(
         try writer.writeImage(
-          source: DataRawImageSource(data: Data(repeating: 1, count: 12_288)),
-          target: target
+          source: DataRawImageSource(
+            data: oversized, expectedSHA256: SHA256Digest(hashing: oversized)),
+          target: target,
+          authorization: auth
         )
       ) {
         XCTAssertEqual(
@@ -159,13 +279,16 @@
       }
 
       // Truncated stream (EOF before declared size)
+      let truncated = Data(repeating: 2, count: 4_096)
       XCTAssertThrowsError(
         try writer.writeImage(
           source: DataRawImageSource(
-            data: Data(repeating: 2, count: 4_096),
-            declaredSizeBytes: 8_192
+            data: truncated,
+            declaredSizeBytes: 8_192,
+            expectedCRC32: StreamingCRC32.checksum(truncated)
           ),
-          target: target
+          target: target,
+          authorization: auth
         )
       ) {
         XCTAssertEqual(
@@ -175,13 +298,16 @@
       }
 
       // Extra trailing byte beyond declared length
+      let trailing = Data(repeating: 3, count: 4_097)
       XCTAssertThrowsError(
         try writer.writeImage(
           source: DataRawImageSource(
-            data: Data(repeating: 3, count: 4_097),
-            declaredSizeBytes: 4_096
+            data: trailing,
+            declaredSizeBytes: 4_096,
+            expectedCRC32: StreamingCRC32.checksum(Data(trailing.prefix(4_096)))
           ),
-          target: target
+          target: target,
+          authorization: auth
         )
       ) {
         XCTAssertEqual(
@@ -196,7 +322,8 @@
       XCTAssertThrowsError(
         try writer.writeImage(
           source: DataRawImageSource(data: payload, expectedCRC32: realCRC ^ 0x1),
-          target: target
+          target: target,
+          authorization: auth
         )
       ) {
         XCTAssertEqual(
@@ -207,52 +334,58 @@
       XCTAssertEqual(opener.synchronizeCalls, 0)
     }
 
-    func testReadbackRetriesTransientCorruptionAndFailsClosedOnPersistentCorruption() throws {
+    func testReadbackRetriesTransientIOErrorsAndFailsImmediatelyOnDigestMismatch() throws {
       let tempFile = FileManager.default.temporaryDirectory
         .appendingPathComponent("raw-writer-retry-\(UUID().uuidString).img")
       defer { try? FileManager.default.removeItem(at: tempFile) }
 
       let imageBytes = makePatternData(count: 8_192)
-      let opener = MockRawPartitionOpener(
+      let sha = SHA256Digest(hashing: imageBytes)
+      let (target, auth) = makeAuthorizedTarget(
+        partitionIdentifier: "disk0s6",
+        uuid: bootUUID,
+        sizeBytes: 8_192,
+        expectedBootSHA256: sha
+      )
+
+      // 1. Transient read I/O error retries up to maxAttempts and succeeds on attempt 2.
+      let transientOpener = MockRawPartitionOpener(
         backingFile: tempFile,
-        corruptReadAttemptsRemaining: 1
+        transientReadErrorAttemptsRemaining: 1
       )
       let retryRecorder = RetryAttemptRecorder()
       let writer = try NativeRawPartitionWriter(
-        deviceOpener: opener,
+        deviceOpener: transientOpener,
         chunkBytes: 4_096,
         onReadbackRetry: { retryRecorder.record($0) }
       )
-      let target = RawPartitionTarget(
-        partitionIdentifier: "disk0s6",
-        partitionUUID: validUUID,
-        partitionSizeBytes: 8_192
-      )
-
       let receipt = try writer.writeImage(
-        source: DataRawImageSource(data: imageBytes),
+        source: DataRawImageSource(data: imageBytes, expectedSHA256: sha),
         target: target,
-        verifyReadback: true,
-        readbackMaxAttempts: 3
+        authorization: auth,
+        readbackPolicy: .verifyReadback(maxAttempts: 3)
       )
       XCTAssertEqual(receipt.readbackAttempts, 2)
       XCTAssertEqual(retryRecorder.attempts, [1])
 
-      // Persistent corruption fails closed after maxAttempts
-      let persistentOpener = MockRawPartitionOpener(
+      // 2. Completed readback digest mismatch (on-disk corruption) FAILS IMMEDIATELY on attempt 1
+      //    with ZERO retries (exact parity with omarchy_asahi.py:2444-2456)!
+      let corruptOpener = MockRawPartitionOpener(
         backingFile: tempFile,
-        corruptReadAttemptsRemaining: 5
+        corruptReadAttemptsRemaining: 1
       )
+      let mismatchRetries = RetryAttemptRecorder()
       let strictWriter = try NativeRawPartitionWriter(
-        deviceOpener: persistentOpener,
-        chunkBytes: 4_096
+        deviceOpener: corruptOpener,
+        chunkBytes: 4_096,
+        onReadbackRetry: { mismatchRetries.record($0) }
       )
       XCTAssertThrowsError(
         try strictWriter.writeImage(
-          source: DataRawImageSource(data: imageBytes),
+          source: DataRawImageSource(data: imageBytes, expectedSHA256: sha),
           target: target,
-          verifyReadback: true,
-          readbackMaxAttempts: 2
+          authorization: auth,
+          readbackPolicy: .verifyReadback(maxAttempts: 3)
         )
       ) { error in
         guard
@@ -261,8 +394,10 @@
         else {
           return XCTFail("Expected readbackDigestMismatch, got \(error)")
         }
-        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(attempts, 1)
       }
+      XCTAssertTrue(mismatchRetries.attempts.isEmpty)
+      XCTAssertEqual(corruptOpener.readOpenCalls, 1)
     }
 
     func testWriteRejectsInvalidWriteProgressAndSynchronizeFailure() throws {
@@ -270,12 +405,14 @@
         .appendingPathComponent("raw-writer-fault-\(UUID().uuidString).img")
       defer { try? FileManager.default.removeItem(at: tempFile) }
 
-      let target = RawPartitionTarget(
-        partitionIdentifier: "disk0s6",
-        partitionUUID: validUUID,
-        partitionSizeBytes: 4_096
-      )
       let image = Data(repeating: 0xAA, count: 4_096)
+      let sha = SHA256Digest(hashing: image)
+      let (target, auth) = makeAuthorizedTarget(
+        partitionIdentifier: "disk0s6",
+        uuid: bootUUID,
+        sizeBytes: 4_096,
+        expectedBootSHA256: sha
+      )
 
       let zeroProgressOpener = MockRawPartitionOpener(
         backingFile: tempFile,
@@ -284,7 +421,11 @@
       let writer1 = try NativeRawPartitionWriter(
         deviceOpener: zeroProgressOpener, chunkBytes: 4_096)
       XCTAssertThrowsError(
-        try writer1.writeImage(source: DataRawImageSource(data: image), target: target)
+        try writer1.writeImage(
+          source: DataRawImageSource(data: image, expectedSHA256: sha),
+          target: target,
+          authorization: auth
+        )
       ) {
         XCTAssertEqual(
           $0 as? NativeRawPartitionWriterError,
@@ -298,13 +439,17 @@
       )
       let writer2 = try NativeRawPartitionWriter(deviceOpener: syncFailOpener, chunkBytes: 4_096)
       XCTAssertThrowsError(
-        try writer2.writeImage(source: DataRawImageSource(data: image), target: target)
+        try writer2.writeImage(
+          source: DataRawImageSource(data: image, expectedSHA256: sha),
+          target: target,
+          authorization: auth
+        )
       ) {
         XCTAssertEqual($0 as? NativeRawPartitionWriterError, .synchronizeFailed(EIO))
       }
     }
 
-    func testPreWritePartitionReceiptAtomicRoundTripSymlinkGuardAndRemovalCompatibility() throws {
+    func testDefaultPreWriteReceiptMatchesRemovalInterruptedInstallAndRejectsSymlinks() throws {
       let tempDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("receipts-\(UUID().uuidString)", isDirectory: true)
       try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -318,45 +463,45 @@
           .init(
             role: .stub,
             partitionIdentifier: "disk0s4",
-            uuid: "11111111-1111-4111-8111-111111111111",
+            uuid: stubUUID,
             offsetBytes: 100_000_000,
             sizeBytes: 2_500_000_000
           ),
           .init(
             role: .efi,
             partitionIdentifier: "disk0s5",
-            uuid: "22222222-2222-4222-8222-222222222222",
+            uuid: efiUUID,
             offsetBytes: 2_600_000_000,
-            sizeBytes: 500_170_752
+            sizeBytes: 524_288_000
           ),
           .init(
             role: .boot,
             partitionIdentifier: "disk0s6",
-            uuid: "33333333-3333-4333-8333-333333333333",
-            offsetBytes: 3_100_170_752,
-            sizeBytes: 1_000_341_504,
+            uuid: bootUUID,
+            offsetBytes: 3_124_288_000,
+            sizeBytes: 2_147_483_648,
             expectedSHA256: bootDigest
           ),
           .init(
             role: .root,
             partitionIdentifier: "disk0s7",
-            uuid: "44444444-4444-4444-8444-444444444444",
-            offsetBytes: 4_100_512_256,
-            sizeBytes: 50_000_000_000,
+            uuid: rootUUID,
+            offsetBytes: 5_271_771_648,
+            sizeBytes: 49_728_228_352,
             expectedSHA256: rootDigest
           ),
         ]
       )
       try receipt.validate(planOffset: 100_000_000, planLength: 55_000_000_000)
 
-      let extendedURL = tempDir.appendingPathComponent("prewrite.receipt.json")
-      try receipt.writeAtomically(to: extendedURL, legacyRemovalFormat: false)
-      XCTAssertEqual(try PreWritePartitionReceipt.read(from: extendedURL), receipt)
-
-      let legacyURL = tempDir.appendingPathComponent("journal.partitions.receipt")
-      try receipt.writeAtomically(to: legacyURL, legacyRemovalFormat: true)
-      let legacyBytes = try Data(contentsOf: legacyURL)
-      let parsedLegacy = try LegacyAsahiReceiptReader.readLegacyPartitionReceipt(at: legacyURL)
+      // Default writeAtomically(to:) MUST produce the exact RemovalInterruptedInstall schema!
+      let defaultRemovalURL = tempDir.appendingPathComponent("journal.partitions.receipt")
+      try receipt.writeAtomically(to: defaultRemovalURL)
+      let removalBytes = try Data(contentsOf: defaultRemovalURL)
+      let parsedLegacy = try LegacyAsahiReceiptReader.readLegacyPartitionReceipt(
+        underJournalDirectory: tempDir,
+        fileName: "journal.partitions.receipt"
+      )
       XCTAssertEqual(parsedLegacy.planDigest, validPlanDigest)
       XCTAssertEqual(parsedLegacy.partitions.map(\.uuid), receipt.partitions.map(\.uuid))
 
@@ -365,7 +510,7 @@
         planDigest: validPlanDigest,
         stub: StoragePartition(
           identifier: "disk0s4",
-          uuid: "11111111-1111-4111-8111-111111111111",
+          uuid: stubUUID,
           contentType: "Apple_APFS",
           offsetBytes: 100_000_000,
           sizeBytes: 2_500_000_000
@@ -385,12 +530,17 @@
         RemovalInterruptedInstall.parse(
           transcript: transcriptData,
           target: targetEvidence,
-          receipt: legacyBytes
+          receipt: removalBytes
         )
       )
       XCTAssertEqual(interrupted.partitions?.map(\.uuid), receipt.partitions.map(\.uuid))
       XCTAssertEqual(interrupted.partitions?.map(\.offset), receipt.partitions.map(\.offsetBytes))
       XCTAssertEqual(interrupted.partitions?.map(\.size), receipt.partitions.map(\.sizeBytes))
+
+      // Extended pre-write receipt round-trips cleanly via writeExtendedAtomically/readExtended.
+      let extendedURL = tempDir.appendingPathComponent("prewrite.extended.json")
+      try receipt.writeExtendedAtomically(to: extendedURL)
+      XCTAssertEqual(try PreWritePartitionReceipt.readExtended(from: extendedURL), receipt)
 
       // Symlink target must be rejected fail-closed.
       let linkURL = tempDir.appendingPathComponent("symlink.receipt")
@@ -398,45 +548,140 @@
       XCTAssertThrowsError(try receipt.writeAtomically(to: linkURL)) {
         XCTAssertEqual($0 as? NativeRawPartitionWriterError, .unsafeReceiptPath(linkURL.path))
       }
-      XCTAssertThrowsError(try PreWritePartitionReceipt.read(from: linkURL)) {
-        XCTAssertEqual($0 as? NativeRawPartitionWriterError, .unsafeReceiptPath(linkURL.path))
+      XCTAssertThrowsError(try PreWritePartitionReceipt.readExtended(from: linkURL)) {
+        XCTAssertEqual(
+          $0 as? NativeRawPartitionWriterError,
+          .unsafeReceiptPath("symlink.receipt")
+        )
       }
     }
 
-    func testLegacyAsahiReceiptReadersParseStubInfoAndInstallerLog() throws {
+    func testLegacyAsahiReceiptReadersParseAndEnforceDescriptorRelativeSymlinkContainment() throws {
+      let espRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("esp-legacy-\(UUID().uuidString)", isDirectory: true)
+      let asahiDir = espRoot.appendingPathComponent("asahi", isDirectory: true)
+      try FileManager.default.createDirectory(at: asahiDir, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: espRoot) }
+
       let stubInfoJSON = Data(
         """
         {"vgid":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","system_volume_uuid":"11111111-2222-4333-8444-555555555555","version":"14.8.3"}
         """.utf8
       )
-      let stubInfo = try LegacyAsahiReceiptReader.parseStubInfo(stubInfoJSON)
-      XCTAssertEqual(stubInfo.volumeGroupUUID, "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE")
-      XCTAssertEqual(stubInfo.systemVolumeUUID, "11111111-2222-4333-8444-555555555555")
-      XCTAssertEqual(stubInfo.version, "14.8.3")
-
-      XCTAssertThrowsError(try LegacyAsahiReceiptReader.parseStubInfo(Data("{}".utf8)))
+      try stubInfoJSON.write(to: asahiDir.appendingPathComponent("stub_info.json"))
 
       let logText = """
         INFO: Starting install
         INFO: New partition: Partition(name='disk0s4', offset=1000, size=2500000000, free=False, type='Apple_APFS', uuid='11111111-1111-4111-8111-111111111111', info={})
         INFO: New partition: Partition(name='disk0s5', offset=2500001000, size=500000000, free=False, type='EFI', uuid='22222222-2222-4222-8222-222222222222', info={})
         """
-      let entries = try LegacyAsahiReceiptReader.parseInstallerLog(Data(logText.utf8))
+      try Data(logText.utf8).write(to: asahiDir.appendingPathComponent("installer.log"))
+
+      let stubInfo = try LegacyAsahiReceiptReader.readStubInfo(underESPRoot: espRoot)
+      XCTAssertEqual(stubInfo.volumeGroupUUID, "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE")
+      XCTAssertEqual(stubInfo.systemVolumeUUID, "11111111-2222-4333-8444-555555555555")
+      XCTAssertEqual(stubInfo.version, "14.8.3")
+
+      let entries = try LegacyAsahiReceiptReader.readInstallerLog(underESPRoot: espRoot)
       XCTAssertEqual(entries.count, 2)
       XCTAssertEqual(entries[0].name, "disk0s4")
       XCTAssertEqual(entries[0].contentType, "Apple_APFS")
       XCTAssertEqual(entries[1].uuid, "22222222-2222-4222-8222-222222222222")
 
-      // Duplicate UUID fails closed
+      // Symlinked asahi/ directory MUST be rejected fail-closed!
+      let symlinkESP = FileManager.default.temporaryDirectory
+        .appendingPathComponent("esp-symlink-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: symlinkESP, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: symlinkESP) }
+      try FileManager.default.createSymbolicLink(
+        at: symlinkESP.appendingPathComponent("asahi"),
+        withDestinationURL: asahiDir
+      )
+      XCTAssertThrowsError(try LegacyAsahiReceiptReader.readStubInfo(underESPRoot: symlinkESP))
+      XCTAssertThrowsError(try LegacyAsahiReceiptReader.readInstallerLog(underESPRoot: symlinkESP))
+
+      // Duplicate UUID and malformed record fail closed
+      XCTAssertThrowsError(try LegacyAsahiReceiptReader.parseStubInfo(Data("{}".utf8)))
       let duplicateLog =
         logText + "\n" + """
           INFO: New partition: Partition(name='disk0s6', offset=3000001000, size=500000000, free=False, type='Linux Filesystem', uuid='22222222-2222-4222-8222-222222222222')
           """
       XCTAssertThrowsError(try LegacyAsahiReceiptReader.parseInstallerLog(Data(duplicateLog.utf8)))
-
-      // Malformed record fails closed
       let brokenLog = "INFO: New partition: Partition(name='disk0s4', corrupt)"
       XCTAssertThrowsError(try LegacyAsahiReceiptReader.parseInstallerLog(Data(brokenLog.utf8)))
+    }
+
+    private func makeAuthorizedTarget(
+      partitionIdentifier: String,
+      uuid: String,
+      sizeBytes: UInt64,
+      expectedBootSHA256: SHA256Digest? = nil,
+      expectedRootSHA256: SHA256Digest? = nil
+    ) -> (RawPartitionTarget, RawPartitionWriteAuthorization) {
+      let bootSize: UInt64 = partitionIdentifier == "disk0s6" ? sizeBytes : 1_000_341_504
+      let rootSize: UInt64 = partitionIdentifier == "disk0s7" ? sizeBytes : 50_000_000_000
+      let bootOffset: UInt64 = 3_100_170_752
+      let rootOffset: UInt64 = bootOffset + bootSize
+      let receipt = PreWritePartitionReceipt(
+        planDigest: validPlanDigest,
+        partitions: [
+          .init(
+            role: .stub,
+            partitionIdentifier: "disk0s4",
+            uuid: stubUUID,
+            offsetBytes: 100_000_000,
+            sizeBytes: 2_500_000_000
+          ),
+          .init(
+            role: .efi,
+            partitionIdentifier: "disk0s5",
+            uuid: efiUUID,
+            offsetBytes: 2_600_000_000,
+            sizeBytes: 500_170_752
+          ),
+          .init(
+            role: .boot,
+            partitionIdentifier: "disk0s6",
+            uuid: bootUUID,
+            offsetBytes: bootOffset,
+            sizeBytes: bootSize,
+            expectedSHA256: expectedBootSHA256
+          ),
+          .init(
+            role: .root,
+            partitionIdentifier: "disk0s7",
+            uuid: rootUUID,
+            offsetBytes: rootOffset,
+            sizeBytes: rootSize,
+            expectedSHA256: expectedRootSHA256
+          ),
+        ]
+      )
+      var liveMap = [String: StoragePartition]()
+      for record in receipt.partitions {
+        let contentType: String
+        switch record.role {
+        case .stub: contentType = "Apple_APFS"
+        case .efi: contentType = "EFI"
+        case .boot, .root: contentType = "Linux Filesystem"
+        }
+        liveMap[record.partitionIdentifier] = StoragePartition(
+          identifier: record.partitionIdentifier,
+          uuid: record.uuid,
+          contentType: contentType,
+          offsetBytes: record.offsetBytes,
+          sizeBytes: record.sizeBytes
+        )
+      }
+      let verifier = MockLivePartitionVerifier(partitions: liveMap)
+      return (
+        RawPartitionTarget(
+          partitionIdentifier: partitionIdentifier,
+          partitionUUID: uuid,
+          partitionSizeBytes: sizeBytes
+        ),
+        RawPartitionWriteAuthorization(receipt: receipt, liveVerifier: verifier)
+      )
     }
 
     private func makePatternData(count: Int) -> Data {
@@ -445,6 +690,17 @@
         bytes[i] = UInt8((i &* 31 &+ 17) & 0xFF)
       }
       return Data(bytes)
+    }
+  }
+
+  private struct MockLivePartitionVerifier: LivePartitionIdentityVerifying {
+    let partitions: [String: StoragePartition]
+
+    func verifyLivePartition(partitionIdentifier: String) throws -> StoragePartition {
+      guard let partition = partitions[partitionIdentifier] else {
+        throw NativeRawPartitionWriterError.livePartitionIdentityMismatch(partitionIdentifier)
+      }
+      return partition
     }
   }
 
@@ -469,7 +725,10 @@
 
     private let lock = NSLock()
     private var corruptReadsLeft: Int
+    private var transientReadErrorsLeft: Int
     private(set) var writeCalls = 0
+    private(set) var writeBufferSizes = [Int]()
+    private(set) var writeOpenCalls = 0
     private(set) var synchronizeCalls = 0
     private(set) var readOpenCalls = 0
     private(set) var synchronizedBeforeReadback = false
@@ -479,13 +738,15 @@
       maxBytesPerWrite: Int? = nil,
       forcedWriteReturn: Int? = nil,
       synchronizeErrno: Int32? = nil,
-      corruptReadAttemptsRemaining: Int = 0
+      corruptReadAttemptsRemaining: Int = 0,
+      transientReadErrorAttemptsRemaining: Int = 0
     ) {
       self.backingFile = backingFile
       self.maxBytesPerWrite = maxBytesPerWrite
       self.forcedWriteReturn = forcedWriteReturn
       self.synchronizeErrno = synchronizeErrno
       self.corruptReadsLeft = corruptReadAttemptsRemaining
+      self.transientReadErrorsLeft = transientReadErrorAttemptsRemaining
     }
 
     func openRawDevice(
@@ -503,28 +764,38 @@
       guard fd >= 0 else {
         throw NativeRawPartitionWriterError.openFailed(backingFile.path, errno)
       }
-      let corruptThisRead: Bool = lock.withLock {
-        if !writable {
-          readOpenCalls += 1
-          if synchronizeCalls > 0 {
-            synchronizedBeforeReadback = true
-          }
-          if corruptReadsLeft > 0 {
-            corruptReadsLeft -= 1
-            return true
-          }
+      let (corruptThisRead, failThisRead): (Bool, Bool) = lock.withLock {
+        if writable {
+          writeOpenCalls += 1
+          return (false, false)
         }
-        return false
+        readOpenCalls += 1
+        if synchronizeCalls > 0 {
+          synchronizedBeforeReadback = true
+        }
+        if transientReadErrorsLeft > 0 {
+          transientReadErrorsLeft -= 1
+          return (false, true)
+        }
+        if corruptReadsLeft > 0 {
+          corruptReadsLeft -= 1
+          return (true, false)
+        }
+        return (false, false)
       }
       return MockRawPartitionHandle(
         descriptor: fd,
         opener: self,
-        corruptFirstByteOnRead: corruptThisRead
+        corruptFirstByteOnRead: corruptThisRead,
+        failReadWithEIO: failThisRead
       )
     }
 
-    func recordWriteCall() {
-      lock.withLock { writeCalls += 1 }
+    func recordWriteCall(bufferCount: Int) {
+      lock.withLock {
+        writeCalls += 1
+        writeBufferSizes.append(bufferCount)
+      }
     }
 
     func recordSynchronizeCall() {
@@ -536,11 +807,18 @@
     private var descriptor: Int32
     private let opener: MockRawPartitionOpener
     private var corruptFirstByte: Bool
+    private var failReadWithEIO: Bool
 
-    init(descriptor: Int32, opener: MockRawPartitionOpener, corruptFirstByteOnRead: Bool) {
+    init(
+      descriptor: Int32,
+      opener: MockRawPartitionOpener,
+      corruptFirstByteOnRead: Bool,
+      failReadWithEIO: Bool
+    ) {
       self.descriptor = descriptor
       self.opener = opener
       self.corruptFirstByte = corruptFirstByteOnRead
+      self.failReadWithEIO = failReadWithEIO
     }
 
     deinit {
@@ -548,7 +826,7 @@
     }
 
     func writeChunk(_ buffer: UnsafeRawBufferPointer) throws -> Int {
-      opener.recordWriteCall()
+      opener.recordWriteCall(bufferCount: buffer.count)
       if let forced = opener.forcedWriteReturn {
         return forced
       }
@@ -561,6 +839,10 @@
     }
 
     func readChunk(into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
+      if failReadWithEIO {
+        failReadWithEIO = false
+        throw NativeRawPartitionWriterError.readFailed(EIO)
+      }
       let count = Darwin.read(descriptor, buffer.baseAddress!, buffer.count)
       if count < 0 {
         throw NativeRawPartitionWriterError.readFailed(errno)

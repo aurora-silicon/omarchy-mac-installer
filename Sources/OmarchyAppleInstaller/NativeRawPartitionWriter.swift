@@ -11,6 +11,9 @@
     case invalidPartitionUUID(String)
     case invalidImageSize(declared: UInt64, partitionSize: UInt64)
     case invalidReadbackAttempts(Int)
+    case unauthenticatedImageSource
+    case unauthorizedPartitionTarget(String)
+    case livePartitionIdentityMismatch(String)
     case unsafeDevicePath(String)
     case notRawCharacterDevice(String)
     case openFailed(String, Int32)
@@ -63,6 +66,16 @@
       }
     }
 
+    public mutating func update(_ buffer: UnsafeRawBufferPointer) {
+      guard let base = buffer.bindMemory(to: UInt8.self).baseAddress else { return }
+      var crc = state
+      for index in 0..<buffer.count {
+        let lookup = Int((crc ^ UInt32(base[index])) & 0xFF)
+        crc = (crc >> 8) ^ Self.table[lookup]
+      }
+      state = crc
+    }
+
     public var value: UInt32 {
       ~state
     }
@@ -89,6 +102,39 @@
       self.partitionUUID = partitionUUID
       self.partitionSizeBytes = partitionSizeBytes
     }
+  }
+
+  /// Verifies the live partition table identity of a raw target immediately
+  /// before `/dev/rdisk*` is opened writable (`omarchy_asahi.py:2445-2466`).
+  public protocol LivePartitionIdentityVerifying: Sendable {
+    func verifyLivePartition(partitionIdentifier: String) throws -> StoragePartition
+  }
+
+  /// Authorization context binding a raw partition write to both a durable
+  /// pre-write partition receipt and freshly verified live partition geometry.
+  public struct RawPartitionWriteAuthorization: Sendable {
+    public let receipt: PreWritePartitionReceipt
+    public let liveVerifier: any LivePartitionIdentityVerifying
+
+    public init(
+      receipt: PreWritePartitionReceipt,
+      liveVerifier: any LivePartitionIdentityVerifying
+    ) {
+      self.receipt = receipt
+      self.liveVerifier = liveVerifier
+    }
+  }
+
+  /// Readback verification policy for `NativeRawPartitionWriter.writeImage`.
+  public enum RawPartitionReadbackPolicy: Equatable, Sendable {
+    /// Performs independent reopen + readback SHA-256 verification, retrying
+    /// only transient read/truncation I/O errors up to `maxAttempts` (and
+    /// failing immediately on any completed digest mismatch).
+    case verifyReadback(maxAttempts: Int = NativeRawPartitionWriter.defaultReadbackMaxAttempts)
+    /// Accepts `source-sha256-write-flushed-v1` (e.g., `root.img` when full
+    /// readback is disabled), still requiring authenticated source integrity
+    /// and `DKIOCSYNCHRONIZE` flush.
+    case writeFlushedOnly
   }
 
   /// Streaming source for a raw partition image (for example a ZIP archive
@@ -151,7 +197,7 @@
       expectedCRC32: UInt32? = nil,
       expectedSHA256: SHA256Digest? = nil
     ) throws {
-      let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
       guard fd >= 0 else {
         throw NativeRawPartitionWriterError.openFailed(fileURL.path, errno)
       }
@@ -332,6 +378,50 @@
     }
   }
 
+  /// Exact snake_case checkpoint record for `populated_partitions` matching
+  /// `omarchy_asahi.py:2413-2431` and `RecoveryAccountHandoff.swift:458-460`.
+  public struct PopulatedPartitionCheckpointEntry: Codable, Equatable, Sendable {
+    public let name: String
+    public let partitionIdentifier: String
+    public let partitionUUID: String
+    public let partitionSizeBytes: UInt64
+    public let population: String
+    public let installedBytes: UInt64
+    public let verification: String
+    public let contentSHA256: String
+
+    public init(
+      name: String,
+      partitionIdentifier: String,
+      partitionUUID: String,
+      partitionSizeBytes: UInt64,
+      population: String,
+      installedBytes: UInt64,
+      verification: String,
+      contentSHA256: String
+    ) {
+      self.name = name
+      self.partitionIdentifier = partitionIdentifier
+      self.partitionUUID = partitionUUID
+      self.partitionSizeBytes = partitionSizeBytes
+      self.population = population
+      self.installedBytes = installedBytes
+      self.verification = verification
+      self.contentSHA256 = contentSHA256
+    }
+
+    private enum CodingKeys: String, CodingKey {
+      case name
+      case partitionIdentifier = "partition_identifier"
+      case partitionUUID = "partition_uuid"
+      case partitionSizeBytes = "partition_size_bytes"
+      case population
+      case installedBytes = "installed_bytes"
+      case verification
+      case contentSHA256 = "content_sha256"
+    }
+  }
+
   /// Receipt returned by `NativeRawPartitionWriter.writeImage`, matching the
   /// exact shape and semantics of `omarchy_image.write_image` and
   /// `omarchy_asahi.py`'s `populated_partitions` records.
@@ -365,9 +455,38 @@
     public var contentDigest: SHA256Digest? {
       SHA256Digest(hexadecimal: contentSHA256)
     }
+
+    /// Produces the exact `populated_partitions` checkpoint entry consumed by
+    /// `RecoveryAccountHandoff.completedEvidence` and `requireLivePartitions`.
+    public func checkpointEntry(
+      name: String,
+      population: String
+    ) -> PopulatedPartitionCheckpointEntry {
+      PopulatedPartitionCheckpointEntry(
+        name: name,
+        partitionIdentifier: partitionIdentifier,
+        partitionUUID: partitionUUID,
+        partitionSizeBytes: partitionSizeBytes,
+        population: population,
+        installedBytes: installedBytes,
+        verification: verification,
+        contentSHA256: contentSHA256
+      )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+      case partitionIdentifier = "partition_identifier"
+      case partitionUUID = "partition_uuid"
+      case partitionSizeBytes = "partition_size_bytes"
+      case installedBytes = "installed_bytes"
+      case contentSHA256 = "content_sha256"
+      case verification
+      case readbackAttempts = "readback_attempts"
+    }
   }
 
-  /// Native Swift port of `Engine/overlay/src/omarchy_image.py` plus bounded
+  /// Native Swift port of `Engine/overlay/src/omarchy_image.py` plus live
+  /// partition identity binding, 4 KiB block-aligned write buffering, and
   /// independent readback verification (`omarchy_asahi.py`).
   public struct NativeRawPartitionWriter: Sendable {
     public static let defaultChunkBytes = 4 * 1024 * 1024
@@ -376,7 +495,7 @@
     public static let rawPrefixReadbackVerification = "raw-prefix-sha256"
     public static let defaultReadbackMaxAttempts = 2
 
-    private static let partitionPattern = #"^disk[0-9]+s[0-9]+$"#
+    private static let partitionPattern = #"\Adisk[0-9]+s[0-9]+\z"#
     private static let zeroUUID = "00000000-0000-0000-0000-000000000000"
 
     private let deviceOpener: any RawPartitionDeviceOpening
@@ -411,23 +530,80 @@
       return uppercase ? parsed.uuidString.uppercased() : parsed.uuidString.lowercased()
     }
 
-    /// Streams `source` into `target`, validates exact byte count, EOF, CRC-32,
-    /// and optional SHA-256, flushes with `DKIOCSYNCHRONIZE` (via
-    /// `omarchy_synchronize_raw_disk`), and optionally performs independent
-    /// readback SHA-256 verification with bounded retry.
+    /// Streams `source` into `target` after verifying `authorization` (binding
+    /// the target against the durable `PreWritePartitionReceipt` and freshly
+    /// observed live partition identity), accumulates 4 KiB-aligned buffers
+    /// before every raw device write, verifies EOF + authenticated integrity
+    /// (CRC-32 and/or SHA-256), flushes via `DKIOCSYNCHRONIZE`, and executes
+    /// `readbackPolicy`.
     public func writeImage(
       source: any RawImageSource,
       target: RawPartitionTarget,
-      verifyReadback: Bool = true,
-      readbackMaxAttempts: Int = NativeRawPartitionWriter.defaultReadbackMaxAttempts
+      authorization: RawPartitionWriteAuthorization,
+      readbackPolicy: RawPartitionReadbackPolicy = .verifyReadback()
     ) throws -> RawPartitionWriteReceipt {
       guard Self.isValidPartitionIdentifier(target.partitionIdentifier) else {
         throw NativeRawPartitionWriterError.invalidPartitionIdentifier(target.partitionIdentifier)
       }
-      guard let canonicalLowerUUID = Self.canonicalUUID(target.partitionUUID, uppercase: false)
+      guard let canonicalUpperUUID = Self.canonicalUUID(target.partitionUUID, uppercase: true),
+        let canonicalLowerUUID = Self.canonicalUUID(target.partitionUUID, uppercase: false)
       else {
         throw NativeRawPartitionWriterError.invalidPartitionUUID(target.partitionUUID)
       }
+
+      // Bind write target to the approved durable pre-write receipt.
+      try authorization.receipt.validate()
+      guard
+        let approvedRecord = authorization.receipt.partitions.first(where: {
+          $0.partitionIdentifier == target.partitionIdentifier
+            && $0.uuid == canonicalUpperUUID
+            && $0.sizeBytes == target.partitionSizeBytes
+        })
+      else {
+        throw NativeRawPartitionWriterError.unauthorizedPartitionTarget(
+          target.partitionIdentifier
+        )
+      }
+
+      // Re-verify live partition identity immediately before opening /dev/rdisk* writable.
+      let livePartition: StoragePartition
+      do {
+        livePartition = try authorization.liveVerifier.verifyLivePartition(
+          partitionIdentifier: target.partitionIdentifier
+        )
+      } catch let error as NativeRawPartitionWriterError {
+        throw error
+      } catch {
+        throw NativeRawPartitionWriterError.livePartitionIdentityMismatch(
+          "\(target.partitionIdentifier): \(error)"
+        )
+      }
+      guard livePartition.identifier == approvedRecord.partitionIdentifier,
+        Self.canonicalUUID(livePartition.uuid, uppercase: true) == approvedRecord.uuid,
+        livePartition.offsetBytes == approvedRecord.offsetBytes,
+        livePartition.sizeBytes == approvedRecord.sizeBytes
+      else {
+        throw NativeRawPartitionWriterError.livePartitionIdentityMismatch(
+          "live partition \(target.partitionIdentifier) does not match pre-write receipt"
+        )
+      }
+
+      // Require authenticated source integrity (CRC-32, source SHA-256, or receipt SHA-256).
+      guard
+        source.expectedCRC32 != nil || source.expectedSHA256 != nil
+          || approvedRecord.expectedSHA256 != nil
+      else {
+        throw NativeRawPartitionWriterError.unauthenticatedImageSource
+      }
+      if let sourceSHA = source.expectedSHA256, let receiptSHA = approvedRecord.expectedSHA256,
+        sourceSHA != receiptSHA
+      {
+        throw NativeRawPartitionWriterError.sourceDigestMismatch(
+          expected: receiptSHA,
+          actual: sourceSHA
+        )
+      }
+
       let declaredSize = source.declaredSizeBytes
       guard declaredSize > 0,
         declaredSize % Self.blockAlignmentBytes == 0,
@@ -438,8 +614,8 @@
           partitionSize: target.partitionSizeBytes
         )
       }
-      if verifyReadback, readbackMaxAttempts < 1 {
-        throw NativeRawPartitionWriterError.invalidReadbackAttempts(readbackMaxAttempts)
+      if case .verifyReadback(let maxAttempts) = readbackPolicy, maxAttempts < 1 {
+        throw NativeRawPartitionWriterError.invalidReadbackAttempts(maxAttempts)
       }
 
       var hasher = SHA256()
@@ -457,20 +633,46 @@
         }
       }
 
+      // Accumulate into a 4 KiB-aligned staging buffer so raw character devices
+      // (`IOMediaBSDClient`) never receive unaligned short source fragments.
+      let alignment = Int(Self.blockAlignmentBytes)
+      var stagingBuffer = [UInt8]()
+      stagingBuffer.reserveCapacity(chunkBytes)
+
       while copied < declaredSize {
         let remaining = declaredSize - copied
-        let toRead = Int(min(UInt64(chunkBytes), remaining))
-        let chunk = try source.read(maxBytes: toRead)
-        guard !chunk.isEmpty, UInt64(chunk.count) <= remaining else {
+        let space = chunkBytes - stagingBuffer.count
+        let toRead = Int(min(UInt64(space), remaining))
+        let fragment = try source.read(maxBytes: toRead)
+        guard !fragment.isEmpty, UInt64(fragment.count) <= remaining else {
           throw NativeRawPartitionWriterError.sourceStreamLengthMismatch(
             expected: declaredSize,
-            actual: copied + UInt64(chunk.count)
+            actual: copied + UInt64(fragment.count)
           )
         }
-        hasher.update(data: chunk)
-        crc.update(chunk)
-        try writeAll(chunk, to: handle)
-        copied += UInt64(chunk.count)
+        hasher.update(data: fragment)
+        crc.update(fragment)
+        stagingBuffer.append(contentsOf: fragment)
+        copied += UInt64(fragment.count)
+
+        let flushableBytes = (stagingBuffer.count / alignment) * alignment
+        if flushableBytes == chunkBytes || copied == declaredSize {
+          guard flushableBytes == stagingBuffer.count else {
+            throw NativeRawPartitionWriterError.invalidImageSize(
+              declared: declaredSize,
+              partitionSize: target.partitionSizeBytes
+            )
+          }
+          try writeAlignedBuffer(stagingBuffer, to: handle)
+          stagingBuffer.removeAll(keepingCapacity: true)
+        }
+      }
+
+      guard stagingBuffer.isEmpty else {
+        throw NativeRawPartitionWriterError.invalidImageSize(
+          declared: declaredSize,
+          partitionSize: target.partitionSizeBytes
+        )
       }
 
       // Reach EOF so archive readers finish CRC/trailer validation.
@@ -497,6 +699,12 @@
           actual: computedDigest
         )
       }
+      if let receiptSHA256 = approvedRecord.expectedSHA256, computedDigest != receiptSHA256 {
+        throw NativeRawPartitionWriterError.sourceDigestMismatch(
+          expected: receiptSHA256,
+          actual: computedDigest
+        )
+      }
 
       try handle.synchronize()
       try handle.close()
@@ -504,15 +712,16 @@
 
       let readbackAttempts: Int
       let verification: String
-      if verifyReadback {
+      switch readbackPolicy {
+      case .verifyReadback(let maxAttempts):
         readbackAttempts = try verifyPartitionReadback(
           partitionIdentifier: target.partitionIdentifier,
           expectedSizeBytes: declaredSize,
           expectedSHA256: computedDigest,
-          maxAttempts: readbackMaxAttempts
+          maxAttempts: maxAttempts
         )
         verification = Self.rawPrefixReadbackVerification
-      } else {
+      case .writeFlushedOnly:
         readbackAttempts = 0
         verification = Self.writeFlushedVerification
       }
@@ -596,8 +805,11 @@
     }
 
     /// Independently reads back `expectedSizeBytes` from `partitionIdentifier`
-    /// and verifies its SHA-256 matches `expectedSHA256`, retrying up to
-    /// `maxAttempts` times on mismatch or transient I/O errors.
+    /// and verifies its SHA-256 matches `expectedSHA256`.
+    ///
+    /// A completed readback whose digest disagrees fails IMMEDIATELY without
+    /// retrying (`omarchy_asahi.py:2694-2700`); only transient read/truncation
+    /// I/O errors are retried up to `maxAttempts`.
     @discardableResult
     public func verifyPartitionReadback(
       partitionIdentifier: String,
@@ -614,18 +826,14 @@
             partitionIdentifier: partitionIdentifier,
             sizeBytes: expectedSizeBytes
           )
-          if observed == expectedSHA256 {
-            return attempt
+          guard observed == expectedSHA256 else {
+            throw NativeRawPartitionWriterError.readbackDigestMismatch(
+              expected: expectedSHA256,
+              actual: observed,
+              attempts: attempt
+            )
           }
-          if attempt < maxAttempts {
-            onReadbackRetry?(attempt)
-            continue
-          }
-          throw NativeRawPartitionWriterError.readbackDigestMismatch(
-            expected: expectedSHA256,
-            actual: observed,
-            attempts: attempt
-          )
+          return attempt
         } catch let error as NativeRawPartitionWriterError {
           switch error {
           case .readFailed, .readbackTruncated:
@@ -642,8 +850,11 @@
       throw NativeRawPartitionWriterError.invalidReadbackAttempts(maxAttempts)
     }
 
-    private func writeAll(_ chunk: Data, to handle: any RawPartitionDeviceHandle) throws {
-      try chunk.withUnsafeBytes { raw in
+    private func writeAlignedBuffer(
+      _ bytes: [UInt8],
+      to handle: any RawPartitionDeviceHandle
+    ) throws {
+      try bytes.withUnsafeBytes { raw in
         var offset = 0
         while offset < raw.count {
           let remaining = raw.count - offset
@@ -707,8 +918,14 @@
   }
 
   /// Durable pre-write receipt written atomically and `fsync`ed BEFORE any
-  /// image bytes are written to disk, recording exact partition UUIDs, offsets,
-  /// sizes, and optional expected image hashes.
+  /// image bytes are written to disk.
+  ///
+  /// The default on-disk format (`writeAtomically(to:)`) is the exact
+  /// `<journal>.partitions.receipt` JSON schema consumed by
+  /// `RemovalInterruptedInstall.parse` in `OmarchyRemovalRecognition.swift`.
+  /// Extended metadata (roles, identifiers, expected image hashes) can
+  /// additionally be persisted to a separate file via
+  /// `writeExtendedAtomically(to:)`.
   public struct PreWritePartitionReceipt: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
     public static let maximumReceiptBytes = 1 << 20
@@ -785,18 +1002,9 @@
       }
     }
 
-    /// Canonical extended receipt JSON (including roles, identifiers, and
-    /// expected image hashes).
-    public func encodedData() throws -> Data {
-      try validate()
-      let encoder = JSONEncoder()
-      encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-      return try encoder.encode(self)
-    }
-
     /// Exact JSON schema consumed by `RemovalInterruptedInstall.parse` in
     /// `OmarchyRemovalRecognition.swift` (`<journal>.partitions.receipt`).
-    public func encodedLegacyRemovalReceiptData() throws -> Data {
+    public func encodedRemovalReceiptData() throws -> Data {
       try validate()
       struct LegacyEntry: Encodable {
         let uuid: String
@@ -829,20 +1037,33 @@
       return try encoder.encode(document)
     }
 
-    /// Atomically writes and `fsync`s the receipt (plus its parent directory)
+    /// Canonical extended receipt JSON (including roles, identifiers, and
+    /// expected image hashes).
+    public func encodedExtendedData() throws -> Data {
+      try validate()
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+      return try encoder.encode(self)
+    }
+
+    /// Atomically writes and `fsync`s the default removal-compatible
+    /// `.partitions.receipt` (consumed by `RemovalInterruptedInstall.parse`)
     /// without following symlinks.
-    public func writeAtomically(
-      to url: URL,
-      legacyRemovalFormat: Bool = false
-    ) throws {
-      let bytes =
-        legacyRemovalFormat ? try encodedLegacyRemovalReceiptData() : try encodedData()
+    public func writeAtomically(to url: URL) throws {
+      let bytes = try encodedRemovalReceiptData()
+      try AtomicProtectedFileWriter.write(bytes, to: url, mode: 0o600)
+    }
+
+    /// Atomically writes and `fsync`s the extended pre-write receipt (roles,
+    /// identifiers, expected hashes) without following symlinks.
+    public func writeExtendedAtomically(to url: URL) throws {
+      let bytes = try encodedExtendedData()
       try AtomicProtectedFileWriter.write(bytes, to: url, mode: 0o600)
     }
 
     /// Reads and validates an extended pre-write receipt without following
     /// symlinks.
-    public static func read(from url: URL) throws -> PreWritePartitionReceipt {
+    public static func readExtended(from url: URL) throws -> PreWritePartitionReceipt {
       let bytes = try AtomicProtectedFileWriter.readRegularFile(
         at: url,
         maximumBytes: maximumReceiptBytes
@@ -925,12 +1146,22 @@
   }
 
   /// Readers for legacy Asahi/Omarchy receipts (`asahi/stub_info.json`,
-  /// `asahi/installer.log`, and `.partitions.receipt`) for crash recovery and
-  /// removal compatibility.
+  /// `asahi/installer.log`, and `.partitions.receipt`) using descriptor-relative
+  /// `O_NOFOLLOW | O_NONBLOCK` traversal and exact-length verification
+  /// (`OmarchyRemovalDiskOperator.swift:320-331`).
   public enum LegacyAsahiReceiptReader {
     public static let maxStubInfoBytes = 1 << 20
     public static let maxInstallerLogBytes = 32 << 20
     public static let maxPartitionReceiptBytes = 65_536
+
+    public static func readStubInfo(underESPRoot espRoot: URL) throws -> LegacyStubInfoReceipt {
+      let data = try AtomicProtectedFileWriter.readRelativeRegularFile(
+        under: espRoot,
+        components: ["asahi", "stub_info.json"],
+        maximumBytes: maxStubInfoBytes
+      )
+      return try parseStubInfo(data)
+    }
 
     public static func readStubInfo(at url: URL) throws -> LegacyStubInfoReceipt {
       let data = try AtomicProtectedFileWriter.readRegularFile(
@@ -946,7 +1177,8 @@
         let vgid = NativeRawPartitionWriter.canonicalUUID(rawVGID, uppercase: true)
       else {
         throw NativeRawPartitionWriterError.invalidReceipt(
-          "asahi/stub_info.json missing valid vgid")
+          "asahi/stub_info.json missing valid vgid"
+        )
       }
       let systemVolumeUUID = (object["system_volume_uuid"] as? String).flatMap {
         NativeRawPartitionWriter.canonicalUUID($0, uppercase: true)
@@ -961,6 +1193,17 @@
         prebootVolumeGroupUUID: prebootUUID,
         version: version
       )
+    }
+
+    public static func readInstallerLog(
+      underESPRoot espRoot: URL
+    ) throws -> [LegacyInstallerLogPartition] {
+      let data = try AtomicProtectedFileWriter.readRelativeRegularFile(
+        under: espRoot,
+        components: ["asahi", "installer.log"],
+        maximumBytes: maxInstallerLogBytes
+      )
+      return try parseInstallerLog(data)
     }
 
     public static func readInstallerLog(at url: URL) throws -> [LegacyInstallerLogPartition] {
@@ -978,7 +1221,7 @@
       let marker = "New partition: Partition("
       let pattern = try NSRegularExpression(
         pattern:
-          #"^name='([^']*)', offset=([0-9]+), size=([0-9]+), free=False, type='([^']+)', uuid='([0-9A-Fa-f-]{36})'"#
+          #"\Aname='([^']*)', offset=([0-9]+), size=([0-9]+), free=False, type='([^']+)', uuid='([0-9A-Fa-f-]{36})'"#
       )
       var results = [LegacyInstallerLogPartition]()
       var seenUUIDs = Set<String>()
@@ -1021,6 +1264,21 @@
         )
       }
       return results
+    }
+
+    public static func readLegacyPartitionReceipt(
+      underJournalDirectory journalDirectory: URL,
+      fileName: String,
+      requiredOwner: uid_t? = nil
+    ) throws -> LegacyPartitionReceipt {
+      let data = try AtomicProtectedFileWriter.readRelativeRegularFile(
+        under: journalDirectory,
+        components: [fileName],
+        requiredOwner: requiredOwner,
+        rejectGroupOrWorldWritable: true,
+        maximumBytes: maxPartitionReceiptBytes
+      )
+      return try parseLegacyPartitionReceipt(data)
     }
 
     public static func readLegacyPartitionReceipt(at url: URL) throws -> LegacyPartitionReceipt {
@@ -1073,18 +1331,13 @@
     }
   }
 
-  /// Shared atomic, symlink-rejecting file writer & protected regular-file
-  /// reader with file + parent-directory `fsync`.
+  /// Shared atomic, symlink-rejecting file writer and descriptor-relative
+  /// `O_NOFOLLOW | O_NONBLOCK` regular-file reader with file + parent `fsync`.
   enum AtomicProtectedFileWriter {
     static func write(_ data: Data, to url: URL, mode: mode_t) throws {
       let parentURL = url.deletingLastPathComponent()
       let fileName = url.lastPathComponent
       guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.contains("/") else {
-        throw NativeRawPartitionWriterError.unsafeReceiptPath(url.path)
-      }
-
-      var targetStat = stat()
-      if lstat(url.path, &targetStat) == 0, (targetStat.st_mode & S_IFMT) == S_IFLNK {
         throw NativeRawPartitionWriterError.unsafeReceiptPath(url.path)
       }
 
@@ -1099,6 +1352,13 @@
         throw NativeRawPartitionWriterError.receiptIOFailed(parentURL.path, errno)
       }
       defer { Darwin.close(parentFD) }
+
+      var targetStat = stat()
+      if fstatat(parentFD, fileName, &targetStat, AT_SYMLINK_NOFOLLOW) == 0,
+        (targetStat.st_mode & S_IFMT) == S_IFLNK
+      {
+        throw NativeRawPartitionWriterError.unsafeReceiptPath(url.path)
+      }
 
       let tempName = ".\(fileName).\(UUID().uuidString.lowercased()).tmp"
       let fd = openat(
@@ -1162,29 +1422,153 @@
       _ = fcntl(parentFD, F_FULLFSYNC)
     }
 
-    static func readRegularFile(at url: URL, maximumBytes: Int) throws -> Data {
-      let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-      guard fd >= 0 else {
+    /// Walks `components` relative to `root` strictly via `openat` with
+    /// `O_NOFOLLOW | O_NONBLOCK`, verifying filesystem identity (`st_dev`),
+    /// regular-file type, optional owner/mode, and exact byte count.
+    static func readRelativeRegularFile(
+      under root: URL,
+      components: [String],
+      requiredOwner: uid_t? = nil,
+      rejectGroupOrWorldWritable: Bool = false,
+      maximumBytes: Int,
+      allowEmpty: Bool = false
+    ) throws -> Data {
+      guard !components.isEmpty,
+        components.allSatisfy({
+          !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") && !$0.contains("\0")
+        })
+      else {
+        throw NativeRawPartitionWriterError.unsafeReceiptPath(components.joined(separator: "/"))
+      }
+
+      var currentFD = Darwin.open(
+        root.path,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      )
+      guard currentFD >= 0 else {
         if errno == ELOOP {
-          throw NativeRawPartitionWriterError.unsafeReceiptPath(url.path)
+          throw NativeRawPartitionWriterError.unsafeReceiptPath(root.path)
         }
-        throw NativeRawPartitionWriterError.receiptIOFailed(url.path, errno)
+        throw NativeRawPartitionWriterError.receiptIOFailed(root.path, errno)
       }
-      defer { Darwin.close(fd) }
-      var status = stat()
-      guard fstat(fd, &status) == 0 else {
-        throw NativeRawPartitionWriterError.receiptIOFailed(url.path, errno)
+      var rootStat = stat()
+      guard fstat(currentFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+        let code = errno
+        Darwin.close(currentFD)
+        throw NativeRawPartitionWriterError.receiptIOFailed(root.path, code == 0 ? ENOTDIR : code)
       }
-      guard (status.st_mode & S_IFMT) == S_IFREG else {
+      if let owner = requiredOwner, rootStat.st_uid != owner {
+        Darwin.close(currentFD)
+        throw NativeRawPartitionWriterError.unsafeReceiptPath(root.path)
+      }
+      if rejectGroupOrWorldWritable, (rootStat.st_mode & 0o022) != 0 {
+        Darwin.close(currentFD)
+        throw NativeRawPartitionWriterError.unsafeReceiptPath(root.path)
+      }
+
+      for directoryName in components.dropLast() {
+        let nextFD = openat(
+          currentFD,
+          directoryName,
+          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        )
+        Darwin.close(currentFD)
+        guard nextFD >= 0 else {
+          if errno == ELOOP || errno == ENOTDIR {
+            throw NativeRawPartitionWriterError.unsafeReceiptPath(directoryName)
+          }
+          throw NativeRawPartitionWriterError.receiptIOFailed(directoryName, errno)
+        }
+        var dirStat = stat()
+        guard fstat(nextFD, &dirStat) == 0,
+          (dirStat.st_mode & S_IFMT) == S_IFDIR,
+          dirStat.st_dev == rootStat.st_dev,
+          requiredOwner == nil || dirStat.st_uid == requiredOwner,
+          !rejectGroupOrWorldWritable || (dirStat.st_mode & 0o022) == 0
+        else {
+          Darwin.close(nextFD)
+          throw NativeRawPartitionWriterError.unsafeReceiptPath(directoryName)
+        }
+        currentFD = nextFD
+      }
+
+      let leaf = components.last!
+      let fileFD = openat(currentFD, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+      Darwin.close(currentFD)
+      guard fileFD >= 0 else {
+        if errno == ELOOP {
+          throw NativeRawPartitionWriterError.unsafeReceiptPath(leaf)
+        }
+        throw NativeRawPartitionWriterError.receiptIOFailed(leaf, errno)
+      }
+      defer { Darwin.close(fileFD) }
+      return try readValidatedRegularDescriptor(
+        fileFD,
+        pathDescription: leaf,
+        expectedDevice: rootStat.st_dev,
+        requiredOwner: requiredOwner,
+        rejectGroupOrWorldWritable: rejectGroupOrWorldWritable,
+        maximumBytes: maximumBytes,
+        allowEmpty: allowEmpty
+      )
+    }
+
+    static func readRegularFile(
+      at url: URL,
+      requiredOwner: uid_t? = nil,
+      rejectGroupOrWorldWritable: Bool = false,
+      maximumBytes: Int,
+      allowEmpty: Bool = false
+    ) throws -> Data {
+      let parentURL = url.deletingLastPathComponent()
+      let fileName = url.lastPathComponent
+      guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.contains("/") else {
         throw NativeRawPartitionWriterError.unsafeReceiptPath(url.path)
       }
-      guard status.st_size >= 0, status.st_size <= Int64(maximumBytes) else {
-        throw NativeRawPartitionWriterError.invalidReceipt("receipt file exceeds maximum size")
+      return try readRelativeRegularFile(
+        under: parentURL,
+        components: [fileName],
+        requiredOwner: requiredOwner,
+        rejectGroupOrWorldWritable: rejectGroupOrWorldWritable,
+        maximumBytes: maximumBytes,
+        allowEmpty: allowEmpty
+      )
+    }
+
+    private static func readValidatedRegularDescriptor(
+      _ fd: Int32,
+      pathDescription: String,
+      expectedDevice: dev_t?,
+      requiredOwner: uid_t?,
+      rejectGroupOrWorldWritable: Bool,
+      maximumBytes: Int,
+      allowEmpty: Bool
+    ) throws -> Data {
+      var status = stat()
+      guard fstat(fd, &status) == 0 else {
+        throw NativeRawPartitionWriterError.receiptIOFailed(pathDescription, errno)
+      }
+      guard (status.st_mode & S_IFMT) == S_IFREG else {
+        throw NativeRawPartitionWriterError.unsafeReceiptPath(pathDescription)
+      }
+      if let expectedDevice, status.st_dev != expectedDevice {
+        throw NativeRawPartitionWriterError.unsafeReceiptPath(pathDescription)
+      }
+      if let owner = requiredOwner, status.st_uid != owner {
+        throw NativeRawPartitionWriterError.unsafeReceiptPath(pathDescription)
+      }
+      if rejectGroupOrWorldWritable, (status.st_mode & 0o022) != 0 {
+        throw NativeRawPartitionWriterError.unsafeReceiptPath(pathDescription)
+      }
+      guard status.st_size >= 0,
+        allowEmpty || status.st_size > 0,
+        status.st_size <= Int64(maximumBytes)
+      else {
+        throw NativeRawPartitionWriterError.invalidReceipt(
+          "file size invalid or exceeds maximum size"
+        )
       }
       let expected = Int(status.st_size)
-      if expected == 0 {
-        return Data()
-      }
       var result = Data(capacity: expected)
       var chunk = [UInt8](repeating: 0, count: min(65_536, max(1, expected + 1)))
       while true {
@@ -1194,13 +1578,16 @@
         }
         if count < 0 {
           if errno == EINTR { continue }
-          throw NativeRawPartitionWriterError.receiptIOFailed(url.path, errno)
+          throw NativeRawPartitionWriterError.receiptIOFailed(pathDescription, errno)
         }
         if count == 0 { break }
         result.append(contentsOf: chunk.prefix(count))
-        guard result.count <= maximumBytes else {
-          throw NativeRawPartitionWriterError.invalidReceipt("receipt file grew past maximum size")
+        guard result.count <= maximumBytes, result.count <= expected else {
+          throw NativeRawPartitionWriterError.invalidReceipt("file grew while reading")
         }
+      }
+      guard result.count == expected else {
+        throw NativeRawPartitionWriterError.invalidReceipt("file size changed while reading")
       }
       return result
     }
