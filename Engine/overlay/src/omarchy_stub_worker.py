@@ -3975,9 +3975,8 @@ def _result_overlaps_raw_paths(
             return True
         if _paths_overlap(result_canonical, candidate):
             return True
-    if default_assets_dir is not None and not isinstance(raw.get("assets_dir"), str):
-        if _paths_overlap(result_canonical, default_assets_dir):
-            return True
+    if default_assets_dir is not None and _paths_overlap(result_canonical, default_assets_dir):
+        return True
     return False
 
 
@@ -4101,11 +4100,17 @@ def main(argv: list[str] | None = None, *, upstream: UpstreamModules | None = No
                 _write_result_json(result_dir_fd, result_name, payload, raise_on_error=True)
             except _ResultWriteError as write_error:
                 rollback_errors: list[str] = []
-                # If os.replace already published "ok": true, unlink result FIRST before rolling back firmware (B5).
-                # If failure happened before os.replace, preserve any pre-existing result file untouched.
+                # If os.replace already published "ok": true, unlink result FIRST and ONLY
+                # roll back firmware if removing "ok": true succeeded (never leave "ok": true
+                # beside deleted firmware). If failure happened before os.replace, preserve
+                # any pre-existing result file untouched while rolling back firmware (B5).
                 if write_error.result_replaced:
-                    rollback_errors.extend(_rollback_published_result(result_dir_fd, result_name))
-                rollback_errors.extend(_rollback_published_outputs(request.output_dir))
+                    result_cleanup_errors = _rollback_published_result(result_dir_fd, result_name)
+                    rollback_errors.extend(result_cleanup_errors)
+                    if not result_cleanup_errors:
+                        rollback_errors.extend(_rollback_published_outputs(request.output_dir))
+                else:
+                    rollback_errors.extend(_rollback_published_outputs(request.output_dir))
                 if rollback_errors:
                     raise StubWorkerError(
                         "result_write_failed",

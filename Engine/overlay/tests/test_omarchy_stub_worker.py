@@ -1684,6 +1684,61 @@ class StubWorkerExecutionTests(unittest.TestCase):
         self.assertEqual(list(out2.iterdir()), [])
         self.assertFalse(res_path2.exists())
 
+        # B5: If removing the already-replaced "ok": true result fails, skip firmware rollback
+        # so an unsuccessful run never leaves "ok": true on disk alongside deleted firmware.
+        work3, out3 = self._fresh_dirs()
+        res_dir3 = self.root / "b5-res-dir-3"
+        res_dir3.mkdir(mode=0o700)
+        res_path3 = res_dir3 / "res.json"
+        req_path3 = self.root / "b5-req3.json"
+        req_path3.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "target_partition": "disk0s4",
+                    "expected_partition_uuid": PART_UUID,
+                    "source_os_vgid": SOURCE_VGID,
+                    "ipsw": {"version": "26.6.2", "url": VALID_IPSW_URL},
+                    "work_dir": str(work3),
+                    "output_dir": str(out3),
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_dir3_stat = os.lstat(res_dir3)
+        tripped3 = {"once": False}
+        orig_unlink = os.unlink
+
+        def fail_res3_fsync(fd):
+            st = os.fstat(fd)
+            if (
+                not tripped3["once"]
+                and st.st_dev == res_dir3_stat.st_dev
+                and st.st_ino == res_dir3_stat.st_ino
+            ):
+                tripped3["once"] = True
+                raise OSError(errno.EIO, "post-replace dir fsync failed")
+            return orig_fsync(fd)
+
+        def fail_res3_unlink(path, *, dir_fd=None):
+            if path == res_path3.name and dir_fd is not None:
+                raise OSError(errno.EPERM, "unlink denied")
+            return orig_unlink(path, dir_fd=dir_fd) if dir_fd is not None else orig_unlink(path)
+
+        upstream3, _, _, _ = self._build_upstream(device_class="j715ap", collect_fn=collect_min)
+        err_buf3 = io.StringIO()
+        with (
+            patch.object(omarchy_apple_aea, "decoder", return_value="/private/bin/decoder"),
+            patch.object(os, "fsync", side_effect=fail_res3_fsync),
+            patch.object(os, "unlink", side_effect=fail_res3_unlink),
+            patch.object(sys, "stderr", err_buf3),
+        ):
+            rc3 = worker.main(["--request", str(req_path3), "--result", str(res_path3)], upstream=upstream3)
+        self.assertEqual(rc3, 1)
+        self.assertIn("rollback failed", err_buf3.getvalue())
+        self.assertTrue((out3 / "vendorfw/firmware.tar").is_file())
+        self.assertTrue(res_path3.is_file())
+
     def test_b2_rejects_recovery_only_source_and_populated_or_mismatched_target(self):
         # Case 1: Recovery-only source OS with preboot=None fails BEFORE prepare_volume
         def recovery_only_source():
@@ -2247,29 +2302,31 @@ class StubWorkerExecutionTests(unittest.TestCase):
         self.assertEqual(rc_def, 2)
         self.assertEqual(res_inside_assets.read_text(encoding="utf-8"), "preserve-default-asset")
 
-        # B7: Invalid schema (parse_request failure) with --result overlapping default assets_dir
-        # ALSO exits 2 with 0 result writes (never overwrites inside default assets_dir).
-        req_def_bad_schema = self.root / "b7-def-bad-schema.json"
-        req_def_bad_schema.write_text(
-            json.dumps(
-                {
-                    "schema_version": 99,
-                    "target_partition": "disk0s4",
-                    "expected_partition_uuid": PART_UUID,
-                    "source_os_vgid": SOURCE_VGID,
-                    "ipsw": {"version": "26.6.2", "url": VALID_IPSW_URL},
-                    "work_dir": str(work_def),
-                    "output_dir": str(out_def),
-                }
-            ),
-            encoding="utf-8",
-        )
-        rc_def_schema = worker.main(
-            ["--request", str(req_def_bad_schema), "--result", str(res_inside_assets)],
-            upstream=upstream_def,
-        )
-        self.assertEqual(rc_def_schema, 2)
-        self.assertEqual(res_inside_assets.read_text(encoding="utf-8"), "preserve-default-asset")
+        # B7: Invalid schema (with or without empty/invalid assets_dir) overlapping default assets_dir
+        # ALWAYS exits 2 with 0 result writes (never overwrites inside default assets_dir).
+        for extra_fields in ({}, {"assets_dir": ""}):
+            req_def_bad_schema = self.root / f"b7-def-bad-schema-{len(extra_fields)}.json"
+            req_def_bad_schema.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 99,
+                        "target_partition": "disk0s4",
+                        "expected_partition_uuid": PART_UUID,
+                        "source_os_vgid": SOURCE_VGID,
+                        "ipsw": {"version": "26.6.2", "url": VALID_IPSW_URL},
+                        "work_dir": str(work_def),
+                        "output_dir": str(out_def),
+                        **extra_fields,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_def_schema = worker.main(
+                ["--request", str(req_def_bad_schema), "--result", str(res_inside_assets)],
+                upstream=upstream_def,
+            )
+            self.assertEqual(rc_def_schema, 2)
+            self.assertEqual(res_inside_assets.read_text(encoding="utf-8"), "preserve-default-asset")
 
         # B8: Normal hdiutil detach enforces unified _verify_owned_recovery_mount (mismatch, None, equal)
         mp = self.root / "b8-normal-detach"
