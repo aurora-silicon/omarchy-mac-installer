@@ -130,7 +130,8 @@
       "CryptoTokenKit"
     ],
     "bundle_layout": {
-      "app_name": "Omarchy Installer.app",
+      "identity_config": "Packaging/identity.conf",
+      "app_name_key": "INSTALLER_RECOVERY_APP_NAME",
       "required_relative_files": [
         "Contents/Info.plist",
         "Contents/MacOS/OmarchyRecovery",

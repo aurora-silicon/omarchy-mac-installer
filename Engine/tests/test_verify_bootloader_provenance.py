@@ -46,6 +46,8 @@ class BootloaderProvenanceTests(unittest.TestCase):
             "scripts/stage1-execute-window.json",
             "Recovery/Package.swift",
             "Recovery/build-app.sh",
+            "Recovery/Resources/en.lproj/InfoPlist.strings",
+            "Packaging/identity.conf",
             provenance["restore_image_decoder"]["binary"]["path"],
         ]
         for rec in provenance["restore_image_decoder"]["recipe_files"]:

@@ -468,11 +468,44 @@ def _verify_recovery_layout(repo_root: Path, section: dict) -> None:
 
     layout = _require_keys(
         section["bundle_layout"],
-        {"app_name", "required_relative_files"},
+        {"identity_config", "app_name_key", "required_relative_files"},
         "recovery_native_layout.bundle_layout",
     )
-    if layout["app_name"] != "Omarchy Installer.app":
-        raise ValueError("unexpected Recovery app_name")
+    if layout["identity_config"] != "Packaging/identity.conf":
+        raise ValueError("unexpected Recovery identity_config")
+    if layout["app_name_key"] != "INSTALLER_RECOVERY_APP_NAME":
+        raise ValueError("unexpected Recovery app_name_key")
+    identity_path = _require_no_symlink_components(
+        repo_root,
+        layout["identity_config"],
+        "recovery_native_layout.bundle_layout.identity_config",
+    )
+    if not identity_path.is_file():
+        raise ValueError("missing Packaging/identity.conf")
+    identity_text = identity_path.read_text(encoding="utf-8")
+    match = re.search(
+        r'^INSTALLER_RECOVERY_APP_NAME="([^"$`]+)"$', identity_text, re.MULTILINE
+    )
+    if not match or not match.group(1):
+        raise ValueError("Packaging/identity.conf missing INSTALLER_RECOVERY_APP_NAME")
+    recovery_app_name = match.group(1)
+    expected_app_line = f'APP="$OUT/{recovery_app_name}.app"'
+    if expected_app_line not in build_text:
+        raise ValueError(
+            "Recovery/build-app.sh APP bundle name disagrees with Packaging/identity.conf"
+        )
+    info_strings = _require_no_symlink_components(
+        repo_root,
+        "Recovery/Resources/en.lproj/InfoPlist.strings",
+        "recovery_native_layout.bundle_layout.info_plist_strings",
+    )
+    if not info_strings.is_file():
+        raise ValueError("missing Recovery/Resources/en.lproj/InfoPlist.strings")
+    expected_display = f'"CFBundleDisplayName" = "{recovery_app_name}";'
+    if expected_display not in info_strings.read_text(encoding="utf-8"):
+        raise ValueError(
+            "Recovery InfoPlist.strings disagrees with Packaging/identity.conf"
+        )
     req_files = layout["required_relative_files"]
     if not isinstance(req_files, list) or not req_files:
         raise ValueError("invalid required_relative_files")
