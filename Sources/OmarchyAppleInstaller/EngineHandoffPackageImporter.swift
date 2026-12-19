@@ -102,13 +102,21 @@
   /// Small bounded control documents (`manifest.json`, `request.json`,
   /// `identity.json`) parsed before multi-gigabyte artifact import so the
   /// helper can fail closed on catalog/device/version/ceiling/declared-digest
-  /// mismatches before cloning or streaming any payload bytes.
+  /// mismatches before cloning or streaming any payload bytes, and then pass
+  /// the exact prechecked snapshot directly into `prepare(precheckedControl:...)`
+  /// without re-reading untrusted control files from disk.
   public struct ParsedHandoffControlPackage: Equatable, Sendable {
     public let bindingDigest: String
     public let planDigest: String
     public let parsedRequest: HelperExecutionRequest
     public let parsedIdentity: HelperExecutionIdentity
     public let declaredArtifacts: VerifiedImportedArtifacts
+    fileprivate let manifestData: Data
+    fileprivate let requestData: Data
+    fileprivate let identityData: Data
+    fileprivate let manifest: ImportedManifest
+    fileprivate let request: ImportedRequest
+    fileprivate let identity: ImportedIdentity
   }
 
   public struct ImportedEngineHandoffPackage: Sendable {
@@ -212,6 +220,24 @@
       payloadImporter = HardenedPayloadImporter(readChunk: readArtifactChunk)
     }
 
+    /// Imports artifacts using the exact control documents already read and
+    /// validated by `parseControlPackage(from:directArtifacts:)`, never
+    /// re-reading `manifest.json`, `request.json`, or `identity.json` from the
+    /// unprivileged `controlDirectory`.
+    public func prepare(
+      precheckedControl: ParsedHandoffControlPackage,
+      controlDirectory: FileHandle,
+      artifactDescriptors: DirectHandoffArtifactDescriptors? = nil,
+      in destinationDirectory: URL
+    ) throws -> ImportedEngineHandoffPackage {
+      try preparePackage(
+        controlDirectory: controlDirectory,
+        directArtifacts: artifactDescriptors,
+        precheckedControl: precheckedControl,
+        in: destinationDirectory
+      )
+    }
+
     public func prepare(
       from packageDirectory: FileHandle,
       in destinationDirectory: URL
@@ -219,6 +245,7 @@
       try preparePackage(
         controlDirectory: packageDirectory,
         directArtifacts: nil,
+        precheckedControl: nil,
         in: destinationDirectory
       )
     }
@@ -235,6 +262,7 @@
       try preparePackage(
         controlDirectory: controlDirectory,
         directArtifacts: artifactDescriptors,
+        precheckedControl: nil,
         in: destinationDirectory
       )
     }
@@ -321,44 +349,47 @@
         planDigest: request.planDigest,
         parsedRequest: parsedRequest,
         parsedIdentity: parsedIdentity,
-        declaredArtifacts: declaredArtifacts
+        declaredArtifacts: declaredArtifacts,
+        manifestData: manifestData,
+        requestData: requestData,
+        identityData: identityData,
+        manifest: manifest,
+        request: request,
+        identity: identity
       )
     }
 
     private func preparePackage(
       controlDirectory: FileHandle,
       directArtifacts: DirectHandoffArtifactDescriptors?,
+      precheckedControl: ParsedHandoffControlPackage?,
       in destinationDirectory: URL
     ) throws -> ImportedEngineHandoffPackage {
       let sourceDescriptor = controlDirectory.fileDescriptor
       try validateSourceDirectory(sourceDescriptor)
       try validateDestinationDirectory(destinationDirectory)
 
-      let manifestData = try readControlFile(
-        "manifest.json",
-        from: sourceDescriptor
-      )
-      let requestData = try readControlFile(
-        "request.json",
-        from: sourceDescriptor
-      )
-      let identityData = try readControlFile(
-        "identity.json",
-        from: sourceDescriptor
-      )
-      let manifest = try decodeManifest(manifestData)
-      let request = try decodeRequest(requestData)
-      let identity = try decodeIdentity(identityData)
-      try validateBindings(
-        manifest: manifest,
-        request: request,
-        identity: identity
-      )
-      if let directArtifacts {
-        guard (manifest.repairManifest != nil) == (directArtifacts.repairManifest != nil) else {
-          throw EngineHandoffImportError.bindingMismatch
+      let control: ParsedHandoffControlPackage
+      if let precheckedControl {
+        control = precheckedControl
+        if let directArtifacts {
+          guard (control.manifest.repairManifest != nil) == (directArtifacts.repairManifest != nil)
+          else {
+            throw EngineHandoffImportError.bindingMismatch
+          }
         }
+      } else {
+        control = try parseControlPackage(
+          from: controlDirectory,
+          directArtifacts: directArtifacts
+        )
       }
+      let manifestData = control.manifestData
+      let requestData = control.requestData
+      let identityData = control.identityData
+      let manifest = control.manifest
+      let request = control.request
+      let identity = control.identity
 
       let identifier = UUID().uuidString.lowercased()
       let package = destinationDirectory.appendingPathComponent(
@@ -934,7 +965,7 @@
     }
   }
 
-  private struct ImportedManifest: Decodable {
+  private struct ImportedManifest: Decodable, Equatable, Sendable {
     let format: Int
     let bindingDigest: String
     let requestFile: String
@@ -960,7 +991,7 @@
     }
   }
 
-  private struct ImportedArtifactRecord: Decodable {
+  private struct ImportedArtifactRecord: Decodable, Equatable, Sendable {
     let fileName: String
     let digest: String
     let sizeBytes: UInt64
@@ -972,7 +1003,7 @@
     }
   }
 
-  private struct ImportedRequest: Decodable {
+  private struct ImportedRequest: Decodable, Equatable, Sendable {
     let format: Int
     let operation: String
     let planDigest: String
@@ -1002,7 +1033,7 @@
     }
   }
 
-  private struct ImportedIdentity: Decodable {
+  private struct ImportedIdentity: Decodable, Equatable, Sendable {
     let format: Int
     let bindingDigest: String
     let trustRootFingerprint: String

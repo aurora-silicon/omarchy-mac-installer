@@ -1147,7 +1147,7 @@
       if let importError = error as? EngineHandoffImportError {
         switch importError {
         case .insufficientDiskSpace, .hardlinkedSource, .nonRegularSource,
-          .sanitizationFailed, .cloneFailed:
+          .sanitizationFailed, .cloneFailed, .sizeMismatch, .digestMismatch:
           isTypedHandoffImportError = true
         default:
           isTypedHandoffImportError = false

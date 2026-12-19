@@ -669,7 +669,7 @@
       guard Darwin.lseek(fd, 0, SEEK_SET) == 0 else {
         throw PinnedAsahiEngineExecutionError.unsafeArchive
       }
-      let duplicated = Darwin.dup(fd)
+      let duplicated = fcntl(fd, F_DUPFD_CLOEXEC, 0)
       guard duplicated >= 0 else {
         throw PinnedAsahiEngineExecutionError.launchFailed
       }
@@ -774,12 +774,37 @@
       } catch {
         throw PinnedAsahiEngineExecutionError.launchFailed
       }
-      let listing = try output.fileHandleForReading.readToEnd() ?? Data()
+      try? output.fileHandleForWriting.close()
+      let maxListingBytes = 8_388_608
+      let readFD = output.fileHandleForReading.fileDescriptor
+      var listing = Data()
+      var exceededLimit = false
+      var buffer = [UInt8](repeating: 0, count: 65_536)
+      while true {
+        let count = Darwin.read(readFD, &buffer, buffer.count)
+        if count < 0 {
+          if errno == EINTR { continue }
+          process.terminate()
+          process.waitUntilExit()
+          throw PinnedAsahiEngineExecutionError.unsafeArchiveEntry
+        }
+        if count == 0 {
+          break
+        }
+        if listing.count + count > maxListingBytes {
+          exceededLimit = true
+          process.terminate()
+          break
+        }
+        listing.append(contentsOf: buffer[0..<count])
+      }
+      try? output.fileHandleForReading.close()
       process.waitUntilExit()
-      guard process.terminationReason == .exit,
+      guard !exceededLimit,
+        process.terminationReason == .exit,
         process.terminationStatus == 0,
         !listing.isEmpty,
-        listing.count <= 8_388_608,
+        listing.count <= maxListingBytes,
         let names = String(data: listing, encoding: .utf8)
       else {
         throw PinnedAsahiEngineExecutionError.unsafeArchiveEntry

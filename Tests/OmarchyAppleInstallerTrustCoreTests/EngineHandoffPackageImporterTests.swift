@@ -421,6 +421,35 @@
       XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
     }
 
+    func testPrepareWithPrecheckedControlDoesNotReReadMutatedControlFilesFromDisk() throws {
+      let fixture = try makeFixture()
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+      let source = try openDirectory(fixture.source)
+      defer { try? source.close() }
+
+      let importer = EngineHandoffPackageImporter()
+      let prechecked = try importer.parseControlPackage(from: source)
+      let originalRequestBytes = try Data(contentsOf: fixture.requestURL)
+
+      // Mutate request.json on disk AFTER precheck: `prepare(precheckedControl:...)`
+      // must publish the exact prechecked snapshot without re-reading disk.
+      try FileManager.default.removeItem(at: fixture.requestURL)
+      try writePrivate(Data("{\"tampered\":true}".utf8), to: fixture.requestURL)
+
+      let imported = try importer.prepare(
+        precheckedControl: prechecked,
+        controlDirectory: source,
+        in: fixture.destination
+      )
+      defer {
+        imported.verifiedArtifactHandles?.closeAll()
+        try? FileManager.default.removeItem(at: imported.packageURL)
+      }
+      XCTAssertEqual(try Data(contentsOf: imported.requestURL), originalRequestBytes)
+      XCTAssertEqual(imported.parsedRequest, prechecked.parsedRequest)
+      XCTAssertEqual(imported.parsedIdentity, prechecked.parsedIdentity)
+    }
+
     func testChangedRequestExtentIsRejectedBeforeImport() throws {
       let fixture = try makeFixture()
       defer { try? FileManager.default.removeItem(at: fixture.root) }

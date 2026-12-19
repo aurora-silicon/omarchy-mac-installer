@@ -250,8 +250,16 @@ trap 'rm -rf "$assembly_root"' EXIT
 helper_plists="$assembly_root/helper-plists"
 mkdir "$helper_plists"
 if [[ $signing_identity == "-" ]]; then
+  OMARCHY_PRIVATE_PLAIN_TEST="${OMARCHY_PRIVATE_PLAIN_TEST:-0}" \
+  OMARCHY_PRIVATE_LIMINE_TEST="${OMARCHY_PRIVATE_LIMINE_TEST:-0}" \
+  OMARCHY_DEVELOPER_BUILD="${OMARCHY_DEVELOPER_BUILD:-0}" \
+  OMARCHY_OFFLINE_BUILD="${OMARCHY_OFFLINE_BUILD:-0}" \
   "$script_directory/helper-plists" "$helper_plists" "$build_number" "$marketing_version" >/dev/null
 else
+  OMARCHY_PRIVATE_PLAIN_TEST="${OMARCHY_PRIVATE_PLAIN_TEST:-0}" \
+  OMARCHY_PRIVATE_LIMINE_TEST="${OMARCHY_PRIVATE_LIMINE_TEST:-0}" \
+  OMARCHY_DEVELOPER_BUILD="${OMARCHY_DEVELOPER_BUILD:-0}" \
+  OMARCHY_OFFLINE_BUILD="${OMARCHY_OFFLINE_BUILD:-0}" \
   "$script_directory/helper-plists" "$helper_plists" "$build_number" "$marketing_version" \
     "$client_requirement" >/dev/null
 fi

@@ -10,8 +10,11 @@
   /// root-configured `OMARCHY_CLIENT_CODE_SIGNING_REQUIREMENT`).
   ///
   /// Public `.standard` helpers strictly refuse sealed catalogs (`allowsSealedCatalog == false`);
-  /// developer, offline, and private-test helpers allow sealed catalogs verified
-  /// against the helper's trust root and isolated in the `"sealed"` rollback store.
+  /// developer, offline, and private-test helpers allow channel-less sealed catalogs verified
+  /// against the helper's trust root and isolated in the `"sealed"` rollback store (even when
+  /// the app also supplies `expectedChannel`). Catalogs that cryptographically sign a `channel`
+  /// field always enforce that signed channel's rollback store so an untrusted
+  /// `isSealedCatalog == true` flag can never bypass a channel's rollback floor.
   public enum HelperBuildProfile: Equatable, Sendable {
     case standard
     case developer
@@ -23,9 +26,11 @@
       self != .standard
     }
 
-    public func installerVersionPolicy(bundle: Bundle = .main) -> InstallerVersionPolicy {
-      guard self == .standard else { return .skipWhenUnknown }
-      return InstallerVersionPolicy.current(bundle: bundle)
+    /// Public `.standard` helpers are unconditionally `.failClosed` (never
+    /// downgrading to `.skipWhenUnknown` on unbundled or missing-version
+    /// binaries); developer/offline/private builds opt into `.skipWhenUnknown`.
+    public var installerVersionPolicy: InstallerVersionPolicy {
+      self == .standard ? .failClosed : .skipWhenUnknown
     }
 
     public static func resolve(infoDictionary: [String: Any]) -> Self {
@@ -645,7 +650,7 @@
         workingDirectory: workingDirectory,
         expectedOwner: geteuid(),
         helperInstallerVersion: InstallerVersion.current(),
-        installerVersionPolicy: profile.installerVersionPolicy(),
+        installerVersionPolicy: profile.installerVersionPolicy,
         allowSealedCatalog: profile.allowsSealedCatalog,
         allowRepairOperation: false,
         now: Date.init,
@@ -1177,6 +1182,12 @@
       envelope: HelperCatalogEnvelope
     ) throws -> (AcceptedCatalogIdentityStore, String) {
       let storeDirectory = try ensureRootStoreDirectory()
+      // 1. A cryptographically signed `channel` inside the verified catalog
+      //    always binds to that channel's rollback store — even when
+      //    `allowSealedCatalog == true` and an untrusted envelope sets
+      //    `isSealedCatalog == true` or omits `expectedChannel` — preventing
+      //    a compromised app from dodging a channel's rollback floor by
+      //    reclassifying an older signed channel catalog as sealed.
       if let declared = validatedCatalog.channel {
         guard let channel = ReleaseChannel(rawValue: declared) else {
           throw HelperCatalogAuthError.invalidChannel(declared)
@@ -1194,6 +1205,32 @@
         )
       }
 
+      // 2. A verified channel-less sealed catalog (`validatedCatalog.channel == nil`,
+      //    e.g. private-Limine schema-4 or sealed developer/offline catalogs)
+      //    always routes to the dedicated isolated `"sealed"` rollback store —
+      //    even when live `InstallerExecutionCoordinator` also populates
+      //    `envelope.expectedChannel` from the UI channel preference — keeping
+      //    sealed dev/offline runs isolated from live channel rollback floors.
+      if envelope.isSealedCatalog {
+        guard allowSealedCatalog else {
+          throw HelperCatalogAuthError.sealedCatalogNotAllowed
+        }
+        if let expected = envelope.expectedChannel {
+          guard ReleaseChannel(rawValue: expected) != nil else {
+            throw HelperCatalogAuthError.invalidChannel(expected)
+          }
+        }
+        return (
+          AcceptedCatalogIdentityStore.sealed(
+            directory: storeDirectory,
+            expectedOwner: expectedOwner
+          ),
+          "sealed"
+        )
+      }
+
+      // 3. Legacy (schema <= 4) fetched catalogs without a signed `channel`
+      //    bind to the validated `expectedChannel`.
       if let expected = envelope.expectedChannel {
         guard let channel = ReleaseChannel(rawValue: expected) else {
           throw HelperCatalogAuthError.invalidChannel(expected)
@@ -1211,19 +1248,7 @@
         )
       }
 
-      guard envelope.isSealedCatalog else {
-        throw HelperCatalogAuthError.missingExpectedChannel
-      }
-      guard allowSealedCatalog else {
-        throw HelperCatalogAuthError.sealedCatalogNotAllowed
-      }
-      return (
-        AcceptedCatalogIdentityStore.sealed(
-          directory: storeDirectory,
-          expectedOwner: expectedOwner
-        ),
-        "sealed"
-      )
+      throw HelperCatalogAuthError.missingExpectedChannel
     }
 
     /// Ensures `<workingDirectory>/accepted-catalogs` exists as a private `0700`

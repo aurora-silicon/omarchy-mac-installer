@@ -847,27 +847,30 @@
         }
 
         let effectiveAuthenticator: HelperCatalogAuthenticator?
+        let precheckedControl: ParsedHandoffControlPackage?
         if let catalogEnvelope {
           let authenticator =
             try catalogAuthenticator
             ?? HelperCatalogAuthenticator.productionDefault(workingDirectory: workingDirectory)
           try authenticator.verifyEnvelopeSignature(catalogEnvelope)
-          let precheckControl = try importer.parseControlPackage(
+          let control = try importer.parseControlPackage(
             from: controlDirectory,
             directArtifacts: directArtifacts
           )
           try authenticator.precheckSubmission(
             envelope: catalogEnvelope,
-            request: precheckControl.parsedRequest,
-            identity: precheckControl.parsedIdentity,
-            declaredArtifacts: precheckControl.declaredArtifacts,
+            request: control.parsedRequest,
+            identity: control.parsedIdentity,
+            declaredArtifacts: control.declaredArtifacts,
             operation: operation
           )
           effectiveAuthenticator = authenticator
+          precheckedControl = control
         } else if requireCatalogAuthentication {
           throw HelperCatalogAuthError.missingCatalogEnvelope
         } else {
           effectiveAuthenticator = nil
+          precheckedControl = nil
         }
 
         let keepAwake = keepAwakeFactory(Self.installKeepAwakeReason)
@@ -876,6 +879,14 @@
 
         progressHub.emitHelperPhase("importing_artifacts")
         let package = try InstallerPerformance.measure("helper_import") {
+          if let precheckedControl {
+            return try importer.prepare(
+              precheckedControl: precheckedControl,
+              controlDirectory: controlDirectory,
+              artifactDescriptors: directArtifacts,
+              in: workingDirectory
+            )
+          }
           if let directArtifacts {
             return try importer.prepare(
               controlDirectory: controlDirectory,

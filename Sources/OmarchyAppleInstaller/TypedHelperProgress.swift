@@ -722,7 +722,8 @@
       else {
         throw TypedHelperProgressCodecError.invalidField("error.code")
       }
-      return TypedHelperErrorPayload(
+      _ = try encodeError(raw)
+      let sanitized = TypedHelperErrorPayload(
         schemaVersion: raw.schemaVersion,
         category: raw.category,
         code: raw.code,
@@ -731,6 +732,8 @@
         engineReasonRawValue: raw.engineReasonRawValue,
         summary: raw.summary
       )
+      _ = try encodeError(sanitized)
+      return sanitized
     }
 
     private static func validate(_ event: TypedHelperProgressEvent) throws {
@@ -898,6 +901,7 @@
         }
       }
 
+      var typedOffsetThreshold: UInt64 = reply.journalOffsetBytes
       while true {
         let step = lock.withLock { () -> (callbacks: [BufferedCallback], emitResync: Bool)? in
           if bufferedCallbacks.isEmpty && !overflowed {
@@ -917,11 +921,17 @@
           case .raw(let chunk):
             journalHandler?(chunk)
           case .typed(let event):
-            if event.kind == .journalAppend,
-              let offset = event.journalOffsetBytes,
-              offset <= reply.journalOffsetBytes
-            {
-              continue
+            if event.kind == .journalReset {
+              typedOffsetThreshold = event.journalOffsetBytes ?? 0
+            } else if event.kind == .journalAppend {
+              if let offset = event.journalOffsetBytes,
+                offset <= typedOffsetThreshold
+              {
+                continue
+              }
+              if let offset = event.journalOffsetBytes {
+                typedOffsetThreshold = offset
+              }
             }
             let orderedEvent: TypedHelperProgressEvent
             if event.eventSequence <= lastEmittedSequence {
@@ -954,7 +964,7 @@
             bindingDigest: reply.bindingDigest,
             kind: .resyncRequired,
             helperPhase: reply.currentHelperPhase,
-            journalOffsetBytes: reply.journalOffsetBytes,
+            journalOffsetBytes: typedOffsetThreshold,
             advisory: true
           )
           typedHandler?(resync)
@@ -990,6 +1000,7 @@
       let typedSink: (any TypedHelperProgressSink)?
       let journalSink: (any EngineJournalProgressSink)?
       var isReplaying: Bool
+      var runEnded: Bool
       var deliveredJournalOffsetBytes: UInt64
       var lastEmittedSequence: UInt64
       var overflowed: Bool
@@ -1040,6 +1051,7 @@
             typedSink: submitterTypedSink,
             journalSink: submitterJournalSink,
             isReplaying: false,
+            runEnded: false,
             deliveredJournalOffsetBytes: 0,
             lastEmittedSequence: 0,
             overflowed: false,
@@ -1065,11 +1077,15 @@
         if activeRunID == runID {
           let endedBinding = activeBindingDigest
           if let endedBinding {
-            let staleIDs = subscribers.values.compactMap { sub -> UUID? in
-              sub.bindingFilter == endedBinding ? sub.id : nil
-            }
-            for staleID in staleIDs {
-              subscribers.removeValue(forKey: staleID)
+            for (id, var sub) in subscribers where sub.bindingFilter == endedBinding {
+              if sub.isReplaying {
+                // Keep replaying subscriber alive until `attach` finishes
+                // draining buffered completion/error/resync notifications.
+                sub.runEnded = true
+                subscribers[id] = sub
+              } else {
+                subscribers.removeValue(forKey: id)
+              }
             }
           }
           activeRunID = nil
@@ -1160,6 +1176,9 @@
             advisory: true
           )
           for (id, var sub) in subscribers {
+            if sub.runEnded {
+              continue
+            }
             if let filter = sub.bindingFilter, filter != effectiveBinding {
               continue
             }
@@ -1267,6 +1286,7 @@
           typedSink: typedSink,
           journalSink: journalSink,
           isReplaying: true,
+          runEnded: false,
           deliveredJournalOffsetBytes: 0,
           lastEmittedSequence: 0,
           overflowed: false,
@@ -1326,6 +1346,9 @@
         }
       }
 
+      var finalIsActive = isActive
+      var finalSubscriberID = subscriberID
+      var finalPhase = phase
       if let subscriberID {
         lock.withLock {
           if var sub = subscribers[subscriberID] {
@@ -1335,16 +1358,32 @@
           }
         }
         // Keep `isReplaying == true` throughout draining so live producers
-        // cannot overtake buffered deliveries; flip to false only inside the
-        // lock once `pendingDeliveries` is empty and no overflow remains.
+        // cannot overtake buffered deliveries AND `endRun` cannot drop pending
+        // completion/error/resync notifications. Flip to live or detach inside
+        // the lock only once `pendingDeliveries` is empty and no overflow remains.
         while true {
           let batch = lock.withLock { () -> [ResolvedDelivery]? in
             guard var sub = subscribers[subscriberID] else {
+              finalIsActive = false
+              finalSubscriberID = nil
+              finalPhase = nil
               return nil
             }
             if sub.pendingDeliveries.isEmpty && !sub.overflowed {
-              sub.isReplaying = false
-              subscribers[subscriberID] = sub
+              let stillActive =
+                !sub.runEnded && activeRunID != nil && activeBindingDigest == bindingDigest
+              if stillActive {
+                sub.isReplaying = false
+                subscribers[subscriberID] = sub
+                finalIsActive = true
+                finalSubscriberID = subscriberID
+                finalPhase = currentHelperPhase ?? phase
+              } else {
+                subscribers.removeValue(forKey: subscriberID)
+                finalIsActive = false
+                finalSubscriberID = nil
+                finalPhase = nil
+              }
               return nil
             }
             let drained = drainPendingLocked(
@@ -1365,19 +1404,26 @@
             }
           }
         }
+      } else {
+        let current = lock.withLock { () -> (Bool, String?) in
+          let active = activeRunID != nil && activeBindingDigest == bindingDigest
+          return (active, active ? currentHelperPhase : nil)
+        }
+        finalIsActive = current.0
+        finalPhase = current.1
       }
 
       let reply = TypedHelperAttachReply(
         bindingDigest: bindingDigest,
-        isActive: isActive,
+        isActive: finalIsActive,
         hasDurableJournal: snapshot != nil,
         journalOffsetBytes: snapshotOffset,
-        currentHelperPhase: phase,
+        currentHelperPhase: finalPhase,
         replayedJournalLines: inlineReplay,
         replayStartEventSequence: replayStartSequence,
         advisory: true
       )
-      return (reply, subscriberID)
+      return (reply, finalSubscriberID)
     }
 
     // MARK: Private lock helpers
@@ -1538,6 +1584,9 @@
     ) -> [any TypedHelperProgressSink] {
       var targets = [any TypedHelperProgressSink]()
       for (id, var sub) in subscribers {
+        if sub.runEnded {
+          continue
+        }
         if let filter = sub.bindingFilter, filter != bindingDigest {
           continue
         }

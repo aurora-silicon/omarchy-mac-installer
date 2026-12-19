@@ -102,7 +102,7 @@ private struct SignedReceiptDocument: Decodable {
 //   `required_human_steps == ["authenticateMachineOwner"]`.
 // - All canary artifacts (`engine`, `metadata`, `payload`, `repair-manifest`,
 //   and the required signed `omarchy-restore-image` decoder configured via
-//   `OMARCHY_RESTORE_IMAGE_HELPER` + `OMARCHY_RESTORE_IMAGE_REQUIREMENT`) are
+//   `OMARCHY_RESTORE_IMAGE` + `OMARCHY_RESTORE_IMAGE_REQUIREMENT`) are
 //   imported through `HardenedPayloadImporter` and passed to
 //   `PinnedAsahiEngineExecutor` with retained `VerifiedImportedArtifactHandles`.
 // - Standard `"install"` operations must never carry a `repair_manifest_digest`
@@ -224,6 +224,7 @@ private enum OmarchyCanaryPhysicalTool {
       withIntermediateDirectories: false,
       attributes: [.posixPermissions: 0o700]
     )
+    defer { try? FileManager.default.removeItem(at: securedBundle) }
     let importer = HardenedPayloadImporter(expectedOwner: 0)
     let engineImported = try stageHardened(
       engineArtifact,

@@ -222,30 +222,34 @@
         )
       }
 
-      // 2. Compromised app omits expectedChannel & sets isSealedCatalog: true on
-      //    an older signed "stable" catalog (seq 40) to dodge stable's seq 41 floor.
+      // 2. Compromised app omits expectedChannel (or supplies expectedChannel) &
+      //    sets isSealedCatalog: true on an older signed "stable" catalog (seq 40)
+      //    to dodge stable's seq 41 floor. Because the catalog cryptographically
+      //    signs `"channel": "stable"`, the helper always enforces `"stable"`'s floor.
       let olderStable = try fixture.rebuilt(sequence: 40, channel: "stable")
-      let strippedEnvelope = HelperCatalogEnvelope(
-        catalogPayload: olderStable.envelope.catalogPayload,
-        catalogSignature: olderStable.envelope.catalogSignature,
-        expectedChannel: nil,
-        isSealedCatalog: true,
-        installerVersion: "2.5.0",
-        installerVersionPolicy: .failClosed
-      )
-      XCTAssertThrowsError(
-        try authenticator.authenticate(
-          envelope: strippedEnvelope,
-          request: olderStable.request,
-          identity: olderStable.identity,
-          verifiedArtifacts: olderStable.verifiedArtifacts,
-          operation: .install
+      for expectedChannel: String? in [nil, "stable"] {
+        let strippedEnvelope = HelperCatalogEnvelope(
+          catalogPayload: olderStable.envelope.catalogPayload,
+          catalogSignature: olderStable.envelope.catalogSignature,
+          expectedChannel: expectedChannel,
+          isSealedCatalog: true,
+          installerVersion: "2.5.0",
+          installerVersionPolicy: .failClosed
         )
-      ) { error in
-        XCTAssertEqual(
-          error as? HelperCatalogAuthError,
-          .catalogRollback(stored: 41, candidate: 40)
-        )
+        XCTAssertThrowsError(
+          try authenticator.authenticate(
+            envelope: strippedEnvelope,
+            request: olderStable.request,
+            identity: olderStable.identity,
+            verifiedArtifacts: olderStable.verifiedArtifacts,
+            operation: .install
+          )
+        ) { error in
+          XCTAssertEqual(
+            error as? HelperCatalogAuthError,
+            .catalogRollback(stored: 41, candidate: 40)
+          )
+        }
       }
     }
 
@@ -845,6 +849,150 @@
         operation: .install
       )
       XCTAssertEqual(developerAccepted.storeChannelKey, "sealed")
+
+      // B2.2: `.standard` installerVersionPolicy is unconditionally `.failClosed`
+      // even on unbundled executables without CFBundleShortVersionString.
+      XCTAssertEqual(HelperBuildProfile.standard.installerVersionPolicy, .failClosed)
+      let channelFixture = try makeFixture(sequence: 20, channel: "stable")
+      defer { try? FileManager.default.removeItem(at: channelFixture.root) }
+      XCTAssertThrowsError(
+        try channelFixture.makeAuthenticator(
+          helperInstallerVersion: nil,
+          installerVersionPolicy: HelperBuildProfile.standard.installerVersionPolicy
+        ).authenticate(
+          envelope: channelFixture.envelope,
+          request: channelFixture.request,
+          identity: channelFixture.identity,
+          verifiedArtifacts: channelFixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .installerVersionUnavailable)
+      }
+
+      // B2.3: Live `(isSealedCatalog: true, expectedChannel: "stable")` combination
+      // for a channel-less sealed catalog (matching InstallerExecutionCoordinator)
+      // routes to the isolated `"sealed"` store, leaves `"stable"` untouched, and
+      // enforces monotonic rollback within `"sealed"`.
+      let liveSealedFixture = try makeFixture(sequence: 20, channel: nil)
+      defer { try? FileManager.default.removeItem(at: liveSealedFixture.root) }
+      let sealedWithChannelEnvelope = HelperCatalogEnvelope(
+        catalogPayload: liveSealedFixture.envelope.catalogPayload,
+        catalogSignature: liveSealedFixture.envelope.catalogSignature,
+        expectedChannel: "stable",
+        isSealedCatalog: true,
+        installerVersion: "2.6.0",
+        installerVersionPolicy: .failClosed
+      )
+      let liveSealedAuthenticator = liveSealedFixture.makeAuthenticator(
+        allowSealedCatalog: HelperBuildProfile.privateLimine.allowsSealedCatalog
+      )
+      let liveSealedResult = try liveSealedAuthenticator.authenticate(
+        envelope: sealedWithChannelEnvelope,
+        request: liveSealedFixture.request,
+        identity: liveSealedFixture.identity,
+        verifiedArtifacts: liveSealedFixture.verifiedArtifacts,
+        operation: .install
+      )
+      XCTAssertEqual(liveSealedResult.storeChannelKey, "sealed")
+      let storeDir = liveSealedFixture.workingDirectory.appendingPathComponent(
+        HelperCatalogAuthenticator.rootStoreDirectoryName,
+        isDirectory: true
+      )
+      let stableStore = AcceptedCatalogIdentityStore(
+        directory: storeDir,
+        channel: .stable,
+        expectedOwner: geteuid()
+      )
+      let sealedStore = AcceptedCatalogIdentityStore.sealed(
+        directory: storeDir,
+        expectedOwner: geteuid()
+      )
+      XCTAssertNil(try stableStore.load())
+      XCTAssertEqual(try sealedStore.load()?.sequence, 20)
+
+      let olderSealedFixture = try liveSealedFixture.rebuilt(sequence: 19, channel: nil)
+      let olderSealedEnvelope = HelperCatalogEnvelope(
+        catalogPayload: olderSealedFixture.envelope.catalogPayload,
+        catalogSignature: olderSealedFixture.envelope.catalogSignature,
+        expectedChannel: "stable",
+        isSealedCatalog: true,
+        installerVersion: "2.6.0",
+        installerVersionPolicy: .failClosed
+      )
+      XCTAssertThrowsError(
+        try liveSealedAuthenticator.authenticate(
+          envelope: olderSealedEnvelope,
+          request: olderSealedFixture.request,
+          identity: olderSealedFixture.identity,
+          verifiedArtifacts: olderSealedFixture.verifiedArtifacts,
+          operation: .install
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? HelperCatalogAuthError,
+          .catalogRollback(stored: 20, candidate: 19)
+        )
+      }
+
+      // B2.1: Packaging-level test running `Packaging/helper-plists` and resolving
+      // standalone `/Library/PrivilegedHelperTools` helper profiles from the
+      // generated signed `__TEXT,__info_plist`.
+      let packageRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+      let helperPlistsScript = packageRoot.appendingPathComponent("Packaging/helper-plists")
+      let cases: [(env: [String: String], expected: HelperBuildProfile)] = [
+        ([:], .standard),
+        (["OMARCHY_PRIVATE_LIMINE_TEST": "1"], .privateLimine),
+        (["OMARCHY_PRIVATE_PLAIN_TEST": "1"], .privatePlain),
+        (["OMARCHY_DEVELOPER_BUILD": "1"], .developer),
+        (["OMARCHY_OFFLINE_BUILD": "1"], .offline),
+      ]
+      for (index, item) in cases.enumerated() {
+        let outDir = root.appendingPathComponent("helper-plists-\(index)", isDirectory: true)
+        try FileManager.default.createDirectory(
+          at: outDir,
+          withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700]
+        )
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [helperPlistsScript.path, outDir.path, "2601010000", "2.6.0"]
+        var env = ProcessInfo.processInfo.environment
+        for key in [
+          "OMARCHY_PRIVATE_PLAIN_TEST",
+          "OMARCHY_PRIVATE_LIMINE_TEST",
+          "OMARCHY_DEVELOPER_BUILD",
+          "OMARCHY_OFFLINE_BUILD",
+        ] {
+          env.removeValue(forKey: key)
+        }
+        for (k, v) in item.env { env[k] = v }
+        proc.environment = env
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0)
+
+        let generatedData = try Data(contentsOf: outDir.appendingPathComponent("helper-info.plist"))
+        let generatedPlist = try XCTUnwrap(
+          PropertyListSerialization.propertyList(from: generatedData, options: [], format: nil)
+            as? [String: Any]
+        )
+        let resolved = HelperBuildProfile.resolveForHelper(
+          helperInfoDictionary: generatedPlist,
+          executableURL: URL(
+            fileURLWithPath: "/Library/PrivilegedHelperTools/com.example.helper"
+          ),
+          clientRequirement: #"identifier "com.example.app""#,
+          verifyEnclosingBundle: { _, _ in false }
+        )
+        XCTAssertEqual(resolved, item.expected)
+        XCTAssertEqual(resolved.allowsSealedCatalog, item.expected != .standard)
+      }
     }
 
     func testKnownAnswerVectorsForPlanDigestAndBindingDigest() throws {

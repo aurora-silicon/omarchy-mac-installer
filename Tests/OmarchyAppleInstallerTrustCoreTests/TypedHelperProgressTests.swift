@@ -84,6 +84,35 @@
       )
       let sanitizedDecoded = try TypedHelperProgressCodec.decodeEvent(dirtyNestedSummary)
       XCTAssertEqual(sanitizedDecoded.error?.summary, "Line1")
+
+      // N6: Oversized nested error payloads (> 4,096 bytes encoded) are rejected
+      // on decode even when the enclosing event stays below 128 KiB, and
+      // oversized raw error codes are rejected as invalidField("error.code").
+      let oversizedSummary = String(
+        repeating: "s",
+        count: TypedHelperErrorPayload.maximumEncodedBytes
+      )
+      let oversizedNestedJSON = Data(
+        """
+        {"advisory":true,"error":{"category":"payload_import","code":"bad","disk_unchanged":true,"schema_version":1,"summary":"\(oversizedSummary)"},"event_sequence":2,"kind":"error_notice","schema_version":1}
+        """.utf8
+      )
+      XCTAssertThrowsError(try TypedHelperProgressCodec.decodeEvent(oversizedNestedJSON)) {
+        error in
+        XCTAssertEqual(error as? TypedHelperProgressCodecError, .oversizedPayload)
+      }
+      let oversizedCode = String(
+        repeating: "c",
+        count: TypedHelperErrorPayload.maximumCodeCharacters + 1
+      )
+      let badCodeNestedJSON = Data(
+        """
+        {"advisory":true,"error":{"category":"payload_import","code":"\(oversizedCode)","disk_unchanged":true,"schema_version":1,"summary":"x"},"event_sequence":2,"kind":"error_notice","schema_version":1}
+        """.utf8
+      )
+      XCTAssertThrowsError(try TypedHelperProgressCodec.decodeEvent(badCodeNestedJSON)) { error in
+        XCTAssertEqual(error as? TypedHelperProgressCodecError, .invalidField("error.code"))
+      }
     }
 
     func testEngineXPCErrorBridgeRoundTripsPhase3ErrorsViaSecureCoding() throws {
@@ -115,6 +144,14 @@
         (
           EngineHandoffImportError.sanitizationFailed("payload"),
           .payloadImport, "sanitization_failed", true
+        ),
+        (
+          EngineHandoffImportError.sizeMismatch("payload"),
+          .payloadImport, "size_mismatch", true
+        ),
+        (
+          EngineHandoffImportError.digestMismatch("payload"),
+          .payloadImport, "digest_mismatch", true
         ),
         (
           EngineHandoffImportError.insufficientDiskSpace("payload"),
@@ -358,6 +395,200 @@
       )
       smallRelay.deliverInlineReplayAndRelease(reply: emptyReply)
       XCTAssertTrue(clientOverflowEvents.events.contains(where: { $0.kind == .resyncRequired }))
+    }
+
+    func testRunCompletionDuringReplayAndDrainDeliversPendingEventsAndReportsInactive() throws {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-typed-b6-1-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      defer { try? FileManager.default.removeItem(at: root) }
+      try FileManager.default.createDirectory(
+        at: root,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      let bindingDigest = SHA256Digest(hashing: Data("b6-1-binding".utf8)).rawValue
+      let journalURL = try XCTUnwrap(
+        EngineJournalLocator.journalURL(
+          workingDirectory: root,
+          bindingDigest: bindingDigest
+        )
+      )
+      try FileManager.default.createDirectory(
+        at: journalURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      try atomicWrite0600(Data("{\"sequence\":1,\"type\":\"inspection\"}\n".utf8), to: journalURL)
+
+      // Case 1: Run finishes (`completed` + `endRun`) DURING snapshot read (`beforeSnapshotReadHook`).
+      do {
+        let hub = TypedHelperProgressHub()
+        let (runID, submitterSubID) = hub.beginRun(
+          bindingDigest: bindingDigest,
+          submitterTypedSink: RecordingTypedSink(),
+          submitterJournalSink: nil
+        )
+        let sink = RecordingTypedSink()
+        let (reply, subID) = try hub.attach(
+          bindingDigest: bindingDigest,
+          workingDirectory: root,
+          expectedOwner: geteuid(),
+          typedSink: sink,
+          journalSink: nil,
+          embedReplayInReply: true,
+          beforeSnapshotReadHook: {
+            hub.emitHelperPhase("completed")
+            hub.endRun(runID: runID, submitterSubscriberID: submitterSubID)
+          }
+        )
+        XCTAssertFalse(reply.isActive)
+        XCTAssertNil(subID)
+        XCTAssertEqual(hub.activeSubscriberCount, 0)
+        XCTAssertTrue(sink.events.contains(where: { $0.helperPhase == "completed" }))
+      }
+
+      // Case 2: Run finishes DURING drain loop while delivering an earlier buffered event.
+      do {
+        final class ReentrantEndRunSink: TypedHelperProgressSink, @unchecked Sendable {
+          private let lock = NSLock()
+          private var storage = [TypedHelperProgressEvent]()
+          private var triggered = false
+          var onFirstEvent: (@Sendable () -> Void)?
+
+          var events: [TypedHelperProgressEvent] { lock.withLock { storage } }
+
+          func didEmitTypedProgress(_ event: TypedHelperProgressEvent) {
+            let trigger = lock.withLock { () -> (@Sendable () -> Void)? in
+              storage.append(event)
+              if !triggered {
+                triggered = true
+                return onFirstEvent
+              }
+              return nil
+            }
+            trigger?()
+          }
+        }
+
+        let hub = TypedHelperProgressHub()
+        let (runID, submitterSubID) = hub.beginRun(
+          bindingDigest: bindingDigest,
+          submitterTypedSink: RecordingTypedSink(),
+          submitterJournalSink: nil
+        )
+        let sink = ReentrantEndRunSink()
+        sink.onFirstEvent = {
+          hub.emitHelperPhase("completed")
+          hub.endRun(runID: runID, submitterSubscriberID: submitterSubID)
+        }
+        let (reply, subID) = try hub.attach(
+          bindingDigest: bindingDigest,
+          workingDirectory: root,
+          expectedOwner: geteuid(),
+          typedSink: sink,
+          journalSink: nil,
+          embedReplayInReply: true,
+          beforeSnapshotReadHook: {
+            hub.emitHelperPhase("executing_engine")
+          }
+        )
+        XCTAssertFalse(reply.isActive)
+        XCTAssertNil(subID)
+        XCTAssertEqual(hub.activeSubscriberCount, 0)
+        XCTAssertEqual(sink.events.compactMap(\.helperPhase), ["executing_engine", "completed"])
+      }
+    }
+
+    func testClientRelayDoesNotSuppressShorterJournalAppendAfterBufferedRollback() throws {
+      let bindingDigest = SHA256Digest(hashing: Data("b6-2-rollback".utf8)).rawValue
+      let fourLineSnapshot = Data(
+        """
+        {"sequence":1,"type":"inspection"}
+        {"sequence":2,"type":"inventory"}
+        {"sequence":3,"type":"plan"}
+        {"sequence":4,"type":"event"}
+
+        """.utf8
+      )
+      let threeLineReset = Data(
+        """
+        {"sequence":1,"type":"inspection"}
+        {"sequence":2,"type":"inventory"}
+        {"sequence":3,"type":"plan"}
+
+        """.utf8
+      )
+      let shorterFourthLine = Data("{\"sequence\":4,\"type\":\"ok\"}\n".utf8)
+      let fifthLine = Data("{\"sequence\":5,\"type\":\"completion\"}\n".utf8)
+
+      // Verify offsets satisfy the exact bug trigger: rewritten journal + shorter
+      // 4th line is STILL shorter than the pre-reset 4-line snapshot!
+      let preResetOffset = UInt64(fourLineSnapshot.count)
+      let postResetOffset = UInt64(threeLineReset.count)
+      let shorterAppendOffset = postResetOffset + UInt64(shorterFourthLine.count)
+      XCTAssertLessThan(shorterAppendOffset, preResetOffset)
+
+      let received = RecordingTypedSink()
+      let relay = TypedEngineProgressClientRelay(
+        typedHandler: { received.didEmitTypedProgress($0) },
+        deferLiveDelivery: true
+      )
+
+      // Buffer rollback reset + subsequent shorter append BEFORE reply arrives.
+      let resetEvent = TypedHelperProgressEvent(
+        eventSequence: 6,
+        bindingDigest: bindingDigest,
+        kind: .journalReset,
+        helperPhase: "executing_engine",
+        journalLines: threeLineReset,
+        journalOffsetBytes: postResetOffset,
+        advisory: true
+      )
+      let shorterAppendEvent = TypedHelperProgressEvent(
+        eventSequence: 7,
+        bindingDigest: bindingDigest,
+        kind: .journalAppend,
+        helperPhase: "executing_engine",
+        journalLines: shorterFourthLine,
+        journalOffsetBytes: shorterAppendOffset,
+        advisory: true
+      )
+      relay.helperDidEmitTypedProgress(try TypedHelperProgressCodec.encode(resetEvent))
+      relay.helperDidEmitTypedProgress(try TypedHelperProgressCodec.encode(shorterAppendEvent))
+
+      let attachReply = TypedHelperAttachReply(
+        bindingDigest: bindingDigest,
+        isActive: true,
+        hasDurableJournal: true,
+        journalOffsetBytes: preResetOffset,
+        currentHelperPhase: "executing_engine",
+        replayedJournalLines: fourLineSnapshot,
+        replayStartEventSequence: 5,
+        advisory: true
+      )
+      relay.deliverInlineReplayAndRelease(reply: attachReply)
+
+      // Live append after switching out of deferral.
+      let liveEvent = TypedHelperProgressEvent(
+        eventSequence: 8,
+        bindingDigest: bindingDigest,
+        kind: .journalAppend,
+        helperPhase: "executing_engine",
+        journalLines: fifthLine,
+        journalOffsetBytes: shorterAppendOffset + UInt64(fifthLine.count),
+        advisory: true
+      )
+      relay.helperDidEmitTypedProgress(try TypedHelperProgressCodec.encode(liveEvent))
+
+      XCTAssertEqual(
+        received.events.map(\.kind),
+        [.reconnectedReplay, .journalReset, .journalAppend, .journalAppend]
+      )
+      XCTAssertEqual(received.events.map(\.eventSequence), [5, 6, 7, 8])
+      XCTAssertEqual(received.events[2].journalLines, shorterFourthLine)
+      XCTAssertEqual(received.events[3].journalLines, fifthLine)
     }
 
     func testLoopbackXPCAuthenticatedDirectFDSubmitHasZeroAppCopyAndEnforcesRollback() async throws

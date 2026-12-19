@@ -34,6 +34,18 @@ rm -f "$info" "$launchd"
 /usr/bin/plutil -insert CFBundleName -string "$helper_identifier" "$info"
 /usr/bin/plutil -insert CFBundleVersion -string "$build_number" "$info"
 /usr/bin/plutil -insert CFBundleShortVersionString -string "$marketing_version" "$info"
+if [[ ${OMARCHY_PRIVATE_PLAIN_TEST:-0} == "1" ]]; then
+  /usr/bin/plutil -insert OmarchyPrivatePlainTest -bool true "$info"
+fi
+if [[ ${OMARCHY_PRIVATE_LIMINE_TEST:-0} == "1" ]]; then
+  /usr/bin/plutil -insert OmarchyPrivateLimineTest -bool true "$info"
+fi
+if [[ ${OMARCHY_DEVELOPER_BUILD:-0} == "1" ]]; then
+  /usr/bin/plutil -insert OmarchyDeveloperBuild -bool true "$info"
+fi
+if [[ ${OMARCHY_OFFLINE_BUILD:-0} == "1" ]]; then
+  /usr/bin/plutil -insert OmarchyOfflineBundle -bool true "$info"
+fi
 
 if [[ -n $client_requirement ]]; then
   /usr/bin/plutil -insert SMAuthorizedClients -array "$info"
