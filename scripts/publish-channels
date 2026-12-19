@@ -109,11 +109,11 @@ bucket_key() {
 }
 
 assert_sequence_exceeds() {
-  local candidate=$1 floor=$2 label=$3
-  python3 - "$candidate" "$floor" "$label" <<'PY' || exit 1
+  local candidate=$1 floor=$2 subject=$3 relation=$4
+  python3 - "$candidate" "$floor" "$subject" "$relation" <<'PY' || exit 1
 import sys
 
-raw_candidate, raw_floor, label = sys.argv[1:4]
+raw_candidate, raw_floor, subject, relation = sys.argv[1:5]
 UINT64_MAX = (1 << 64) - 1
 
 
@@ -132,10 +132,10 @@ try:
     candidate = parse_u64(raw_candidate, allow_zero=False)
     floor = parse_u64(raw_floor, allow_zero=True)
 except ValueError:
-    print(f"publish-channels: invalid sequence for {label}: {raw_candidate} vs {raw_floor}", file=sys.stderr)
+    print(f"publish-channels: invalid sequence for {subject} {relation}: {raw_candidate} vs {raw_floor}", file=sys.stderr)
     sys.exit(1)
 if candidate <= floor:
-    print(f"publish-channels: {label} ({candidate} <= {floor})", file=sys.stderr)
+    print(f"publish-channels: {subject} {candidate} {relation} {floor}", file=sys.stderr)
     sys.exit(1)
 PY
 }
@@ -414,7 +414,7 @@ os_promote() {
 
   local sequence
   sequence=$(catalog_field "$work/catalog" sequence)
-  assert_sequence_exceeds "$sequence" "$minimum_sequence" "catalog sequence is not above the required floor"
+  assert_sequence_exceeds "$sequence" "$minimum_sequence" "catalog sequence" "is not above the required floor"
 
   echo "Checking every artifact the catalog names"
   assert_catalog_artifacts_published "$work/catalog" "$tag"
@@ -428,7 +428,7 @@ os_promote() {
     decode_envelope "$work/live.json" "$work/live-catalog" "$work/live-signature"
     verify_catalog "$work/live-catalog" "$work/live-signature"
     live_sequence=$(catalog_field "$work/live-catalog" sequence)
-    assert_sequence_exceeds "$sequence" "$live_sequence" "candidate sequence does not exceed the live $channel sequence"
+    assert_sequence_exceeds "$sequence" "$live_sequence" "candidate sequence" "does not exceed the live $channel sequence"
     # The live pointer names the set it serves, even an empty catalog's that
     # names no artifact; the catalog's own artifacts are the fallback.
     if fetch_public "channels/$channel/channel.json" "$work/live-channel.json"; then

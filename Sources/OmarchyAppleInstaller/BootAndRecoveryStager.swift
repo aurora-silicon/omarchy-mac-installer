@@ -1452,7 +1452,7 @@
     public let templateManifestURL: URL?
     public let signingRequirement: String
     public let bootstrap: RecoverySourceBootstrap?
-    /// Walk options enforced on the staged `Omarchy Installer.app` inside the
+    /// Walk options enforced on the staged recovery app bundle inside the
     /// target stub volume (defaults to `requiredOwner: 0` on live helper paths;
     /// override in unprivileged tests).
     public let walkOptions: RecoveryBundleInventory.WalkOptions

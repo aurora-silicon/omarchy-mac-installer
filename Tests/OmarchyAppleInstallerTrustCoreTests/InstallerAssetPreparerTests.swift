@@ -521,7 +521,7 @@
       let delivery = """
         "asahiInstallerTag":"v0.9.2","asahiInstallerRevision":"\(String(repeating: "a", count: 40))","asahiInstallerDataRevision":"\(String(repeating: "b", count: 40))","downstreamRevision":"\(String(repeating: "c", count: 40))","engineVersion":"v0.9.2-omarchy.28","engineDigest":"\(digest(engine))","metadataDigest":"\(digest(metadata))","payloadDigest":"\(digest(payload))","evidenceRevision":"evidence-s5","engineArtifact":{"sourceURL":"https://downloads.example.com/engine.tar.gz","fileName":"engine.tar.gz","sizeBytes":\(engine.count)},"metadataArtifact":{"sourceURL":"https://downloads.example.com/installer-data.json","fileName":"installer-data.json","sizeBytes":\(metadata.count)},"payloadArtifact":{"sourceURL":"https://downloads.example.com/omarchy.img.zst","fileName":"omarchy.img.zst","sizeBytes":\(payload.count)}
         """
-      let downloadURL = "https://mac.omarchy.org/v1/installer/Omarchy-2.6.0.dmg"
+      let downloadURL = "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg"
       let catalogPayload = Data(
         """
         {"schemaVersion":5,"channel":"edge","sequence":100,"issuedAt":"\(issued)","installer":{"minimumVersion":"2.5.0","latestVersion":"2.6.0","downloadURL":"\(downloadURL)"},"models":[{"deviceIdentifier":"apple,j314s","status":"enabled",\(delivery)},{"deviceIdentifier":"apple,j715","status":"enabled","minimumInstallerVersion":"2.6.0","previewNote":"Edge preview for M4 Air.",\(delivery)}]}
@@ -637,7 +637,7 @@
         rawRepresentation: publicKey,
         expectedFingerprint: digest(publicKey)
       )
-      let downloadURL = "https://mac.omarchy.org/v1/installer/Omarchy-3.0.0.dmg"
+      let downloadURL = "https://downloads.example.invalid/v1/installer/Omarchy-3.0.0.dmg"
       let schemaSixPayload = Data(
         """
         {"schemaVersion":6,"channel":"stable","sequence":999,"installer":{"minimumVersion":"3.0.0","latestVersion":"3.0.0","downloadURL":"\(downloadURL)"},"future":true}

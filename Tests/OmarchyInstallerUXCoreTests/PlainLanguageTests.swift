@@ -134,7 +134,8 @@
           .edge,
           availability: .installerOutdated(
             minimumVersion: InstallerVersion("2.6.0")!,
-            downloadURL: URL(string: "https://mac.omarchy.org/v1/installer/Omarchy-2.6.0.dmg")!
+            downloadURL: URL(
+              string: "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg")!
           )),
         "Edge — Requires installer 2.6.0")
       XCTAssertEqual(
@@ -156,7 +157,8 @@
           .rc,
           .installerOutdated(
             minimumVersion: InstallerVersion("2.6.0")!,
-            downloadURL: URL(string: "https://mac.omarchy.org/v1/installer/Omarchy-2.6.0.dmg")!
+            downloadURL: URL(
+              string: "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg")!
           )))
       XCTAssertTrue(enabled(.rc, .checkFailed(.network)))
       XCTAssertTrue(enabled(.rc, .checkFailed(.verification)))
@@ -487,7 +489,7 @@
     }
 
     func testPreambleOutdatedAndUnknownVersionErrorsOfferTheDownloadLink() {
-      let url = URL(string: "https://mac.omarchy.org/v1/installer/Omarchy-3.0.0.dmg")!
+      let url = URL(string: "https://downloads.example.invalid/v1/installer/Omarchy-3.0.0.dmg")!
       let fromCatalog = PlainLanguage.failure(
         for: SupportCatalogError.installerOutdated(
           current: InstallerVersion("2.5.0")!,

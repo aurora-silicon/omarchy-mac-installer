@@ -485,7 +485,7 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
         self,
         minimum: str = "2.5.0",
         latest: str = "2.6.0",
-        download_url: str = "https://mac.omarchy.org/v1/installer/Omarchy-2.6.0.dmg",
+        download_url: str = "https://downloads.example.invalid/v1/installer/Omarchy-2.6.0.dmg",
     ) -> dict:
         return {"minimumVersion": minimum, "latestVersion": latest, "downloadURL": download_url}
 
@@ -561,7 +561,7 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
 
         missing_latest = dict(
             base,
-            installer={"minimumVersion": "2.5.0", "downloadURL": "https://mac.omarchy.org/v1/installer/app.dmg"},
+            installer={"minimumVersion": "2.5.0", "downloadURL": "https://downloads.example.invalid/v1/installer/app.dmg"},
         )
         self.assertTrue(
             any("latest version" in e or "latestVersion" in e for e in supported_models.catalog_errors(missing_latest, path=self.path))
@@ -573,14 +573,14 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
         )
 
         for bad_url in (
-            "http://mac.omarchy.org/v1/installer/app.dmg",
-            "https://user:pass@mac.omarchy.org/v1/installer/app.dmg",
-            "https://mac.omarchy.org/v1/installer/app.dmg#frag",
-            "https://mac.omarchy.org/v1/installer/app.dmg#",
+            "http://downloads.example.invalid/v1/installer/app.dmg",
+            "https://user:pass@downloads.example.invalid/v1/installer/app.dmg",
+            "https://downloads.example.invalid/v1/installer/app.dmg#frag",
+            "https://downloads.example.invalid/v1/installer/app.dmg#",
             "https://[::1/app.dmg",
-            "https://mac.omarchy.org:abc/app.dmg",
-            "https://mac.omarchy.org:99999/app.dmg",
-            "https://mac.omarchy.org/v1/installer/app name.dmg",
+            "https://downloads.example.invalid:abc/app.dmg",
+            "https://downloads.example.invalid:99999/app.dmg",
+            "https://downloads.example.invalid/v1/installer/app name.dmg",
             "not-a-url",
             "",
         ):
@@ -668,18 +668,18 @@ class SchemaFiveCatalogValidationTests(unittest.TestCase):
             "metadataDigest": f"sha256:{valid_hex64}",
             "payloadDigest": f"sha256:{valid_hex64}",
             "repairManifestDigest": f"sha256:{valid_hex64}",
-            "engineArtifact": {"sourceURL": "https://mac.omarchy.org/v1/engine/e.tar.gz", "fileName": "e.tar.gz", "sizeBytes": 100},
-            "metadataArtifact": {"sourceURL": "https://mac.omarchy.org/v1/releases/m.json", "fileName": "m.json", "sizeBytes": 100},
+            "engineArtifact": {"sourceURL": "https://downloads.example.invalid/v1/engine/e.tar.gz", "fileName": "e.tar.gz", "sizeBytes": 100},
+            "metadataArtifact": {"sourceURL": "https://downloads.example.invalid/v1/releases/m.json", "fileName": "m.json", "sizeBytes": 100},
             "payloadArtifact": {
-                "sourceURL": "https://mac.omarchy.org/v1/releases/p.zip",
+                "sourceURL": "https://downloads.example.invalid/v1/releases/p.zip",
                 "fileName": "p.zip",
                 "sizeBytes": 200,
                 "parts": [
-                    {"sourceURL": "https://mac.omarchy.org/v1/releases/p.part0", "fileName": "p.part0", "sizeBytes": 100, "sha256": f"sha256:{valid_hex64}"},
-                    {"sourceURL": "https://mac.omarchy.org/v1/releases/p.part1", "fileName": "p.part1", "sizeBytes": 100, "sha256": f"sha256:{valid_hex64}"},
+                    {"sourceURL": "https://downloads.example.invalid/v1/releases/p.part0", "fileName": "p.part0", "sizeBytes": 100, "sha256": f"sha256:{valid_hex64}"},
+                    {"sourceURL": "https://downloads.example.invalid/v1/releases/p.part1", "fileName": "p.part1", "sizeBytes": 100, "sha256": f"sha256:{valid_hex64}"},
                 ],
             },
-            "repairManifestArtifact": {"sourceURL": "https://mac.omarchy.org/v1/releases/r.json", "fileName": "r.json", "sizeBytes": 50},
+            "repairManifestArtifact": {"sourceURL": "https://downloads.example.invalid/v1/releases/r.json", "fileName": "r.json", "sizeBytes": 50},
             "asahiInstallerTag": "v0.7.8",
             "asahiInstallerRevision": valid_hex40,
             "asahiInstallerDataRevision": valid_hex40,

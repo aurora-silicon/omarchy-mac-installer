@@ -968,7 +968,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
             {
                 "IPSW_BASE": "https://attacker.invalid/hijack",
                 "OMARCHY_MACHINE_OWNER": "alice",
-                "OMARCHY_INSTALLER_NAME": "Omarchy Installer",
+                "OMARCHY_INSTALLER_NAME": "Fixture Installer",
             },
         ):
             rc, result, work_dir, out_dir = self._run_cli(
