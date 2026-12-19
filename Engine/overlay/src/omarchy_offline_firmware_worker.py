@@ -66,6 +66,14 @@ SAFE_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_FILE_COUNT = 4096
 MAX_FACTORY_METADATA_FILE_BYTES = 16 * 1024 * 1024
+MAX_BLUETOOTH_FILE_BYTES = 64 * 1024 * 1024
+MAX_ASMEDIA_FILE_BYTES = 16 * 1024 * 1024
+# Output artifact ceilings aligned 1:1 with FirmwareOutputContractVerifier,
+# BootAndRecoveryStager, and macOS 13 RecoveryInstallData.
+MAX_VENDOR_ARCHIVE_BYTES = 256 << 20
+MAX_MANIFEST_TXT_BYTES = 1 << 20
+MAX_ASMEDIA_OUTPUT_BYTES = 16 << 20
+MAX_FALLBACK_ARCHIVE_BYTES = 512 << 20
 CATEGORY_LIMITS = {
     "isc_factory": 64 << 20,
     "ioreg_snapshot": 32 << 20,
@@ -746,8 +754,8 @@ def _atomic_write_at(dir_fd: int, name: str, data: bytes, *, mode: int = 0o600) 
             written += n
         os.fchmod(fd, mode)
         os.fsync(fd)
-        os.close(fd)
-        fd = -1
+        fd_to_close, fd = fd, -1
+        os.close(fd_to_close)
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         created = False
         try:
@@ -793,8 +801,8 @@ def _open_or_create_private_subdir(parent_fd: int, *components: str) -> int:
             except BaseException:
                 os.close(next_fd)
                 raise
-            os.close(current_fd)
-            current_fd = next_fd
+            old_fd, current_fd = current_fd, next_fd
+            os.close(old_fd)
         return current_fd
     except BaseException:
         os.close(current_fd)
@@ -1099,7 +1107,12 @@ def parse_manifest_json(
     for f in rec_wifi:
         if not f.relative_path.startswith("recovery_inputs/wifi/") or not _is_allowlisted_wifi_path(f.relative_path):
             raise InvalidBundleError(f"disallowed recovery Wi-Fi file: {f.relative_path}")
-    rec_bt = _parse_file_list(rec_raw, "bluetooth_files", expected_category="recovery_input")
+    rec_bt = _parse_file_list(
+        rec_raw,
+        "bluetooth_files",
+        expected_category="recovery_input",
+        max_file_bytes=MAX_BLUETOOTH_FILE_BYTES,
+    )
     for f in rec_bt:
         if not f.relative_path.startswith("recovery_inputs/bluetooth/"):
             raise InvalidBundleError(f"disallowed recovery Bluetooth file: {f.relative_path}")
@@ -1119,7 +1132,12 @@ def parse_manifest_json(
     for f in rec_als:
         if not f.relative_path.startswith("recovery_inputs/als/"):
             raise InvalidBundleError(f"disallowed recovery ALS file: {f.relative_path}")
-    rec_asmedia = _parse_file_list(rec_raw, "asmedia_files", expected_category="recovery_input")
+    rec_asmedia = _parse_file_list(
+        rec_raw,
+        "asmedia_files",
+        expected_category="recovery_input",
+        max_file_bytes=MAX_ASMEDIA_FILE_BYTES,
+    )
     for f in rec_asmedia:
         if not f.relative_path.startswith("recovery_inputs/asmedia/"):
             raise InvalidBundleError(f"disallowed recovery ASMedia file: {f.relative_path}")
@@ -2307,6 +2325,11 @@ def execute_offline_parse(
                 fallback_members["apple/vendorfw-manifest.txt"] = manifest_txt_bytes
 
             fallback_bytes = _build_deterministic_fallback_tar_gz(fallback_members)
+            if len(fallback_bytes) > MAX_FALLBACK_ARCHIVE_BYTES:
+                raise OfflineWorkerError(
+                    "invalid_firmware_output",
+                    f"{FALLBACK_ARCHIVE_OUTPUT} exceeds {MAX_FALLBACK_ARCHIVE_BYTES} bytes",
+                )
             fallback_sha = hashlib.sha256(fallback_bytes).hexdigest()
 
             # Read produced vendorfw artifacts once via descriptor-relative O_NOFOLLOW
@@ -2314,21 +2337,32 @@ def execute_offline_parse(
             work_dev = os.fstat(work_fd).st_dev
             vfw_fd = os.open("vendorfw", dir_flags, dir_fd=work_fd)
             try:
-                def _read_work_file(parent_fd: int, fname: str, label: str) -> bytes:
+                def _read_work_file(parent_fd: int, fname: str, label: str, max_bytes: int) -> bytes:
                     f_fd, f_stat = _openat_regular_strict(
                         parent_fd, fname, label, expected_dev=work_dev, require_0600=False
                     )
                     try:
                         if f_stat.st_size <= 0:
                             raise OfflineWorkerError("invalid_firmware_output", f"empty output artifact: {label}")
-                        raw, _ = _read_bounded_fd(f_fd, f_stat.st_size, label)
+                        if f_stat.st_size > max_bytes:
+                            raise OfflineWorkerError(
+                                "invalid_firmware_output",
+                                f"output artifact {label} exceeds {max_bytes} bytes",
+                            )
+                        raw, _ = _read_bounded_fd(f_fd, max_bytes, label)
                         return raw
                     finally:
                         os.close(f_fd)
 
-                tar_bytes = _read_work_file(vfw_fd, "firmware.tar", "vendorfw/firmware.tar")
-                cpio_bytes = _read_work_file(vfw_fd, "firmware.cpio", "vendorfw/firmware.cpio")
-                manifest_bytes = _read_work_file(vfw_fd, "manifest.txt", "vendorfw/manifest.txt")
+                tar_bytes = _read_work_file(
+                    vfw_fd, "firmware.tar", "vendorfw/firmware.tar", MAX_VENDOR_ARCHIVE_BYTES
+                )
+                cpio_bytes = _read_work_file(
+                    vfw_fd, "firmware.cpio", "vendorfw/firmware.cpio", MAX_VENDOR_ARCHIVE_BYTES
+                )
+                manifest_bytes = _read_work_file(
+                    vfw_fd, "manifest.txt", "vendorfw/manifest.txt", MAX_MANIFEST_TXT_BYTES
+                )
                 asmedia_bytes: bytes | None = None
                 try:
                     uboot_fd = os.open("u-boot", dir_flags, dir_fd=vfw_fd)
@@ -2345,7 +2379,10 @@ def execute_offline_parse(
                                 has_asm = False
                             if has_asm:
                                 asmedia_bytes = _read_work_file(
-                                    asm_dir_fd, "asm2214a-apple.bin", OPTIONAL_ASMEDIA_OUTPUT
+                                    asm_dir_fd,
+                                    "asm2214a-apple.bin",
+                                    OPTIONAL_ASMEDIA_OUTPUT,
+                                    MAX_ASMEDIA_OUTPUT_BYTES,
                                 )
                         finally:
                             os.close(asm_dir_fd)
@@ -2426,8 +2463,10 @@ def execute_offline_parse(
                 os.fsync(stage_vendorfw_fd)
                 os.fsync(stage_asahi_fd)
             finally:
-                os.close(stage_vendorfw_fd)
-                os.close(stage_asahi_fd)
+                try:
+                    os.close(stage_vendorfw_fd)
+                finally:
+                    os.close(stage_asahi_fd)
 
             os.fsync(stage_fd)
             for top_dir in ("vendorfw", "asahi"):

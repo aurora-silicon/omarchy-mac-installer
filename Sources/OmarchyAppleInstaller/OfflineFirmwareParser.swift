@@ -378,7 +378,16 @@
   /// verification, exact 1-to-1 manifest cross-checking, ASMedia cross-checking,
   /// and bounded RFC 1952 gzip + tar verification for `asahi/all_firmware.tar.gz`.
   public enum FirmwareOutputContractVerifier {
-    public static let defaultMaxArtifactBytes: UInt64 = 512 * 1_024 * 1_024
+    /// Per-artifact ceilings aligned 1:1 with downstream consumers
+    /// (`BootAndRecoveryStager` and macOS 13 `RecoveryInstallData`):
+    /// `vendorfw/firmware.{tar,cpio}` <= 256 MiB, `vendorfw/manifest.txt` <= 1 MiB,
+    /// `vendorfw/u-boot/asmedia/asm2214a-apple.bin` <= 16 MiB, and
+    /// `asahi/all_firmware.tar.gz` <= 512 MiB.
+    public static let defaultMaxVendorArchiveBytes: UInt64 = 256 * 1_024 * 1_024
+    public static let defaultMaxManifestTxtBytes: UInt64 = 1 * 1_024 * 1_024
+    public static let defaultMaxASMediaBytes: UInt64 = 16 * 1_024 * 1_024
+    public static let defaultMaxFallbackArchiveBytes: UInt64 = 512 * 1_024 * 1_024
+    public static let defaultMaxArtifactBytes: UInt64 = defaultMaxFallbackArchiveBytes
     public static let defaultMaxFallbackDecompressedBytes: UInt64 = 512 * 1_024 * 1_024
     static let asmediaManifestKey = "asmedia/asm2214a-apple.bin"
     static let asmediaOutputRelativePath = "vendorfw/u-boot/asmedia/asm2214a-apple.bin"
@@ -458,13 +467,18 @@
         throw FirmwareOutputContractError.unexpectedOutputEntry("vendorfw/\(extra)")
       }
 
+      let vendorArchiveLimit = min(maxArtifactBytes, defaultMaxVendorArchiveBytes)
+      let manifestTxtLimit = min(maxArtifactBytes, defaultMaxManifestTxtBytes)
+      let asmediaLimit = min(maxArtifactBytes, defaultMaxASMediaBytes)
+      let fallbackArchiveLimit = min(maxArtifactBytes, defaultMaxFallbackArchiveBytes)
+
       let (tarData, tarArtifact) = try readVerifiedOutputFile(
         dirFD: vendorfwFD,
         name: "firmware.tar",
         relativePath: "vendorfw/firmware.tar",
         expectedOwner: expectedOwner,
         expectedDev: rootDev,
-        maxBytes: maxArtifactBytes
+        maxBytes: vendorArchiveLimit
       )
       let (cpioData, cpioArtifact) = try readVerifiedOutputFile(
         dirFD: vendorfwFD,
@@ -472,7 +486,7 @@
         relativePath: "vendorfw/firmware.cpio",
         expectedOwner: expectedOwner,
         expectedDev: rootDev,
-        maxBytes: maxArtifactBytes
+        maxBytes: vendorArchiveLimit
       )
       let (manifestData, manifestArtifact) = try readVerifiedOutputFile(
         dirFD: vendorfwFD,
@@ -480,7 +494,7 @@
         relativePath: "vendorfw/manifest.txt",
         expectedOwner: expectedOwner,
         expectedDev: rootDev,
-        maxBytes: maxArtifactBytes
+        maxBytes: manifestTxtLimit
       )
 
       var optionalASMediaArtifact: VerifiedOutputArtifact?
@@ -517,7 +531,7 @@
           relativePath: asmediaOutputRelativePath,
           expectedOwner: expectedOwner,
           expectedDev: rootDev,
-          maxBytes: maxArtifactBytes
+          maxBytes: asmediaLimit
         )
         optionalASMediaArtifact = asmArtifact
       }
@@ -536,7 +550,7 @@
         relativePath: "asahi/all_firmware.tar.gz",
         expectedOwner: expectedOwner,
         expectedDev: rootDev,
-        maxBytes: maxArtifactBytes
+        maxBytes: fallbackArchiveLimit
       )
 
       // Parse & cross-check all 5 artifacts in memory from pinned FD reads.
@@ -1709,15 +1723,19 @@
   /// required-vs-optional peripheral enforcement, atomic `RENAME_EXCL` publish
   /// with full rollback, and diagnostic message redaction.
   enum OfflineFirmwareAdapterSupport {
-    static func revalidateBundle(
+    /// Re-validates the bundle and returns BOTH the validated bundle AND its
+    /// pinned `rootFD` so callers never reopen `bundleDirectoryURL` by path.
+    /// Caller owns closing `rootFD` on success.
+    static func revalidateBundleWithPinnedRoot(
       _ bundle: AcquiredFirmwareBundle,
       expectedOwner: uid_t,
       limits: FirmwareCaptureLimits,
       pinned25G83RadioPins: [String: PinnedRadio25G83Pin]
-    ) throws -> AcquiredFirmwareBundle {
+    ) throws -> (bundle: AcquiredFirmwareBundle, rootFD: Int32) {
       let revalidatedBundle: AcquiredFirmwareBundle
+      let rootFD: Int32
       do {
-        revalidatedBundle = try FirmwareAcquisitionManifest.validateBundle(
+        (revalidatedBundle, rootFD) = try FirmwareAcquisitionManifest.validateBundleWithPinnedRoot(
           at: bundle.bundleDirectoryURL,
           expectedOwner: expectedOwner,
           limits: limits,
@@ -1727,9 +1745,10 @@
         throw OfflineFirmwareParserError.bundleValidationFailed(error)
       }
       guard revalidatedBundle.manifestSHA256 == bundle.manifestSHA256 else {
+        Darwin.close(rootFD)
         throw OfflineFirmwareParserError.bundleDigestChanged
       }
-      return revalidatedBundle
+      return (revalidatedBundle, rootFD)
     }
 
     static func openValidatedEmptyOutputDirectory(
@@ -1916,6 +1935,8 @@
     static func enforcePeripheralRequirements(
       bundle: AcquiredFirmwareBundle,
       snapshot: FirmwareOutputParitySnapshot,
+      pinnedBundleRootFD: Int32,
+      preloadedVerifiedSPI2Data: Data? = nil,
       expectedOwner: uid_t,
       limits: FirmwareCaptureLimits
     ) throws {
@@ -1968,6 +1989,8 @@
           // built-in spi2; if present, `apple/mesacal-j700.bin` must exist.
           let hasSPI2 = try bundleHasBuiltinSPI2(
             bundle,
+            pinnedBundleRootFD: pinnedBundleRootFD,
+            preloadedVerifiedSPI2Data: preloadedVerifiedSPI2Data,
             expectedOwner: expectedOwner,
             limits: limits
           )
@@ -2055,6 +2078,8 @@
 
     static func bundleHasBuiltinSPI2(
       _ bundle: AcquiredFirmwareBundle,
+      pinnedBundleRootFD: Int32,
+      preloadedVerifiedSPI2Data: Data? = nil,
       expectedOwner: uid_t,
       limits: FirmwareCaptureLimits
     ) throws -> Bool {
@@ -2064,39 +2089,67 @@
           missingFiles: ["ioreg_snapshots/arm_io_spi2.plist"]
         )
       }
-      let rootFD = try FirmwareBundlePOSIX.openValidatedPrivateDirectory(
-        at: bundle.bundleDirectoryURL,
-        expectedOwner: expectedOwner
-      )
-      defer { Darwin.close(rootFD) }
-      var rootStat = stat()
-      guard fstat(rootFD, &rootStat) == 0 else {
-        throw OfflineFirmwareParserError.bundleDigestChanged
-      }
-      let parts = spi2Entry.relativePath.split(separator: "/").map(String.init)
-      var dirFD = dup(rootFD)
-      guard dirFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
-      defer { Darwin.close(dirFD) }
-      for comp in parts.dropLast() {
-        let nextFD = openat(dirFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard nextFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
-        Darwin.close(dirFD)
-        dirFD = nextFD
-      }
-      let fileFD = openat(
-        dirFD,
-        parts.last ?? "",
-        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-      )
-      guard fileFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
-      defer { Darwin.close(fileFD) }
-      let (plistData, actualSHA) = try FirmwareBundlePOSIX.readBoundedFileAndHash(
-        fd: fileFD,
-        relativePath: spi2Entry.relativePath,
-        maxBytes: limits.maxFactoryMetadataFileBytes
-      )
-      guard actualSHA == spi2Entry.sha256 else {
-        throw OfflineFirmwareParserError.bundleDigestChanged
+      let plistData: Data
+      if let preloadedVerifiedSPI2Data {
+        let digest = SHA256.hash(data: preloadedVerifiedSPI2Data)
+          .map { String(format: "%02x", $0) }.joined()
+        guard UInt64(preloadedVerifiedSPI2Data.count) == spi2Entry.sizeBytes,
+          digest == spi2Entry.sha256
+        else {
+          throw OfflineFirmwareParserError.bundleDigestChanged
+        }
+        plistData = preloadedVerifiedSPI2Data
+      } else {
+        var rootStat = stat()
+        guard fstat(pinnedBundleRootFD, &rootStat) == 0 else {
+          throw OfflineFirmwareParserError.bundleDigestChanged
+        }
+        let parts = spi2Entry.relativePath.split(separator: "/").map(String.init)
+        var dirFD = dup(pinnedBundleRootFD)
+        guard dirFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
+        defer { Darwin.close(dirFD) }
+        for comp in parts.dropLast() {
+          let nextFD = openat(dirFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+          guard nextFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
+          var dirStat = stat()
+          guard fstat(nextFD, &dirStat) == 0,
+            (dirStat.st_mode & S_IFMT) == S_IFDIR,
+            dirStat.st_uid == expectedOwner,
+            dirStat.st_dev == rootStat.st_dev,
+            (dirStat.st_mode & 0o7777) == 0o700
+          else {
+            Darwin.close(nextFD)
+            throw OfflineFirmwareParserError.bundleDigestChanged
+          }
+          Darwin.close(dirFD)
+          dirFD = nextFD
+        }
+        let fileFD = openat(
+          dirFD,
+          parts.last ?? "",
+          O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        )
+        guard fileFD >= 0 else { throw OfflineFirmwareParserError.bundleDigestChanged }
+        defer { Darwin.close(fileFD) }
+        var fileStat = stat()
+        guard fstat(fileFD, &fileStat) == 0,
+          (fileStat.st_mode & S_IFMT) == S_IFREG,
+          fileStat.st_nlink == 1,
+          fileStat.st_uid == expectedOwner,
+          fileStat.st_dev == rootStat.st_dev,
+          (fileStat.st_mode & 0o7777) == 0o600
+        else {
+          throw OfflineFirmwareParserError.bundleDigestChanged
+        }
+        let (readData, actualSHA) = try FirmwareBundlePOSIX.readBoundedFileAndHash(
+          fd: fileFD,
+          relativePath: spi2Entry.relativePath,
+          maxBytes: limits.maxFactoryMetadataFileBytes
+        )
+        guard actualSHA == spi2Entry.sha256 else {
+          throw OfflineFirmwareParserError.bundleDigestChanged
+        }
+        plistData = readData
       }
       guard
         let roots = try? PropertyListSerialization.propertyList(from: plistData, format: nil)
@@ -2207,13 +2260,16 @@
       bundle: AcquiredFirmwareBundle,
       outputDirectory: URL
     ) throws -> ParsedFirmwareArtifacts {
-      // 1. Re-validate bundle on disk and verify manifest SHA-256 continuity.
-      let revalidatedBundle = try OfflineFirmwareAdapterSupport.revalidateBundle(
-        bundle,
-        expectedOwner: expectedOwner,
-        limits: limits,
-        pinned25G83RadioPins: pinned25G83RadioPins
-      )
+      // 1. Re-validate bundle on disk and keep pinned rootFD alive across
+      // enforcement so bundleDirectoryURL is never reopened by path.
+      let (revalidatedBundle, bundleRootFD) =
+        try OfflineFirmwareAdapterSupport.revalidateBundleWithPinnedRoot(
+          bundle,
+          expectedOwner: expectedOwner,
+          limits: limits,
+          pinned25G83RadioPins: pinned25G83RadioPins
+        )
+      defer { Darwin.close(bundleRootFD) }
 
       // 2. Validate python executable and module search paths.
       guard pythonExecutableURL.isFileURL,
@@ -2380,6 +2436,7 @@
       try OfflineFirmwareAdapterSupport.enforcePeripheralRequirements(
         bundle: revalidatedBundle,
         snapshot: verifiedContract.paritySnapshot,
+        pinnedBundleRootFD: bundleRootFD,
         expectedOwner: expectedOwner,
         limits: limits
       )

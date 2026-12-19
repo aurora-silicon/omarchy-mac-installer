@@ -639,6 +639,14 @@
   public struct FirmwareAcquisitionManifest: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
     public static let manifestFileName = "acquisition-manifest.json"
+    /// Per-file cap for Recovery Bluetooth firmware inputs, aligned 1:1 with
+    /// Adapter B (`SwiftBoundedFileReader.defaultMaxFileBytes = 64 MiB`) and
+    /// Adapter A (`omarchy_offline_firmware_worker.MAX_BLUETOOTH_FILE_BYTES`).
+    public static let maxBluetoothFileBytes: UInt64 = 64 * 1_024 * 1_024
+    /// Per-file cap for Recovery ASMedia firmware inputs, aligned 1:1 with
+    /// `FirmwareOutputContractVerifier.defaultMaxASMediaBytes` and
+    /// `BootAndRecoveryStager` (`16 MiB`).
+    public static let maxASMediaFileBytes: UInt64 = 16 * 1_024 * 1_024
 
     /// Authoritative Apple 25G83 Neo MT7932 radio file pins derived from
     /// `Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/j700-25G83-ranges.json`
@@ -1028,7 +1036,11 @@
             path: file.relativePath
           )
         }
-        try record(file, expectedCategory: .recoveryInput)
+        try record(
+          file,
+          expectedCategory: .recoveryInput,
+          maxFileBytes: Self.maxBluetoothFileBytes
+        )
       }
       for daemon in recoveryInputs.cameraDaemons {
         guard Self.isAllowlistedCameraDaemonRelativePath(daemon.relativePath) else {
@@ -1073,7 +1085,11 @@
             path: file.relativePath
           )
         }
-        try record(file, expectedCategory: .recoveryInput)
+        try record(
+          file,
+          expectedCategory: .recoveryInput,
+          maxFileBytes: Self.maxASMediaFileBytes
+        )
       }
 
       // 4. ipswInputs
@@ -1155,6 +1171,27 @@
       pinned25G83RadioPins: [String: PinnedRadio25G83Pin] =
         FirmwareAcquisitionManifest.authoritative25G83RadioPins
     ) throws -> AcquiredFirmwareBundle {
+      let (bundle, rootFD) = try validateBundleWithPinnedRoot(
+        at: bundleURL,
+        expectedOwner: expectedOwner,
+        limits: limits,
+        pinned25G83RadioPins: pinned25G83RadioPins
+      )
+      Darwin.close(rootFD)
+      return bundle
+    }
+
+    /// Validates an on-disk firmware acquisition bundle and returns BOTH the
+    /// validated `AcquiredFirmwareBundle` AND the already-opened, validated
+    /// `rootFD` so callers can read bundle entries descriptor-relative with
+    /// zero subsequent path reopens. Caller owns closing `rootFD` on success.
+    static func validateBundleWithPinnedRoot(
+      at bundleURL: URL,
+      expectedOwner: uid_t = geteuid(),
+      limits: FirmwareCaptureLimits = .default,
+      pinned25G83RadioPins: [String: PinnedRadio25G83Pin] =
+        FirmwareAcquisitionManifest.authoritative25G83RadioPins
+    ) throws -> (bundle: AcquiredFirmwareBundle, rootFD: Int32) {
       let canonicalBundleURL = try FirmwareBundlePOSIX.validateNoSymlinkAncestors(
         for: bundleURL,
         leafMustExist: true
@@ -1163,7 +1200,12 @@
         at: canonicalBundleURL,
         expectedOwner: expectedOwner
       )
-      defer { Darwin.close(rootFD) }
+      var transferOwnership = false
+      defer {
+        if !transferOwnership {
+          Darwin.close(rootFD)
+        }
+      }
 
       var rootStat = stat()
       guard fstat(rootFD, &rootStat) == 0 else {
@@ -1453,12 +1495,14 @@
         throw FirmwareAcquisitionManifestError.missingBundleFile(path)
       }
 
-      return AcquiredFirmwareBundle(
+      let validated = AcquiredFirmwareBundle(
         bundleDirectoryURL: canonicalBundleURL,
         manifest: manifest,
         manifestSHA256: manifestSHA,
         totalBytes: observedTotalBytes
       )
+      transferOwnership = true
+      return (validated, rootFD)
     }
 
     // MARK: - Allowlists, Denylists, and Path Validators

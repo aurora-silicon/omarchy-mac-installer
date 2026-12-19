@@ -1642,9 +1642,9 @@ class AtomicResultRollbackTests(unittest.TestCase):
 
         def manifest_with_sizes(rec_size: int, ipsw_size: int, wifi_size: int) -> dict[str, object]:
             m = _base_manifest()
-            m["recovery_inputs"]["bluetooth_files"] = [
+            m["recovery_inputs"]["kernel_files"] = [
                 {
-                    "relative_path": "recovery_inputs/bluetooth/a.bin",
+                    "relative_path": "recovery_inputs/kernel/kernelcache.test",
                     "size_bytes": rec_size,
                     "sha256": sha,
                     "category": "recovery_input",
@@ -1915,6 +1915,180 @@ class RealLockedAsahiFirmwareIntegrationTests(unittest.TestCase):
                 self.assertTrue(mt_bin.startswith(b"HIDF"))
                 mesa_bin = tf.extractfile("apple/mesacal-j700.bin").read()
                 self.assertEqual(mesa_bin, mesa_sealed())
+
+
+class TestCloseFailureAndCeilingAlignment(unittest.TestCase):
+    def test_atomic_write_at_close_failure_does_not_double_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            real_open = os.open
+            real_close = os.close
+            tmp_fd: int | None = None
+            close_counts: dict[int, int] = {}
+
+            def track_open(path, flags, mode=0o777, *, dir_fd=None):
+                nonlocal tmp_fd
+                fd = real_open(path, flags, mode, dir_fd=dir_fd)
+                if isinstance(path, str) and path.startswith(".omarchy-tmp-"):
+                    tmp_fd = fd
+                return fd
+
+            def fail_tmp_close(fd):
+                close_counts[fd] = close_counts.get(fd, 0) + 1
+                real_close(fd)
+                if tmp_fd is not None and fd == tmp_fd:
+                    raise OSError(errno.EIO, "injected close failure")
+
+            try:
+                with (
+                    mock.patch.object(os, "open", side_effect=track_open),
+                    mock.patch.object(os, "close", side_effect=fail_tmp_close),
+                ):
+                    with self.assertRaises(OSError):
+                        worker._atomic_write_at(dir_fd, "target.txt", b"payload", mode=0o600)
+                self.assertIsNotNone(tmp_fd)
+                self.assertEqual(close_counts.get(tmp_fd, 0), 1)
+                self.assertEqual(os.listdir(root), [])
+            finally:
+                real_close(dir_fd)
+
+    def test_open_or_create_private_subdir_close_failure_closes_next_fd_without_double_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            parent_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            real_dup = os.dup
+            real_open = os.open
+            real_close = os.close
+            duped_fd: int | None = None
+            opened_fds: list[int] = []
+            close_counts: dict[int, int] = {}
+
+            def track_dup(fd):
+                nonlocal duped_fd
+                new_fd = real_dup(fd)
+                duped_fd = new_fd
+                return new_fd
+
+            def track_open(path, flags, mode=0o777, *, dir_fd=None):
+                fd = real_open(path, flags, mode, dir_fd=dir_fd)
+                opened_fds.append(fd)
+                return fd
+
+            def fail_first_close(fd):
+                close_counts[fd] = close_counts.get(fd, 0) + 1
+                real_close(fd)
+                if duped_fd is not None and fd == duped_fd:
+                    raise OSError(errno.EIO, "injected parent close failure")
+
+            try:
+                with (
+                    mock.patch.object(os, "dup", side_effect=track_dup),
+                    mock.patch.object(os, "open", side_effect=track_open),
+                    mock.patch.object(os, "close", side_effect=fail_first_close),
+                ):
+                    with self.assertRaises(OSError):
+                        worker._open_or_create_private_subdir(parent_fd, "a", "b")
+                self.assertIsNotNone(duped_fd)
+                self.assertEqual(close_counts.get(duped_fd, 0), 1)
+                self.assertEqual(len(opened_fds), 1)
+                # next_fd must be closed exactly once on unwind (no leak, no double-close).
+                self.assertEqual(close_counts.get(opened_fds[0], 0), 1)
+            finally:
+                real_close(parent_fd)
+
+    def test_stage_vendorfw_close_failure_still_closes_stage_asahi_fd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            bundle = root / "bundle"
+            output = root / "output"
+            for d in (bundle, output):
+                d.mkdir(mode=0o700)
+                os.chmod(d, 0o700)
+
+            m = _base_manifest()
+            m["recovery_inputs"]["bluetooth_files"] = [
+                _write_bundle_file(
+                    bundle,
+                    "recovery_inputs/bluetooth/bcm4387c2_PCIE_j314s_USI.bin",
+                    b"bt-bin",
+                    "recovery_input",
+                )
+            ]
+            _write_manifest(bundle, m)
+
+            real_open_sub = worker._open_or_create_private_subdir
+            real_close = os.close
+            vendor_stage_fd: int | None = None
+            asahi_stage_fd: int | None = None
+            vendor_closes_after_stage = 0
+            asahi_closes_after_stage = 0
+
+            def track_subdir(parent_fd, *components):
+                nonlocal vendor_stage_fd, asahi_stage_fd
+                fd = real_open_sub(parent_fd, *components)
+                if components == ("vendorfw",):
+                    vendor_stage_fd = fd
+                elif components == ("asahi",):
+                    asahi_stage_fd = fd
+                return fd
+
+            def fail_vendor_close(fd):
+                nonlocal vendor_stage_fd, asahi_stage_fd, vendor_closes_after_stage, asahi_closes_after_stage
+                real_close(fd)
+                if vendor_stage_fd is not None and asahi_stage_fd is not None and fd == vendor_stage_fd:
+                    vendor_closes_after_stage += 1
+                    vendor_stage_fd = None
+                    raise OSError(errno.EIO, "injected stage_vendorfw_fd close failure")
+                if asahi_stage_fd is not None and fd == asahi_stage_fd:
+                    asahi_closes_after_stage += 1
+                    asahi_stage_fd = None
+
+            fw = _make_reference_firmware_modules()
+            with (
+                mock.patch.object(worker, "_open_or_create_private_subdir", side_effect=track_subdir),
+                mock.patch.object(os, "close", side_effect=fail_vendor_close),
+            ):
+                with self.assertRaises(OSError):
+                    worker.execute_offline_parse(bundle, output, firmware_modules=fw)
+            self.assertEqual(vendor_closes_after_stage, 1)
+            self.assertEqual(asahi_closes_after_stage, 1)
+            self.assertEqual(os.listdir(output), [])
+
+    def test_consumer_aligned_input_and_output_size_ceilings(self):
+        self.assertEqual(worker.MAX_BLUETOOTH_FILE_BYTES, 64 << 20)
+        self.assertEqual(worker.MAX_ASMEDIA_FILE_BYTES, 16 << 20)
+        self.assertEqual(worker.MAX_VENDOR_ARCHIVE_BYTES, 256 << 20)
+        self.assertEqual(worker.MAX_MANIFEST_TXT_BYTES, 1 << 20)
+        self.assertEqual(worker.MAX_ASMEDIA_OUTPUT_BYTES, 16 << 20)
+        self.assertEqual(worker.MAX_FALLBACK_ARCHIVE_BYTES, 512 << 20)
+
+        m = _base_manifest()
+        m["recovery_inputs"]["bluetooth_files"] = [
+            {
+                "relative_path": "recovery_inputs/bluetooth/bcm4387c2_PCIE_j314s_USI.bin",
+                "size_bytes": (64 << 20) + 1,
+                "sha256": "a" * 64,
+                "category": "recovery_input",
+            }
+        ]
+        with self.assertRaises(worker.InvalidBundleError):
+            worker.parse_manifest_json(m)
+
+        m2 = _base_manifest()
+        m2["recovery_inputs"]["asmedia_files"] = [
+            {
+                "relative_path": "recovery_inputs/asmedia/asm2214a-apple.bin",
+                "size_bytes": (16 << 20) + 1,
+                "sha256": "b" * 64,
+                "category": "recovery_input",
+            }
+        ]
+        with self.assertRaises(worker.InvalidBundleError):
+            worker.parse_manifest_json(m2)
 
 
 if __name__ == "__main__":

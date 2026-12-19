@@ -38,13 +38,17 @@
       bundle: AcquiredFirmwareBundle,
       outputDirectory: URL
     ) throws -> ParsedFirmwareArtifacts {
-      // 1. Re-validate bundle on disk and verify manifest SHA-256 continuity.
-      let revalidatedBundle = try OfflineFirmwareAdapterSupport.revalidateBundle(
-        bundle,
-        expectedOwner: expectedOwner,
-        limits: limits,
-        pinned25G83RadioPins: pinned25G83RadioPins
-      )
+      // 1. Re-validate bundle on disk and retain the single validated rootFD
+      // across both verified file loading and post-parse peripheral checks so
+      // bundleDirectoryURL is never reopened by path.
+      let (revalidatedBundle, bundleRootFD) =
+        try OfflineFirmwareAdapterSupport.revalidateBundleWithPinnedRoot(
+          bundle,
+          expectedOwner: expectedOwner,
+          limits: limits,
+          pinned25G83RadioPins: pinned25G83RadioPins
+        )
+      defer { Darwin.close(bundleRootFD) }
 
       // 2. Validate outputDirectory is an existing, empty, private 0700 directory
       // disjoint from bundleDirectoryURL.
@@ -56,10 +60,10 @@
         )
       defer { Darwin.close(outputFD) }
 
-      // 3. Read all manifest-declared bundle files once via pinned O_NOFOLLOW FDs,
+      // 3. Read all manifest-declared bundle files once via the pinned rootFD,
       // re-checking regular/single-link/owner/device/0600 metadata and exact SHA-256
       // digests to eliminate any post-validation TOCTOU window.
-      let verifiedFiles = try readVerifiedBundleFiles(revalidatedBundle)
+      let verifiedFiles = try readVerifiedBundleFiles(revalidatedBundle, rootFD: bundleRootFD)
 
       // 4. Create isolated 0700 sibling scratch directory alongside outputDirectory
       // so atomic publish stays on the same volume and cleanup runs unconditionally.
@@ -122,10 +126,16 @@
         throw OfflineFirmwareParserError.outputContractViolation(error)
       }
 
-      // 8. Enforce shared required-vs-optional peripheral contract.
+      // 8. Enforce shared required-vs-optional peripheral contract using our
+      // already-pinned bundleRootFD and preloaded verified arm-io/spi2 snapshot.
+      let preloadedSPI2 = revalidatedBundle.manifest.ioregSnapshots.armIOSPI2Plist.flatMap {
+        verifiedFiles[$0.relativePath]
+      }
       try OfflineFirmwareAdapterSupport.enforcePeripheralRequirements(
         bundle: revalidatedBundle,
         snapshot: verifiedContract.paritySnapshot,
+        pinnedBundleRootFD: bundleRootFD,
+        preloadedVerifiedSPI2Data: preloadedSPI2,
         expectedOwner: expectedOwner,
         limits: limits
       )
@@ -848,6 +858,9 @@
           (name, SwiftFirmwareFile(name: name, data: combined[name]!))
         }
         try addSortedToBuilder(&builder, files: sortedEntries)
+        // Infrastructure/staging setup errors (`OfflineFirmwareParserError`) always
+        // fail closed even when Neo radio is optional; only parser/missing-input errors
+        // downgrade to an optional warning.
       } catch let error as OfflineFirmwareParserError {
         throw error
       } catch {
@@ -929,6 +942,9 @@
           name: SwiftMesaFirmwareParser.firmwareName,
           file: SwiftFirmwareFile(name: SwiftMesaFirmwareParser.firmwareName, data: sealed)
         )
+        // Infrastructure/staging setup errors (`OfflineFirmwareParserError`) always
+        // fail closed even when Neo radio is optional; only parser/missing-input errors
+        // downgrade to an optional warning.
       } catch let error as OfflineFirmwareParserError {
         throw error
       } catch {
@@ -1062,19 +1078,9 @@
     }
 
     private func readVerifiedBundleFiles(
-      _ bundle: AcquiredFirmwareBundle
+      _ bundle: AcquiredFirmwareBundle,
+      rootFD: Int32
     ) throws -> [String: Data] {
-      let rootFD: Int32
-      do {
-        rootFD = try FirmwareBundlePOSIX.openValidatedPrivateDirectory(
-          at: bundle.bundleDirectoryURL,
-          expectedOwner: expectedOwner
-        )
-      } catch {
-        throw OfflineFirmwareParserError.bundleDigestChanged
-      }
-      defer { Darwin.close(rootFD) }
-
       var rootStat = stat()
       guard fstat(rootFD, &rootStat) == 0 else {
         throw OfflineFirmwareParserError.bundleDigestChanged
@@ -1253,6 +1259,9 @@
           let step = Darwin.write(fd, base.advanced(by: written), rawBuffer.count - written)
           if step < 0 {
             if errno == EINTR { continue }
+            throw failure
+          }
+          if step == 0 {
             throw failure
           }
           written += step

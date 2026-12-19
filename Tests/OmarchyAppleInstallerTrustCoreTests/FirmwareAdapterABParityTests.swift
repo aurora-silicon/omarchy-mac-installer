@@ -698,15 +698,29 @@
         XCTAssertEqual(error as? OfflineFirmwareParserError, .bundleDigestChanged)
       }
 
-      // 4. Required Neo radio missing -> fails closed, leaves outputDirectory empty & zero scratch dirs.
-      let reqOut = try makePrivateDir("ab-sec-req-fail")
-      XCTAssertThrowsError(try adapterB.parse(bundle: bundle, outputDirectory: reqOut)) { error in
+      // 4. Required Neo radio missing -> BOTH Adapter A and Adapter B fail closed
+      // with identical error code and leave outputDirectory completely empty!
+      let engine28Dir = try requireEngine28PythonDir()
+      let adapterA = makeAdapterA(engine28Dir: engine28Dir)
+      let reqOutA = try makePrivateDir("ab-sec-req-fail-a")
+      XCTAssertThrowsError(try adapterA.parse(bundle: bundle, outputDirectory: reqOutA)) { error in
+        guard case .workerFailed(let code, _, let status) = error as? OfflineFirmwareParserError
+        else {
+          return XCTFail("expected workerFailed, got \(error)")
+        }
+        XCTAssertEqual(code, "neo_radio_firmware_failed")
+        XCTAssertEqual(status, 1)
+      }
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: reqOutA.path), [])
+
+      let reqOutB = try makePrivateDir("ab-sec-req-fail-b")
+      XCTAssertThrowsError(try adapterB.parse(bundle: bundle, outputDirectory: reqOutB)) { error in
         guard case .nativeParserFailed(let code, _) = error as? OfflineFirmwareParserError else {
           return XCTFail("expected nativeParserFailed, got \(error)")
         }
         XCTAssertEqual(code, "neo_radio_firmware_failed")
       }
-      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: reqOut.path), [])
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: reqOutB.path), [])
 
       // 5. Post-acquisition file tamper rejected during bundle validation.
       let camURL = bundle.bundleDirectoryURL.appendingPathComponent(
@@ -725,6 +739,866 @@
       }
       XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tamperOut.path), [])
       try assertZeroLeftoverScratchDirectories(in: tempRoot)
+    }
+
+    // MARK: - 5. M2 (j493ap) Touch Bar + Trackpad: Adapter A vs Adapter B Exact Parity
+
+    func testAdapterAVsAdapterBExactParityOnM2WithTouchBarAndTrackpad() throws {
+      let engine28Dir = try requireEngine28PythonDir()
+      let stagingParent = try makePrivateDir("ab-m2-acq")
+      let outA = try makePrivateDir("ab-m2-out-a")
+      let outB = try makePrivateDir("ab-m2-out-b")
+
+      let reader = ParityMockLiveFirmwareReader()
+      reader.recoveryInputs = LiveRecoveryInputTree(
+        wifiFiles: [
+          LiveCapturedFileSource(
+            relativePath: "C-4387__s-C2/j493.trx",
+            data: Data("m2-j493-wifi-trx".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "C-4387__s-C2/j493.clmb",
+            data: Data("m2-j493-wifi-clmb".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "C-4387__s-C2/P-j493_M-SPPR.txt",
+            data: Data("ccode=US\nboardrev=0x1200\n".utf8)
+          ),
+        ],
+        bluetoothFiles: [
+          LiveCapturedFileSource(
+            relativePath: "bcm4387c2_PCIE_j493_AMKOR.bin",
+            data: Data("m2-j493-bt-bin".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "bcm4387c2_PCIE_j493_AMKOR.ptb",
+            data: Data("m2-j493-bt-ptb".utf8)
+          ),
+        ],
+        cameraDaemons: [
+          LiveCapturedFileSource(
+            relativePath: "usr/sbin/appleh13camerad",
+            data: makeISPBlob(magic: 0x1921_0106, size: 0xAD40, fill: 0x31)
+              + makeISPBlob(magic: 0x1922_0201, size: 0xAD40, fill: 0x32)
+          )
+        ]
+      )
+      reader.ipswInputs = LiveIPSWInputTree(
+        fudFirmwareFiles: [
+          LiveCapturedFileSource(
+            relativePath: "j493/Multitouch.im4p",
+            data: makeMultiDeviceMTFWIM4P(deviceKeys: ["C1FD0,0", "C1FB0,0"])
+          )
+        ],
+        kernelcache: LiveCapturedFileSource(
+          relativePath: "kernelcache.release.mac14",
+          data: makeSyntheticKernelcache(asmediaPayload: Data(repeating: 0x72, count: 0x18000))
+        )
+      )
+      reader.ioregSnapshots[.wlan] = try makePlist([
+        [
+          "IORegistryEntryName": "wlan",
+          "compatible": Data("wlan-pcie,bcm4387\0".utf8),
+          "vendor-id": Data([0xE4, 0x14, 0x00, 0x00]),
+          "module-instance": Data("j493\0".utf8),
+        ]
+      ])
+      reader.ioregSnapshots[.als] = try makePlist([
+        [
+          "IORegistryEntryName": "als",
+          "IORegistryEntryChildren": [
+            [
+              "IORegistryEntryChildren": [
+                ["IORegistryEntryChildren": [["CalibrationData": Data("ALS_CAL_M2_J493".utf8)]]]
+              ]
+            ]
+          ],
+        ]
+      ])
+
+      let host = FirmwareHostMetadata(
+        deviceClass: "j493ap",
+        deviceIdentifier: "apple,j493",
+        chipID: "0x8112",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [.wifi, .bluetooth, .camera, .multitouch, .asmedia, .als]
+      )
+      let bundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: host),
+        reader: reader,
+        stagingParentDirectory: stagingParent
+      )
+
+      let resultA = try makeAdapterA(engine28Dir: engine28Dir).parse(
+        bundle: bundle, outputDirectory: outA
+      )
+      let resultB = try SwiftOfflineFirmwareParserAdapter().parse(
+        bundle: bundle, outputDirectory: outB
+      )
+
+      let parity = try FirmwareOutputParityReport.compare(
+        baselineOutputDirectory: outA,
+        baselineLabel: "adapter-a-m2",
+        candidateOutputDirectory: outB,
+        candidateLabel: "adapter-b-m2"
+      )
+      XCTAssertTrue(parity.isExactMatch, "M2 Adapter A vs B diffs: \(parity.differences)")
+      XCTAssertEqual(resultA.manifestTxt.sha256, resultB.manifestTxt.sha256)
+      XCTAssertEqual(resultA.firmwareCPIO.sha256, resultB.firmwareCPIO.sha256)
+      XCTAssertNotNil(resultB.paritySnapshot.manifestEntries["apple/tpmtfw-j493.bin"])
+      XCTAssertNotNil(resultB.paritySnapshot.manifestEntries["apple/dfrmtfw-j493.bin"])
+      try assertZeroLeftoverScratchDirectories(in: tempRoot)
+    }
+
+    // MARK: - 6. M3 (j613ap): Adapter A vs Adapter B Exact Parity
+
+    func testAdapterAVsAdapterBExactParityOnM3WithDecoupledISPAndKernelASMedia() throws {
+      let engine28Dir = try requireEngine28PythonDir()
+      let stagingParent = try makePrivateDir("ab-m3-acq")
+      let outA = try makePrivateDir("ab-m3-out-a")
+      let outB = try makePrivateDir("ab-m3-out-b")
+
+      let reader = ParityMockLiveFirmwareReader()
+      reader.recoveryInputs = LiveRecoveryInputTree(
+        wifiFiles: [
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/j613.trx",
+            data: Data("m3-j613-wifi-trx".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/j613.clmb",
+            data: Data("m3-j613-wifi-clmb".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/P-j613_M-SPPR.txt",
+            data: Data("ccode=AU\r\nboardrev=0x1300\r\n".utf8)
+          ),
+        ],
+        bluetoothFiles: [
+          LiveCapturedFileSource(
+            relativePath: "bcm4388c2_PCIE_j613_MUR.bin",
+            data: Data("m3-j613-bt-bin".utf8)
+          ),
+          LiveCapturedFileSource(
+            relativePath: "bcm4388c2_PCIE_j613_MUR.ptb",
+            data: Data("m3-j613-bt-ptb".utf8)
+          ),
+        ],
+        cameraDaemons: [
+          LiveCapturedFileSource(
+            relativePath: "usr/libexec/appleh16camerad",
+            data: makeISPBlob(magic: 0x1921_0106, size: 0xAD40, fill: 0x51)
+              + makeISPBlob(magic: 0x1925_0306, size: 0xCBC0, fill: 0x55)
+          )
+        ]
+      )
+      reader.ipswInputs = LiveIPSWInputTree(
+        fudFirmwareFiles: [
+          LiveCapturedFileSource(
+            relativePath: "j613/Multitouch.im4p",
+            data: makeTrackpadMTFWIM4P(deviceKey: "C1FD0,0")
+          )
+        ],
+        kernelcache: LiveCapturedFileSource(
+          relativePath: "kernelcache.release.mac15",
+          data: makeSyntheticKernelcache(asmediaPayload: Data(repeating: 0x83, count: 0x18000))
+        )
+      )
+      reader.ioregSnapshots[.wlan] = try makePlist([
+        [
+          "IORegistryEntryName": "wlan",
+          "compatible": Data("wlan-pcie,bcm4388\0".utf8),
+          "vendor-id": Data([0xE4, 0x14, 0x00, 0x00]),
+          "module-instance": Data("j613\0".utf8),
+        ]
+      ])
+      reader.ioregSnapshots[.als] = try makePlist([
+        [
+          "IORegistryEntryName": "als",
+          "IORegistryEntryChildren": [
+            [
+              "IORegistryEntryChildren": [
+                ["IORegistryEntryChildren": [["CalibrationData": Data("ALS_CAL_M3_J613".utf8)]]]
+              ]
+            ]
+          ],
+        ]
+      ])
+      reader.factoryEntries = [
+        LiveFactoryEntryDescriptor(name: "HmCA0003", sizeBytes: 12)
+      ]
+      reader.factoryBlobs = [
+        "HmCA0003": Data("HMCA_M3_J613".utf8)
+      ]
+
+      let host = FirmwareHostMetadata(
+        deviceClass: "j613ap",
+        deviceIdentifier: "apple,j613",
+        chipID: "0x8122",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [.wifi, .bluetooth, .camera, .multitouch, .asmedia, .als]
+      )
+      let bundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: host),
+        reader: reader,
+        stagingParentDirectory: stagingParent
+      )
+
+      let resultA = try makeAdapterA(engine28Dir: engine28Dir).parse(
+        bundle: bundle, outputDirectory: outA
+      )
+      let resultB = try SwiftOfflineFirmwareParserAdapter().parse(
+        bundle: bundle, outputDirectory: outB
+      )
+
+      let parity = try FirmwareOutputParityReport.compare(
+        baselineOutputDirectory: outA,
+        baselineLabel: "adapter-a-m3",
+        candidateOutputDirectory: outB,
+        candidateLabel: "adapter-b-m3"
+      )
+      XCTAssertTrue(parity.isExactMatch, "M3 Adapter A vs B diffs: \(parity.differences)")
+      XCTAssertEqual(resultA.manifestTxt.sha256, resultB.manifestTxt.sha256)
+      XCTAssertEqual(resultA.firmwareCPIO.sha256, resultB.firmwareCPIO.sha256)
+      XCTAssertNotNil(resultB.paritySnapshot.manifestEntries["apple/isp_1925_03XX.dat"])
+      XCTAssertNotNil(resultB.paritySnapshot.manifestEntries["apple/HmCA0003"])
+      try assertZeroLeftoverScratchDirectories(in: tempRoot)
+    }
+
+    // MARK: - 7. MacBook Neo (j700ap): Full MT7932 + J7RP Policy + Mesa FSC2 Adapter A vs B Parity
+
+    func testAdapterAVsAdapterBExactParityOnMacBookNeoWithFullMT7932AndJ7RPPolicy() throws {
+      let engine28Dir = try requireEngine28PythonDir()
+      let stagingParent = try makePrivateDir("ab-neo-full-acq")
+      let outA = try makePrivateDir("ab-neo-full-out-a")
+      let outB = try makePrivateDir("ab-neo-full-out-b")
+
+      let policyTables = makeSyntheticPolicyTables()
+      let wifiPatch = Data("neo-wifi-patch-blob".utf8)
+      let wifiRAM = Data("neo-wifi-ram-blob".utf8)
+      let pprData = Data("BLOB".utf8) + Data(repeating: 0x11, count: 408)
+      let cfgData = Data(makeSyntheticIzubaConfig().utf8)
+      let btBlob =
+        Data(repeating: 0x01, count: 64) + Data(count: 16) + SwiftMT7932FirmwareParser.btTrailer
+        + Data(count: 8)
+      let ptxData = makeSyntheticPTX()
+
+      let syntheticRadioFiles: [(String, Data)] = [
+        ("sunrise/\(SwiftMT7932FirmwareParser.wifiPatch)", wifiPatch),
+        ("sunrise/\(SwiftMT7932FirmwareParser.wifiRAM)", wifiRAM),
+        ("sunrise/IZUBA_PPR_MT7932.bin", pprData),
+        ("sunrise/IZUBA_wifi.cfg", cfgData),
+        (
+          "sunrise/\(SwiftMT7932PolicyCompiler.dbName)",
+          policyTables[SwiftMT7932PolicyCompiler.dbName]!
+        ),
+        (
+          "sunrise/\(SwiftMT7932PolicyCompiler.powerName)",
+          policyTables[SwiftMT7932PolicyCompiler.powerName]!
+        ),
+        (
+          "sunrise/\(SwiftMT7932PolicyCompiler.sarName)",
+          policyTables[SwiftMT7932PolicyCompiler.sarName]!
+        ),
+        (
+          "sunrise/\(SwiftMT7932PolicyCompiler.commonName)",
+          policyTables[SwiftMT7932PolicyCompiler.commonName]!
+        ),
+        (
+          "sunrise/\(SwiftMT7932PolicyCompiler.sdbName)",
+          policyTables[SwiftMT7932PolicyCompiler.sdbName]!
+        ),
+        ("bluetooth/\(SwiftMT7932FirmwareParser.btFirmware[0])", btBlob),
+        ("bluetooth/\(SwiftMT7932FirmwareParser.btFirmware[1])", btBlob),
+        ("bluetooth/\(SwiftMT7932FirmwareParser.btPTX)", ptxData),
+      ]
+      let synthetic25G83Pins: [String: PinnedRadio25G83Pin] = Dictionary(
+        uniqueKeysWithValues: syntheticRadioFiles.map { subpath, data in
+          (
+            subpath,
+            PinnedRadio25G83Pin(
+              relativeSubpath: subpath,
+              sizeBytes: UInt64(data.count),
+              sha256: sha256Hex(data)
+            )
+          )
+        }
+      )
+
+      // Derive deterministic synthetic policy pins enforced identically in BOTH Adapter A & Adapter B.
+      let derivedPolicies = try SwiftMT7932PolicyCompiler.derive(
+        tables: policyTables,
+        pins: nil,
+        inputPins: nil,
+        inventoryPin: nil
+      )
+      let policyInputPins = Dictionary(
+        uniqueKeysWithValues: policyTables.map { ($0.key, sha256Hex($0.value)) }
+      )
+      let policyOutputPins: [String: String] = [
+        "mediatek/mt7932/policy/world-XZ.bin": sha256Hex(
+          derivedPolicies["mediatek/mt7932/policy/world-XZ.bin"]!
+        ),
+        "mediatek/mt7932/policy/US.bin": sha256Hex(
+          derivedPolicies["mediatek/mt7932/policy/US.bin"]!
+        ),
+        "mediatek/mt7932/policy/CA.bin": sha256Hex(
+          derivedPolicies["mediatek/mt7932/policy/CA.bin"]!
+        ),
+      ]
+      let policyInventoryPin = SwiftMT7932PolicyCompiler.inventoryDigest(derivedPolicies)
+      let syntheticPolicyPins = SwiftMT7932PolicyPinConfiguration(
+        inputPins: policyInputPins,
+        outputPins: policyOutputPins,
+        inventoryPin: policyInventoryPin
+      )
+
+      let fsc2 = makeSyntheticFSC2IMG4()
+      let seal = makeSyntheticSeal()
+      let trust = Data("TRUST_OBJECT_PAYLOAD_NEO_FULL_MT7932".utf8)
+      let trustSHA = sha256Hex(trust)
+      let bwc2 = try makeSyntheticBWC2(fields: [
+        ("OCA2", makeSyntheticOCA2()),
+        ("WCAL", Data("BLOB".utf8) + Data(repeating: 0x22, count: 32)),
+        ("BCAL", Data(repeating: 0x33, count: 64)),
+      ])
+
+      let reader = ParityMockLiveFirmwareReader()
+      reader.iscPartitionBytes =
+        Data(repeating: 0x00, count: 64) + fsc2 + Data(repeating: 0xFF, count: 64)
+      reader.factoryEntries = [
+        LiveFactoryEntryDescriptor(name: "seal-0001", sizeBytes: UInt64(seal.count)),
+        LiveFactoryEntryDescriptor(
+          name: "trustobject-\(trustSHA)", sizeBytes: UInt64(trust.count)
+        ),
+        LiveFactoryEntryDescriptor(name: "trustobject-current", sizeBytes: UInt64(trust.count)),
+        LiveFactoryEntryDescriptor(name: "BWC2-0000", sizeBytes: UInt64(bwc2.count)),
+        LiveFactoryEntryDescriptor(name: "MSRk-0000", sizeBytes: 16),
+      ]
+      reader.factoryBlobs = [
+        "seal-0001": seal,
+        "trustobject-\(trustSHA)": trust,
+        "trustobject-current": trust,
+        "BWC2-0000": bwc2,
+        "MSRk-0000": Data("TOPSECRET_MSRK!!".utf8),
+      ]
+      reader.recoveryInputs = LiveRecoveryInputTree(
+        cameraDaemons: [
+          LiveCapturedFileSource(
+            relativePath: "usr/libexec/appleh16camerad",
+            data: makeISPBlob(magic: 0x1921_0106, size: 0xAD40, fill: 0x21)
+              + makeISPBlob(magic: 0x1922_0201, size: 0xAD40, fill: 0x22)
+              + makeISPBlob(magic: 0x1925_0306, size: 0xCBC0, fill: 0x25)
+          )
+        ]
+      )
+      reader.ipswInputs = LiveIPSWInputTree(
+        fudFirmwareFiles: [
+          LiveCapturedFileSource(
+            relativePath: "j700/Multitouch.im4p",
+            data: makeTrackpadMTFWIM4P(deviceKey: "C1FE0,0")
+          )
+        ],
+        pinnedRadio25G83Files: syntheticRadioFiles.map { subpath, data in
+          LiveCapturedFileSource(relativePath: subpath, data: data)
+        }
+      )
+      reader.ioregSnapshots[.chosen] = try makePlist([
+        ["mac-address-bluetooth0": Data([0x11, 0x22, 0x33, 0x44, 0x55, 0x66])]
+      ])
+      reader.ioregSnapshots[.exbrightLSCI] = try makePlist([
+        ["IORegistryEntryName": "exbright", "LSCI": makeLSCIBlob()]
+      ])
+      reader.ioregSnapshots[.armIOSPI2] = try makePlist([
+        [
+          "IORegistryEntryName": "arm-io",
+          "IORegistryEntryChildren": [["IORegistryEntryName": "spi2@385108000"]],
+        ]
+      ])
+
+      let host = FirmwareHostMetadata(
+        deviceClass: "j700ap",
+        deviceIdentifier: "apple,j700",
+        chipID: "0x8140",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [.radio, .touchID]
+      )
+      let acquisition = PrivilegedFirmwareAcquisition(pinned25G83RadioPins: synthetic25G83Pins)
+      let bundle = try acquisition.acquire(
+        request: FirmwareAcquisitionRequest.standard(for: host),
+        reader: reader,
+        stagingParentDirectory: stagingParent
+      )
+
+      // Test-only shim invoking the REAL Engine/overlay/src/omarchy_offline_firmware_worker.py
+      // + omarchy_mt7932.py + omarchy_mt7932_policy.py + locked .28 asahi_firmware with the
+      // synthetic test pins bound in-process (zero production pin weakening).
+      let shimDir = try writeSyntheticPinnedWorkerShim(
+        radioPins: synthetic25G83Pins,
+        policyInputPins: policyInputPins,
+        policyOutputPins: policyOutputPins,
+        policyInventoryPin: policyInventoryPin
+      )
+      let overlaySrc = repoRootURL().appendingPathComponent("Engine/overlay/src", isDirectory: true)
+      let adapterA = PythonOfflineFirmwareParserAdapter(
+        pythonExecutableURL: findPython3URL(),
+        workerModuleSearchPaths: [shimDir, overlaySrc, engine28Dir],
+        timeout: 30,
+        pinned25G83RadioPins: synthetic25G83Pins
+      )
+      let adapterB = SwiftOfflineFirmwareParserAdapter(
+        pinned25G83RadioPins: synthetic25G83Pins,
+        policyPinConfiguration: syntheticPolicyPins
+      )
+
+      let resultA = try adapterA.parse(bundle: bundle, outputDirectory: outA)
+      let resultB = try adapterB.parse(bundle: bundle, outputDirectory: outB)
+
+      let parity = try FirmwareOutputParityReport.compare(
+        baselineOutputDirectory: outA,
+        baselineLabel: "adapter-a-neo-full",
+        candidateOutputDirectory: outB,
+        candidateLabel: "adapter-b-neo-full"
+      )
+      XCTAssertTrue(parity.isExactMatch, "Neo full MT7932/J7RP diffs: \(parity.differences)")
+      XCTAssertEqual(resultA.manifestTxt.sha256, resultB.manifestTxt.sha256)
+      XCTAssertEqual(resultA.firmwareCPIO.sha256, resultB.firmwareCPIO.sha256)
+      XCTAssertEqual(resultA.warnings, [])
+      XCTAssertEqual(resultB.warnings, [])
+      XCTAssertNotNil(resultB.paritySnapshot.manifestEntries["mediatek/mt7932/policy/world-XZ.bin"])
+      XCTAssertNotNil(resultB.paritySnapshot.manifestEntries["mediatek/mt7932/policy/US.bin"])
+      XCTAssertNotNil(resultB.paritySnapshot.manifestEntries["mediatek/j700-mt7932-bdaddr.bin"])
+      XCTAssertNotNil(resultB.paritySnapshot.manifestEntries["mediatek/j700-mt7932-btcal.bin"])
+      XCTAssertNotNil(resultB.paritySnapshot.manifestEntries["apple/mesacal-j700.bin"])
+      XCTAssertFalse(reader.openedFactoryNames.contains("MSRk-0000"))
+      try assertZeroLeftoverScratchDirectories(in: tempRoot)
+    }
+
+    // MARK: - 8. Consumer-Aligned Verifier & Manifest Ceiling Tests (B3)
+
+    func testOutputVerifierAndManifestEnforceConsumerAlignedArtifactCeilings() throws {
+      XCTAssertEqual(
+        FirmwareOutputContractVerifier.defaultMaxVendorArchiveBytes, 256 * 1_024 * 1_024)
+      XCTAssertEqual(FirmwareOutputContractVerifier.defaultMaxManifestTxtBytes, 1 * 1_024 * 1_024)
+      XCTAssertEqual(FirmwareOutputContractVerifier.defaultMaxASMediaBytes, 16 * 1_024 * 1_024)
+      XCTAssertEqual(
+        FirmwareOutputContractVerifier.defaultMaxFallbackArchiveBytes, 512 * 1_024 * 1_024
+      )
+      XCTAssertEqual(FirmwareAcquisitionManifest.maxBluetoothFileBytes, 64 * 1_024 * 1_024)
+      XCTAssertEqual(FirmwareAcquisitionManifest.maxASMediaFileBytes, 16 * 1_024 * 1_024)
+
+      let host = FirmwareHostMetadata(
+        deviceClass: "j314sap",
+        deviceIdentifier: "apple,j314s",
+        chipID: "0x6000",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0"
+      )
+
+      // Bluetooth file > 64 MiB rejected identically to SwiftBluetoothFirmwareParser ceiling.
+      let oversizedBT = FirmwareAcquisitionManifest(
+        host: host,
+        recoveryInputs: RecoveryInputsCaptureSection(
+          bluetoothFiles: [
+            FirmwareCapturedFile(
+              relativePath: "recovery_inputs/bluetooth/bcm4387c2_PCIE_j314s_USI.bin",
+              sizeBytes: FirmwareAcquisitionManifest.maxBluetoothFileBytes + 1,
+              sha256: String(repeating: "a", count: 64),
+              category: .recoveryInput
+            )
+          ]
+        )
+      )
+      XCTAssertThrowsError(try oversizedBT.validateStructure()) { error in
+        guard
+          case .categoryByteLimitExceeded(
+            category: .recoveryInput,
+            bytes: FirmwareAcquisitionManifest.maxBluetoothFileBytes + 1,
+            limit: FirmwareAcquisitionManifest.maxBluetoothFileBytes
+          ) = error as? FirmwareAcquisitionManifestError
+        else {
+          return XCTFail("expected 64 MiB Bluetooth ceiling rejection, got \(error)")
+        }
+      }
+
+      // ASMedia recovery file > 16 MiB rejected identically to BootAndRecoveryStager ceiling.
+      let oversizedASMedia = FirmwareAcquisitionManifest(
+        host: host,
+        recoveryInputs: RecoveryInputsCaptureSection(
+          asmediaFiles: [
+            FirmwareCapturedFile(
+              relativePath: "recovery_inputs/asmedia/asm2214a-apple.bin",
+              sizeBytes: FirmwareAcquisitionManifest.maxASMediaFileBytes + 1,
+              sha256: String(repeating: "b", count: 64),
+              category: .recoveryInput
+            )
+          ]
+        )
+      )
+      XCTAssertThrowsError(try oversizedASMedia.validateStructure()) { error in
+        guard
+          case .categoryByteLimitExceeded(
+            category: .recoveryInput,
+            bytes: FirmwareAcquisitionManifest.maxASMediaFileBytes + 1,
+            limit: FirmwareAcquisitionManifest.maxASMediaFileBytes
+          ) = error as? FirmwareAcquisitionManifestError
+        else {
+          return XCTFail("expected 16 MiB ASMedia ceiling rejection, got \(error)")
+        }
+      }
+
+      // FirmwareOutputContractVerifier rejects manifest.txt > 1 MiB (matching BootAndRecoveryStager).
+      let outDir = try makePrivateDir("ab-ceil-manifest")
+      let vendorDir = outDir.appendingPathComponent("vendorfw", isDirectory: true)
+      let asahiDir = outDir.appendingPathComponent("asahi", isDirectory: true)
+      for dir in [vendorDir, asahiDir] {
+        try FileManager.default.createDirectory(
+          at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        _ = chmod(dir.path, 0o700)
+      }
+      var builder = SwiftFirmwareArchiveBuilder()
+      try builder.addFile(
+        name: "apple/dummy.bin",
+        file: SwiftFirmwareFile(name: "apple/dummy.bin", data: Data("ok".utf8))
+      )
+      let artifacts = try builder.buildVendorArtifacts()
+      let fallbackGz = try SwiftFirmwareArchiveBuilder.buildFallbackArchive(entries: [
+        SwiftFallbackArchiveEntry(path: "apple/dummy.bin", data: Data("ok".utf8), mode: 0o644)
+      ])
+      let oversizedManifest = Data(
+        repeating: UInt8(ascii: "a"),
+        count: Int(FirmwareOutputContractVerifier.defaultMaxManifestTxtBytes) + 1
+      )
+      for (url, data) in [
+        (vendorDir.appendingPathComponent("firmware.tar"), artifacts.firmwareTar),
+        (vendorDir.appendingPathComponent("firmware.cpio"), artifacts.firmwareCpio),
+        (vendorDir.appendingPathComponent("manifest.txt"), oversizedManifest),
+        (asahiDir.appendingPathComponent("all_firmware.tar.gz"), fallbackGz),
+      ] {
+        try data.write(to: url)
+        _ = chmod(url.path, 0o600)
+      }
+      XCTAssertThrowsError(try FirmwareOutputContractVerifier.verify(outputDirectory: outDir)) {
+        error in
+        XCTAssertEqual(
+          error as? FirmwareOutputContractError,
+          .invalidArtifactFile("vendorfw/manifest.txt")
+        )
+      }
+    }
+
+    // MARK: - Synthetic Multi-Device & Neo MT7932/J7RP Test Fixture Helpers
+
+    private func makeMultiDeviceMTFWIM4P(deviceKeys: [String]) -> Data {
+      let initB64 = Data([0xAA, 0xBB, 0xCC, 0xDD, 0xEE]).base64EncodedString()
+      let body = deviceKeys.map { key -> String in
+        if key.hasPrefix("C1FB") {
+          return "<key>\(key)</key><array>"
+            + "<dict><key>Type</key><string>Config</string>"
+            + "<key>Config</key><dict><key>SPI Config</key><dict>"
+            + "<key>Init Payload</key><data>\(initB64)</data>"
+            + "</dict></dict></dict></array>"
+        }
+        return "<key>\(key)</key><array>"
+          + "<dict><key>Type</key><string>Config</string>"
+          + "<key>Config</key><dict><key>Interface Config</key><array>"
+          + "<dict><key>bInterfaceNumber</key><integer>0</integer></dict>"
+          + "</array></dict></dict></array>"
+      }.joined()
+      return makeIM4P(name: "mtfw", payload: Data("<dict>\(body)</dict>".utf8))
+    }
+
+    private func makeSyntheticBWC2(fields: [(String, Data)]) throws -> Data {
+      var setItems: [Data] = []
+      for (name, blob) in fields {
+        let reversedTag = Data(name.utf8.reversed())
+        let fieldSeq = ASN1DEREncoder.encodeSequence([
+          ASN1DEREncoder.encode(tag: 0x02, content: reversedTag),
+          try ASN1DEREncoder.encodeIA5String("."),
+          ASN1DEREncoder.encodeOctetString(blob),
+        ])
+        setItems.append(fieldSeq)
+      }
+      let keyed = ASN1DEREncoder.encode(
+        tagBytes: Data([0xFF, 0x85, 0x9A, 0xC1, 0x82, 0x59]),
+        content: ASN1DEREncoder.encodeSet(setItems)
+      )
+      let payload = ASN1DEREncoder.encodeSequence([
+        ASN1DEREncoder.encode(tag: 0x02, content: Data("2CWB".utf8)),
+        ASN1DEREncoder.encode(tag: 0x02, content: Data([0x03, 0x00, 0x03, 0x00])),
+        keyed,
+      ])
+      let im4p = makeIM4P(name: "BWC2", payload: payload, desc: "1.0")
+      return ASN1DEREncoder.encodeSequence([
+        ASN1DEREncoder.encode(tag: 0x16, content: Data("IMG4".utf8)),
+        im4p,
+      ])
+    }
+
+    private func makeSyntheticOCA2() -> Data {
+      let entries: [(UInt16, Data)] = [
+        (0x1001, Data(repeating: 0x61, count: 20)),
+        (0x2001, Data(repeating: 0x62, count: 30)),
+      ]
+      let end = 16 + 20 * entries.count
+      var records = Data()
+      var bodies = Data()
+      var offset = end
+      for (kind, body) in entries {
+        let length = 8 + body.count
+        var chunk = Data()
+        appendBigEndianUInt16(kind, to: &chunk)
+        appendBigEndianUInt16(12, to: &chunk)
+        appendBigEndianUInt32(UInt32(length), to: &chunk)
+        chunk.append(body)
+        let sum = chunk.reduce(UInt32(0)) { $0 &+ UInt32($1) }
+        appendBigEndianUInt16(kind, to: &records)
+        appendBigEndianUInt16(12, to: &records)
+        appendBigEndianUInt32(UInt32(offset), to: &records)
+        appendBigEndianUInt32(UInt32(length), to: &records)
+        appendBigEndianUInt32(sum, to: &records)
+        records.append(Data(count: 4))
+        bodies.append(chunk)
+        offset += length
+      }
+      var out = Data("BLOB".utf8)
+      appendBigEndianUInt32(UInt32(end), to: &out)
+      appendBigEndianUInt16(12, to: &out)
+      appendBigEndianUInt16(UInt16(entries.count), to: &out)
+      out.append(Data(count: 4))
+      out.append(records)
+      out.append(bodies)
+      return out
+    }
+
+    private func makeSyntheticPTX() -> Data {
+      let sections: [(UInt32, Data)] = [
+        (0x101, Data(repeating: 0x70, count: 14)),
+        (0x201, Data(repeating: 0x71, count: 44)),
+        (0x301, Data(repeating: 0x72, count: 44)),
+        (0x401, Data()),
+      ]
+      var records = Data()
+      var bodies = Data()
+      var offset: UInt32 = 96
+      for (kind, body) in sections {
+        let sum = body.reduce(UInt32(0)) { $0 &+ UInt32($1) }
+        appendLittleEndianUInt32(kind, to: &records)
+        appendLittleEndianUInt32(offset, to: &records)
+        appendLittleEndianUInt32(UInt32(body.count), to: &records)
+        appendLittleEndianUInt32(sum, to: &records)
+        appendLittleEndianUInt32(0, to: &records)
+        bodies.append(body)
+        offset += UInt32(body.count)
+      }
+      var out = Data("BLOB".utf8)
+      appendLittleEndianUInt32(96, to: &out)
+      appendLittleEndianUInt16(1, to: &out)
+      appendLittleEndianUInt16(4, to: &out)
+      appendLittleEndianUInt32(0, to: &out)
+      out.append(records)
+      out.append(bodies)
+      return out
+    }
+
+    private func makeSyntheticIzubaConfig() -> String {
+      let keys = ["Sta5gBw", "DisRoaming"] + (0..<62).map { "Key\($0)" }
+      var lines = ["# Synthetic IZUBA config", ""]
+      for (idx, key) in keys.enumerated() {
+        lines.append("\(key) \(idx % 3)")
+      }
+      return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func makeSyntheticPolicyTables() -> [String: Data] {
+      let countries = ["XZ", "US", "CA", "GB", "KR", "AU", "JP", "IN"]
+
+      var powerParts = [
+        SwiftMT7932PolicyCompiler.pinnedVersion[SwiftMT7932PolicyCompiler.powerName]!,
+        "<Ver:03>",
+      ]
+      for (cIdx, country) in countries.enumerated() {
+        var block = ["[\(country)]"]
+        for name in SwiftMT7932PolicyCompiler.groups {
+          let cols = SwiftMT7932PolicyCompiler.powerColumns[name]!
+          block.append("<\(name), \(cols.joined(separator: ", "))>")
+          let baseVal = 20 + cIdx
+          let plainVals = (0..<cols.count).map { idx -> String in
+            idx == 0 ? String(baseVal + 14) : String(baseVal)
+          }
+          for ch in ["ch001", "ch014", "ch036", "ch038", "ch040", "ch042", "ch050"] {
+            block.append("\(ch),\(plainVals.joined(separator: ","))")
+          }
+          if name == "ofdm" {
+            block.append(
+              "ch038-cdd,\(Array(repeating: "18", count: cols.count).joined(separator: ","))"
+            )
+            block.append(
+              "ch042-038,\(Array(repeating: "17", count: cols.count).joined(separator: ","))"
+            )
+            block.append(
+              "ch042-038-cdd,\(Array(repeating: "16", count: cols.count).joined(separator: ","))"
+            )
+            block.append(
+              "ch050-038,\(Array(repeating: "15", count: cols.count).joined(separator: ","))"
+            )
+            block.append(
+              "ch050-038-cdd,\(Array(repeating: "14", count: cols.count).joined(separator: ","))"
+            )
+            block.append(
+              "ch050-042,\(Array(repeating: "Y", count: cols.count).joined(separator: ","))"
+            )
+          } else if name == "vht20" || name == "ru242" {
+            block.append(
+              "ch042-038,\(Array(repeating: "19", count: cols.count).joined(separator: ","))"
+            )
+          }
+          block.append("</\(name)>")
+        }
+        powerParts.append(block.joined(separator: "\r\n"))
+      }
+      let powerText = powerParts.joined(separator: "\r\n") + "\r\n"
+
+      var sarParts = [
+        SwiftMT7932PolicyCompiler.pinnedVersion[SwiftMT7932PolicyCompiler.sarName]!,
+        "<Ver:01>",
+      ]
+      let sarCols = SwiftMT7932PolicyCompiler.sarColumns
+      for (cIdx, country) in countries.enumerated() {
+        var block = ["[\(country)]", "<tab, \(sarCols.joined(separator: ", "))>"]
+        for sub in 1...20 {
+          block.append("subband\(sub),\(cIdx + 1),\(cIdx + 2),\(cIdx + 3),\(cIdx + 4)")
+        }
+        block.append("</tab>")
+        sarParts.append(block.joined(separator: "\r\n"))
+      }
+      let sarText = sarParts.joined(separator: "\r\n") + "\r\n"
+
+      var commonParts = [
+        SwiftMT7932PolicyCompiler.pinnedVersion[SwiftMT7932PolicyCompiler.commonName]!
+      ]
+      for (cIdx, country) in countries.enumerated() {
+        commonParts.append(
+          "[\(country)]\r\n<common_path_backoff, backoff>\r\nch001,\(cIdx)\r\nch013,-2\r\n</common_path_backoff>"
+        )
+      }
+      let commonText = commonParts.joined(separator: "\r\n") + "\r\n"
+
+      func makeDBBlock(name: String, count: Int, rows: [(String, String)]) -> String {
+        let header = "<\(name),\((0..<count).map { "c\($0)" }.joined(separator: ","))>"
+        var lines = [header]
+        for (label, field75) in rows {
+          var cells = Array(repeating: "1", count: count)
+          cells[75] = field75
+          lines.append("\(label),\(cells.joined(separator: ",")),")
+        }
+        lines.append("</end>")
+        return lines.joined(separator: "\r\n")
+      }
+      let twoGRows: [(String, String)] = [
+        ("XZ", "0"), ("US", "1"), ("CA", "1"), ("GB", "1"),
+        ("KR", "1"), ("AU", "1"), ("JP", "1"), ("IN", "1"),
+      ]
+      let sixGRows: [(String, String)] = [("AU", "3/1/2")]
+      let dbText =
+        [
+          SwiftMT7932PolicyCompiler.pinnedVersion[SwiftMT7932PolicyCompiler.dbName]!,
+          makeDBBlock(name: "2gCC", count: 76, rows: twoGRows),
+          makeDBBlock(name: "6gCC", count: 116, rows: sixGRows),
+        ].joined(separator: "\r\n") + "\r\n"
+
+      var sdbLines = [
+        SwiftMT7932PolicyCompiler.pinnedVersion[SwiftMT7932PolicyCompiler.sdbName]!,
+        "<sdb, \(SwiftMT7932PolicyCompiler.sdbColumns.joined(separator: ", "))>",
+      ]
+      for sub in 1...17 {
+        let row = (0..<12).map { $0 == 0 ? "x" : String((sub + $0) % 10) }.joined(separator: ",")
+        sdbLines.append("subband\(sub),\(row)")
+      }
+      sdbLines.append("</sdb>")
+      let sdbText = sdbLines.joined(separator: "\r\n") + "\r\n"
+
+      return [
+        SwiftMT7932PolicyCompiler.powerName: Data(powerText.utf8),
+        SwiftMT7932PolicyCompiler.sarName: Data(sarText.utf8),
+        SwiftMT7932PolicyCompiler.commonName: Data(commonText.utf8),
+        SwiftMT7932PolicyCompiler.dbName: Data(dbText.utf8),
+        SwiftMT7932PolicyCompiler.sdbName: Data(sdbText.utf8),
+      ]
+    }
+
+    private func writeSyntheticPinnedWorkerShim(
+      radioPins: [String: PinnedRadio25G83Pin],
+      policyInputPins: [String: String],
+      policyOutputPins: [String: String],
+      policyInventoryPin: String
+    ) throws -> URL {
+      let shimDir = try makePrivateDir("ab-neo-worker-shim-\(UUID().uuidString.prefix(8))")
+      let realWorkerPath = repoRootURL().appendingPathComponent(
+        "Engine/overlay/src/omarchy_offline_firmware_worker.py"
+      ).path
+      let radioPinsJSON = String(
+        decoding: try JSONSerialization.data(
+          withJSONObject: Dictionary(
+            uniqueKeysWithValues: radioPins.map { ($0.key, [$0.value.sizeBytes, $0.value.sha256]) }
+          ),
+          options: [.sortedKeys]
+        ),
+        as: UTF8.self
+      )
+      let policyPinsJSON = String(
+        decoding: try JSONSerialization.data(
+          withJSONObject: [
+            "input": policyInputPins,
+            "output": policyOutputPins,
+            "inventory": policyInventoryPin,
+          ],
+          options: [.sortedKeys]
+        ),
+        as: UTF8.self
+      )
+      let script = """
+        import importlib.util
+        import json
+        import sys
+        import omarchy_mt7932_policy
+
+        spec = importlib.util.spec_from_file_location(
+            "_real_omarchy_offline_firmware_worker", \(String(reflecting: realWorkerPath))
+        )
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        radio_pins = {k: (int(v[0]), v[1]) for k, v in json.loads(\(String(reflecting: radioPinsJSON))).items()}
+        policy_pins = json.loads(\(String(reflecting: policyPinsJSON)))
+
+        _orig_execute = mod.execute_offline_parse
+        def _execute_with_synthetic_pins(bundle_dir, output_dir, **kwargs):
+            kwargs.setdefault("pinned_25g83_pins", radio_pins)
+            return _orig_execute(bundle_dir, output_dir, **kwargs)
+        mod.execute_offline_parse = _execute_with_synthetic_pins
+
+        _orig_derive = omarchy_mt7932_policy.derive
+        def _derive_with_synthetic_pins(tables):
+            return _orig_derive(
+                tables,
+                pins=policy_pins["output"],
+                input_pins=policy_pins["input"],
+                inventory_pin=policy_pins["inventory"],
+            )
+        omarchy_mt7932_policy.derive = _derive_with_synthetic_pins
+
+        if __name__ == "__main__":
+            raise SystemExit(mod.main())
+        """
+      let shimFile = shimDir.appendingPathComponent("omarchy_offline_firmware_worker.py")
+      try script.write(to: shimFile, atomically: true, encoding: .utf8)
+      return shimDir
     }
   }
 

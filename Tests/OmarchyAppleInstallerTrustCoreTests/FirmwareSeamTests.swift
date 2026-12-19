@@ -2332,9 +2332,9 @@
       let exactCapManifest = FirmwareAcquisitionManifest(
         host: hostNeoOpt,
         recoveryInputs: RecoveryInputsCaptureSection(
-          bluetoothFiles: [
+          kernelFiles: [
             FirmwareCapturedFile(
-              relativePath: "recovery_inputs/bluetooth/a.bin",
+              relativePath: "recovery_inputs/kernel/kernelcache.test",
               sizeBytes: 512 * 1024 * 1024,
               sha256: sha,
               category: .recoveryInput
