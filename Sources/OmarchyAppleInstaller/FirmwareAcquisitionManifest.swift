@@ -639,10 +639,15 @@
   public struct FirmwareAcquisitionManifest: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
     public static let manifestFileName = "acquisition-manifest.json"
-    /// Per-file cap for Recovery Bluetooth firmware inputs, aligned 1:1 with
-    /// Adapter B (`SwiftBoundedFileReader.defaultMaxFileBytes = 64 MiB`) and
-    /// Adapter A (`omarchy_offline_firmware_worker.MAX_BLUETOOTH_FILE_BYTES`).
-    public static let maxBluetoothFileBytes: UInt64 = 64 * 1_024 * 1_024
+    /// Per-file cap for Recovery/IPSW/System peripheral firmware files (Wi-Fi,
+    /// Bluetooth, ISP camera daemons, Multitouch/FUD), aligned 1:1 with Adapter B
+    /// (`SwiftBoundedFileReader.defaultMaxFileBytes = 64 MiB`) and Adapter A
+    /// (`omarchy_offline_firmware_worker.MAX_PERIPHERAL_FILE_BYTES`).
+    public static let maxPeripheralFileBytes: UInt64 = 64 * 1_024 * 1_024
+    public static let maxBluetoothFileBytes: UInt64 = maxPeripheralFileBytes
+    /// Per-file cap for Recovery/IPSW kernelcache inputs, aligned 1:1 with
+    /// `SwiftKernelFirmwareParser` (`256 MiB`) and Adapter A.
+    public static let maxKernelFileBytes: UInt64 = 256 * 1_024 * 1_024
     /// Per-file cap for Recovery ASMedia firmware inputs, aligned 1:1 with
     /// `FirmwareOutputContractVerifier.defaultMaxASMediaBytes` and
     /// `BootAndRecoveryStager` (`16 MiB`).
@@ -1027,7 +1032,11 @@
             path: file.relativePath
           )
         }
-        try record(file, expectedCategory: .recoveryInput)
+        try record(
+          file,
+          expectedCategory: .recoveryInput,
+          maxFileBytes: Self.maxPeripheralFileBytes
+        )
       }
       for file in recoveryInputs.bluetoothFiles {
         guard file.relativePath.hasPrefix("recovery_inputs/bluetooth/") else {
@@ -1049,7 +1058,11 @@
             path: daemon.relativePath
           )
         }
-        try record(daemon, expectedCategory: .recoveryInput)
+        try record(
+          daemon,
+          expectedCategory: .recoveryInput,
+          maxFileBytes: Self.maxPeripheralFileBytes
+        )
       }
       for file in recoveryInputs.multitouchFiles {
         guard file.relativePath.hasPrefix("recovery_inputs/multitouch/") else {
@@ -1058,7 +1071,11 @@
             path: file.relativePath
           )
         }
-        try record(file, expectedCategory: .recoveryInput)
+        try record(
+          file,
+          expectedCategory: .recoveryInput,
+          maxFileBytes: Self.maxPeripheralFileBytes
+        )
       }
       for file in recoveryInputs.kernelFiles {
         guard file.relativePath.hasPrefix("recovery_inputs/kernel/") else {
@@ -1067,7 +1084,11 @@
             path: file.relativePath
           )
         }
-        try record(file, expectedCategory: .recoveryInput)
+        try record(
+          file,
+          expectedCategory: .recoveryInput,
+          maxFileBytes: Self.maxKernelFileBytes
+        )
       }
       for file in recoveryInputs.alsFiles {
         guard file.relativePath.hasPrefix("recovery_inputs/als/") else {
@@ -1076,7 +1097,11 @@
             path: file.relativePath
           )
         }
-        try record(file, expectedCategory: .recoveryInput)
+        try record(
+          file,
+          expectedCategory: .recoveryInput,
+          maxFileBytes: limits.maxFactoryMetadataFileBytes
+        )
       }
       for file in recoveryInputs.asmediaFiles {
         guard file.relativePath.hasPrefix("recovery_inputs/asmedia/") else {
@@ -1102,7 +1127,11 @@
             path: file.relativePath
           )
         }
-        try record(file, expectedCategory: .ipswInput)
+        try record(
+          file,
+          expectedCategory: .ipswInput,
+          maxFileBytes: Self.maxPeripheralFileBytes
+        )
       }
       if let kernelcache = ipswInputs.kernelcache {
         let base = Self.basename(of: kernelcache.relativePath)
@@ -1114,7 +1143,11 @@
             path: kernelcache.relativePath
           )
         }
-        try record(kernelcache, expectedCategory: .ipswInput)
+        try record(
+          kernelcache,
+          expectedCategory: .ipswInput,
+          maxFileBytes: Self.maxKernelFileBytes
+        )
       }
       for file in ipswInputs.pinnedRadio25G83Files {
         guard Self.isAllowlistedPinned25G83RelativePath(file.relativePath) else {
@@ -1153,7 +1186,11 @@
             path: file.relativePath
           )
         }
-        try record(file, expectedCategory: .installedSystemWiFi)
+        try record(
+          file,
+          expectedCategory: .installedSystemWiFi,
+          maxFileBytes: Self.maxPeripheralFileBytes
+        )
       }
     }
 

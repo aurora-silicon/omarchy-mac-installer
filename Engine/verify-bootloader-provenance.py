@@ -150,15 +150,25 @@ def _require_no_symlink_components(repo_root: Path, rel: str, label: str) -> Pat
     return current
 
 
-def _require_symlink_free_tree(root: Path, label: str) -> None:
+def _require_symlink_free_tree(
+    root: Path,
+    label: str,
+    *,
+    ignore_top_level_dirs: frozenset[str] = frozenset(),
+) -> None:
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"{label} directory missing or symlink: {root}")
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
+        pruned: list[str] = []
         for name in dirnames:
             candidate = dp / name
             if candidate.is_symlink():
                 raise ValueError(f"symlink forbidden in {label}: {candidate}")
+            if dp == root and name in ignore_top_level_dirs:
+                continue
+            pruned.append(name)
+        dirnames[:] = pruned
         for name in filenames:
             candidate = dp / name
             if candidate.is_symlink():
@@ -508,7 +518,11 @@ def _verify_restore_image_decoder(repo_root: Path, section: dict) -> None:
     # Component-level symlink checks before reading/delegating inside Engine/RestoreImage.
     engine_root = _require_no_symlink_components(repo_root, "Engine", "Engine")
     restore_dir = _require_no_symlink_components(repo_root, "Engine/RestoreImage", "Engine/RestoreImage")
-    _require_symlink_free_tree(restore_dir, "Engine/RestoreImage")
+    _require_symlink_free_tree(
+        restore_dir,
+        "Engine/RestoreImage",
+        ignore_top_level_dirs=frozenset({".build"}),
+    )
 
     binary_rec = _require_keys(
         section["binary"], {"path", "size_bytes", "sha256"}, "restore_image_decoder.binary"

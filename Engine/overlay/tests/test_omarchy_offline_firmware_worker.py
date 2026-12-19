@@ -1644,19 +1644,34 @@ class AtomicResultRollbackTests(unittest.TestCase):
             m = _base_manifest()
             m["recovery_inputs"]["kernel_files"] = [
                 {
-                    "relative_path": "recovery_inputs/kernel/kernelcache.test",
-                    "size_bytes": rec_size,
+                    "relative_path": "recovery_inputs/kernel/kernelcache.part1",
+                    "size_bytes": rec_size // 2,
                     "sha256": sha,
                     "category": "recovery_input",
-                }
+                },
+                {
+                    "relative_path": "recovery_inputs/kernel/kernelcache.part2",
+                    "size_bytes": rec_size - (rec_size // 2),
+                    "sha256": sha,
+                    "category": "recovery_input",
+                },
             ]
+            m["ipsw_inputs"]["kernelcache"] = {
+                "relative_path": "ipsw_inputs/kernelcache/kernelcache.release.test",
+                "size_bytes": ipsw_size // 2,
+                "sha256": sha,
+                "category": "ipsw_input",
+            }
+            fud_rem = ipsw_size - (ipsw_size // 2)
+            fud_chunk = fud_rem // 4
             m["ipsw_inputs"]["fud_firmware_files"] = [
                 {
-                    "relative_path": "ipsw_inputs/fud_firmware/j314s/a.im4p",
-                    "size_bytes": ipsw_size,
+                    "relative_path": f"ipsw_inputs/fud_firmware/j314s/part{idx}.im4p",
+                    "size_bytes": fud_chunk if idx < 3 else fud_rem - 3 * fud_chunk,
                     "sha256": sha,
                     "category": "ipsw_input",
                 }
+                for idx in range(4)
             ]
             if wifi_size > 0:
                 m["installed_system_wifi"] = {
@@ -2059,7 +2074,9 @@ class TestCloseFailureAndCeilingAlignment(unittest.TestCase):
             self.assertEqual(os.listdir(output), [])
 
     def test_consumer_aligned_input_and_output_size_ceilings(self):
+        self.assertEqual(worker.MAX_PERIPHERAL_FILE_BYTES, 64 << 20)
         self.assertEqual(worker.MAX_BLUETOOTH_FILE_BYTES, 64 << 20)
+        self.assertEqual(worker.MAX_KERNEL_FILE_BYTES, 256 << 20)
         self.assertEqual(worker.MAX_ASMEDIA_FILE_BYTES, 16 << 20)
         self.assertEqual(worker.MAX_VENDOR_ARCHIVE_BYTES, 256 << 20)
         self.assertEqual(worker.MAX_MANIFEST_TXT_BYTES, 1 << 20)
@@ -2078,6 +2095,33 @@ class TestCloseFailureAndCeilingAlignment(unittest.TestCase):
         with self.assertRaises(worker.InvalidBundleError):
             worker.parse_manifest_json(m)
 
+        m_wifi = _base_manifest()
+        m_wifi["recovery_inputs"]["wifi_files"] = [
+            {
+                "relative_path": "recovery_inputs/wifi/C-4387__s-C2/j314s.trx",
+                "size_bytes": (64 << 20) + 1,
+                "sha256": "c" * 64,
+                "category": "recovery_input",
+            }
+        ]
+        with self.assertRaises(worker.InvalidBundleError):
+            worker.parse_manifest_json(m_wifi)
+
+        m_sys_wifi = _base_manifest()
+        m_sys_wifi["installed_system_wifi"] = {
+            "source_volume_read_only": True,
+            "files": [
+                {
+                    "relative_path": "installed_system_wifi/C-4387__s-C2/j314s.trx",
+                    "size_bytes": (64 << 20) + 1,
+                    "sha256": "d" * 64,
+                    "category": "installed_system_wifi",
+                }
+            ],
+        }
+        with self.assertRaises(worker.InvalidBundleError):
+            worker.parse_manifest_json(m_sys_wifi)
+
         m2 = _base_manifest()
         m2["recovery_inputs"]["asmedia_files"] = [
             {
@@ -2089,6 +2133,68 @@ class TestCloseFailureAndCeilingAlignment(unittest.TestCase):
         ]
         with self.assertRaises(worker.InvalidBundleError):
             worker.parse_manifest_json(m2)
+
+    def test_expected_manifest_sha256_binding_and_result_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            bundle = root / "bundle"
+            output_ok = root / "output-ok"
+            output_bad = root / "output-bad"
+            result_dir = root / "result"
+            for d in (bundle, output_ok, output_bad, result_dir):
+                d.mkdir(mode=0o700)
+                os.chmod(d, 0o700)
+
+            m = _base_manifest()
+            m["recovery_inputs"]["bluetooth_files"] = [
+                _write_bundle_file(
+                    bundle,
+                    "recovery_inputs/bluetooth/bcm4387c2_PCIE_j314s_USI.bin",
+                    b"bt-bin",
+                    "recovery_input",
+                )
+            ]
+            _write_manifest(bundle, m)
+            expected_sha = hashlib.sha256((bundle / worker.MANIFEST_FILENAME).read_bytes()).hexdigest()
+            fw = _make_reference_firmware_modules()
+
+            res_ok = result_dir / "ok.json"
+            rc_ok = worker.main(
+                [
+                    "--bundle",
+                    str(bundle),
+                    "--output",
+                    str(output_ok),
+                    "--result",
+                    str(res_ok),
+                    "--expected-manifest-sha256",
+                    expected_sha,
+                ],
+                firmware_modules=fw,
+                install_audit_hook=False,
+            )
+            self.assertEqual(rc_ok, 0)
+            payload = json.loads(res_ok.read_text(encoding="utf-8"))
+            self.assertEqual(payload["bundle_manifest_sha256"], expected_sha)
+
+            res_bad = result_dir / "bad.json"
+            rc_bad = worker.main(
+                [
+                    "--bundle",
+                    str(bundle),
+                    "--output",
+                    str(output_bad),
+                    "--result",
+                    str(res_bad),
+                    "--expected-manifest-sha256",
+                    "0" * 64,
+                ],
+                firmware_modules=fw,
+                install_audit_hook=False,
+            )
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(os.listdir(output_bad), [])
 
 
 if __name__ == "__main__":

@@ -2051,6 +2051,7 @@
         import argparse, json, os, sys
         p = argparse.ArgumentParser()
         p.add_argument("--bundle"); p.add_argument("--output"); p.add_argument("--result")
+        p.add_argument("--expected-manifest-sha256", required=False)
         args = p.parse_args()
         with open(args.result, "w", encoding="utf-8") as f:
             json.dump({"schema_version": 1, "ok": False, "error": {"code": "err", "message": "password=RawSecretPassword77"}}, f)
@@ -2334,22 +2335,52 @@
         recoveryInputs: RecoveryInputsCaptureSection(
           kernelFiles: [
             FirmwareCapturedFile(
-              relativePath: "recovery_inputs/kernel/kernelcache.test",
-              sizeBytes: 512 * 1024 * 1024,
+              relativePath: "recovery_inputs/kernel/kernelcache.part1",
+              sizeBytes: 256 * 1024 * 1024,
               sha256: sha,
               category: .recoveryInput
-            )
+            ),
+            FirmwareCapturedFile(
+              relativePath: "recovery_inputs/kernel/kernelcache.part2",
+              sizeBytes: 256 * 1024 * 1024,
+              sha256: sha,
+              category: .recoveryInput
+            ),
           ]
         ),
         ipswInputs: IPSWInputsCaptureSection(
           fudFirmwareFiles: [
             FirmwareCapturedFile(
-              relativePath: "ipsw_inputs/fud_firmware/j700/a.im4p",
-              sizeBytes: 512 * 1024 * 1024,
+              relativePath: "ipsw_inputs/fud_firmware/j700/part0.im4p",
+              sizeBytes: 64 * 1024 * 1024,
               sha256: sha,
               category: .ipswInput
-            )
-          ]
+            ),
+            FirmwareCapturedFile(
+              relativePath: "ipsw_inputs/fud_firmware/j700/part1.im4p",
+              sizeBytes: 64 * 1024 * 1024,
+              sha256: sha,
+              category: .ipswInput
+            ),
+            FirmwareCapturedFile(
+              relativePath: "ipsw_inputs/fud_firmware/j700/part2.im4p",
+              sizeBytes: 64 * 1024 * 1024,
+              sha256: sha,
+              category: .ipswInput
+            ),
+            FirmwareCapturedFile(
+              relativePath: "ipsw_inputs/fud_firmware/j700/part3.im4p",
+              sizeBytes: 64 * 1024 * 1024,
+              sha256: sha,
+              category: .ipswInput
+            ),
+          ],
+          kernelcache: FirmwareCapturedFile(
+            relativePath: "ipsw_inputs/kernelcache/kernelcache.release.j700",
+            sizeBytes: 256 * 1024 * 1024,
+            sha256: sha,
+            category: .ipswInput
+          )
         )
       )
       try exactCapManifest.validateStructure()

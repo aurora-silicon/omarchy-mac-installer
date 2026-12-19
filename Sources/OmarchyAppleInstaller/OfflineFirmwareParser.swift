@@ -2367,6 +2367,8 @@
         stageOutputURL.path,
         "--result",
         resultFileURL.path,
+        "--expected-manifest-sha256",
+        revalidatedBundle.manifestSHA256,
       ]
 
       let invocation = try runBoundedWorkerProcess(
@@ -2404,6 +2406,7 @@
       guard parsed.schemaVersion == FirmwareAcquisitionManifest.currentSchemaVersion,
         parsed.ok,
         parsed.deviceClass == revalidatedBundle.manifest.host.deviceClass,
+        let reportedBundleManifestSHA = parsed.bundleManifestSHA256,
         let reportedOutputs = parsed.outputs,
         let reportedManifestEntryCount = parsed.manifestEntryCount,
         let reportedOptionalASMediaPresent = parsed.optionalASMediaPresent
@@ -2411,6 +2414,9 @@
         throw OfflineFirmwareParserError.invalidWorkerResult(
           "worker result JSON failed schema, device_class, or required summary field check"
         )
+      }
+      guard reportedBundleManifestSHA == revalidatedBundle.manifestSHA256 else {
+        throw OfflineFirmwareParserError.bundleDigestChanged
       }
 
       // 7. Verify all 5 output contract artifacts in private stageOutputURL
@@ -2567,6 +2573,7 @@
       let schemaVersion: Int
       let ok: Bool
       let deviceClass: String?
+      let bundleManifestSHA256: String?
       let manifestEntryCount: Int?
       let optionalASMediaPresent: Bool?
       let outputs: [String: WorkerOutputEntry]?
@@ -2577,6 +2584,7 @@
         case schemaVersion = "schema_version"
         case ok = "ok"
         case deviceClass = "device_class"
+        case bundleManifestSHA256 = "bundle_manifest_sha256"
         case outputs = "outputs"
         case warnings = "warnings"
         case error = "error"
@@ -2595,6 +2603,9 @@
         ok = try c.decode(Bool.self, forKey: .ok)
         deviceClass = try StrictJSONKeyValidator.decodeOptionalNoNull(
           String.self, from: c, forKey: .deviceClass, context: "worker_result"
+        )
+        bundleManifestSHA256 = try StrictJSONKeyValidator.decodeOptionalNoNull(
+          String.self, from: c, forKey: .bundleManifestSHA256, context: "worker_result"
         )
         manifestEntryCount = try StrictJSONKeyValidator.decodeOptionalNoNull(
           Int.self, from: c, forKey: .manifestEntryCount, context: "worker_result"

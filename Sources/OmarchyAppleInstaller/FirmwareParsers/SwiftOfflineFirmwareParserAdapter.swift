@@ -943,7 +943,7 @@
           file: SwiftFirmwareFile(name: SwiftMesaFirmwareParser.firmwareName, data: sealed)
         )
         // Infrastructure/staging setup errors (`OfflineFirmwareParserError`) always
-        // fail closed even when Neo radio is optional; only parser/missing-input errors
+        // fail closed even when Neo Touch ID is optional; only parser/missing-input errors
         // downgrade to an optional warning.
       } catch let error as OfflineFirmwareParserError {
         throw error

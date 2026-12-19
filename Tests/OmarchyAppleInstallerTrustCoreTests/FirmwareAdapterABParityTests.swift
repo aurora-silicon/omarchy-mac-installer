@@ -698,21 +698,7 @@
         XCTAssertEqual(error as? OfflineFirmwareParserError, .bundleDigestChanged)
       }
 
-      // 4. Required Neo radio missing -> BOTH Adapter A and Adapter B fail closed
-      // with identical error code and leave outputDirectory completely empty!
-      let engine28Dir = try requireEngine28PythonDir()
-      let adapterA = makeAdapterA(engine28Dir: engine28Dir)
-      let reqOutA = try makePrivateDir("ab-sec-req-fail-a")
-      XCTAssertThrowsError(try adapterA.parse(bundle: bundle, outputDirectory: reqOutA)) { error in
-        guard case .workerFailed(let code, _, let status) = error as? OfflineFirmwareParserError
-        else {
-          return XCTFail("expected workerFailed, got \(error)")
-        }
-        XCTAssertEqual(code, "neo_radio_firmware_failed")
-        XCTAssertEqual(status, 1)
-      }
-      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: reqOutA.path), [])
-
+      // 4. Required Neo radio missing -> Adapter B fails closed, leaves outputDirectory empty.
       let reqOutB = try makePrivateDir("ab-sec-req-fail-b")
       XCTAssertThrowsError(try adapterB.parse(bundle: bundle, outputDirectory: reqOutB)) { error in
         guard case .nativeParserFailed(let code, _) = error as? OfflineFirmwareParserError else {
@@ -738,6 +724,129 @@
         }
       }
       XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tamperOut.path), [])
+      try assertZeroLeftoverScratchDirectories(in: tempRoot)
+    }
+
+    func testAdapterAAndAdapterBRequiredRadioFailureParityAndBundleManifestDigestBinding() throws {
+      let engine28Dir = try requireEngine28PythonDir()
+      let stagingParent = try makePrivateDir("ab-neg-parity-acq")
+      let reader = ParityMockLiveFirmwareReader()
+      reader.recoveryInputs = LiveRecoveryInputTree(
+        cameraDaemons: [
+          LiveCapturedFileSource(
+            relativePath: "usr/libexec/appleh16camerad",
+            data: makeISPBlob(magic: 0x1921_0106, size: 0xAD40, fill: 0x21)
+              + makeISPBlob(magic: 0x1922_0201, size: 0xAD40, fill: 0x22)
+              + makeISPBlob(magic: 0x1925_0306, size: 0xCBC0, fill: 0x25)
+          )
+        ]
+      )
+      reader.ipswInputs = LiveIPSWInputTree(
+        fudFirmwareFiles: [
+          LiveCapturedFileSource(
+            relativePath: "j700/Multitouch.im4p",
+            data: makeTrackpadMTFWIM4P(deviceKey: "C1FE0,0")
+          )
+        ]
+      )
+      reader.ioregSnapshots[.exbrightLSCI] = try makePlist([
+        ["IORegistryEntryName": "exbright", "LSCI": makeLSCIBlob()]
+      ])
+      reader.ioregSnapshots[.armIOSPI2] = try makePlist([
+        [
+          "IORegistryEntryName": "arm-io",
+          "IORegistryEntryChildren": [["IORegistryEntryName": "spi2@385108000"]],
+        ]
+      ])
+
+      let reqHost = FirmwareHostMetadata(
+        deviceClass: "j700ap",
+        deviceIdentifier: "apple,j700",
+        chipID: "0x8140",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [.radio, .touchID]
+      )
+      let reqBundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: reqHost),
+        reader: reader,
+        stagingParentDirectory: stagingParent
+      )
+
+      let adapterA = makeAdapterA(engine28Dir: engine28Dir)
+      let adapterB = SwiftOfflineFirmwareParserAdapter()
+      let reqOutA = try makePrivateDir("ab-neg-req-a")
+      let reqOutB = try makePrivateDir("ab-neg-req-b")
+      XCTAssertThrowsError(try adapterA.parse(bundle: reqBundle, outputDirectory: reqOutA)) {
+        error in
+        guard case .workerFailed(let code, _, let status) = error as? OfflineFirmwareParserError
+        else {
+          return XCTFail("expected workerFailed, got \(error)")
+        }
+        XCTAssertEqual(code, "neo_radio_firmware_failed")
+        XCTAssertEqual(status, 1)
+      }
+      XCTAssertThrowsError(try adapterB.parse(bundle: reqBundle, outputDirectory: reqOutB)) {
+        error in
+        guard case .nativeParserFailed(let code, _) = error as? OfflineFirmwareParserError else {
+          return XCTFail("expected nativeParserFailed, got \(error)")
+        }
+        XCTAssertEqual(code, "neo_radio_firmware_failed")
+      }
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: reqOutA.path), [])
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: reqOutB.path), [])
+
+      // Cross-process bundle identity binding (B1): if a rogue worker reports a
+      // mismatched bundle_manifest_sha256 in result.json, Adapter A rejects with
+      // bundleDigestChanged and publishes nothing!
+      let optHost = FirmwareHostMetadata(
+        deviceClass: "j700ap",
+        deviceIdentifier: "apple,j700",
+        chipID: "0x8140",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [],
+        optionalPeripherals: [.radio, .touchID]
+      )
+      let optBundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: optHost),
+        reader: reader,
+        stagingParentDirectory: stagingParent
+      )
+      let badDigestDir = try makePrivateDir("ab-bad-manifest-sha-wrapper")
+      let overlaySrc = repoRootURL().appendingPathComponent("Engine/overlay/src", isDirectory: true)
+      let realWorker = overlaySrc.appendingPathComponent("omarchy_offline_firmware_worker.py").path
+      let badDigestScript = """
+        import importlib.util, json, os, sys
+        spec = importlib.util.spec_from_file_location("real_w", \(String(reflecting: realWorker)))
+        real_w = importlib.util.module_from_spec(spec)
+        sys.modules["real_w"] = real_w
+        spec.loader.exec_module(real_w)
+        rc = real_w.main(sys.argv[1:])
+        res_path = sys.argv[sys.argv.index("--result") + 1]
+        data = json.loads(open(res_path, encoding="utf-8").read())
+        data["bundle_manifest_sha256"] = "f" * 64
+        with open(res_path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.chmod(res_path, 0o600)
+        sys.exit(rc)
+        """
+      try badDigestScript.write(
+        to: badDigestDir.appendingPathComponent("omarchy_offline_firmware_worker.py"),
+        atomically: true,
+        encoding: .utf8
+      )
+      let spoofAdapter = PythonOfflineFirmwareParserAdapter(
+        pythonExecutableURL: findPython3URL(),
+        workerModuleSearchPaths: [badDigestDir, overlaySrc, engine28Dir],
+        timeout: 30
+      )
+      let spoofOut = try makePrivateDir("ab-bad-manifest-sha-out")
+      XCTAssertThrowsError(try spoofAdapter.parse(bundle: optBundle, outputDirectory: spoofOut)) {
+        error in
+        XCTAssertEqual(error as? OfflineFirmwareParserError, .bundleDigestChanged)
+      }
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: spoofOut.path), [])
       try assertZeroLeftoverScratchDirectories(in: tempRoot)
     }
 
@@ -1221,6 +1330,59 @@
           ) = error as? FirmwareAcquisitionManifestError
         else {
           return XCTFail("expected 64 MiB Bluetooth ceiling rejection, got \(error)")
+        }
+      }
+
+      // Wi-Fi file > 64 MiB rejected identically to SwiftWiFiFirmwareParser ceiling
+      // across BOTH recovery_inputs/wifi and installed_system_wifi.
+      let oversizedRecoveryWiFi = FirmwareAcquisitionManifest(
+        host: host,
+        recoveryInputs: RecoveryInputsCaptureSection(
+          wifiFiles: [
+            FirmwareCapturedFile(
+              relativePath: "recovery_inputs/wifi/C-4387__s-C2/j314s.trx",
+              sizeBytes: FirmwareAcquisitionManifest.maxPeripheralFileBytes + 1,
+              sha256: String(repeating: "c", count: 64),
+              category: .recoveryInput
+            )
+          ]
+        )
+      )
+      XCTAssertThrowsError(try oversizedRecoveryWiFi.validateStructure()) { error in
+        guard
+          case .categoryByteLimitExceeded(
+            category: .recoveryInput,
+            bytes: FirmwareAcquisitionManifest.maxPeripheralFileBytes + 1,
+            limit: FirmwareAcquisitionManifest.maxPeripheralFileBytes
+          ) = error as? FirmwareAcquisitionManifestError
+        else {
+          return XCTFail("expected 64 MiB Recovery Wi-Fi ceiling rejection, got \(error)")
+        }
+      }
+
+      let oversizedSystemWiFi = FirmwareAcquisitionManifest(
+        host: host,
+        installedSystemWiFi: InstalledSystemWiFiCaptureSection(
+          sourceVolumeReadOnly: true,
+          files: [
+            FirmwareCapturedFile(
+              relativePath: "installed_system_wifi/C-4387__s-C2/j314s.trx",
+              sizeBytes: FirmwareAcquisitionManifest.maxPeripheralFileBytes + 1,
+              sha256: String(repeating: "d", count: 64),
+              category: .installedSystemWiFi
+            )
+          ]
+        )
+      )
+      XCTAssertThrowsError(try oversizedSystemWiFi.validateStructure()) { error in
+        guard
+          case .categoryByteLimitExceeded(
+            category: .installedSystemWiFi,
+            bytes: FirmwareAcquisitionManifest.maxPeripheralFileBytes + 1,
+            limit: FirmwareAcquisitionManifest.maxPeripheralFileBytes
+          ) = error as? FirmwareAcquisitionManifestError
+        else {
+          return XCTFail("expected 64 MiB Installed-System Wi-Fi ceiling rejection, got \(error)")
         }
       }
 

@@ -282,6 +282,20 @@ class BootloaderProvenanceTests(unittest.TestCase):
             sneaky_link.symlink_to(root / "Engine/RestoreImage/Package.swift")
             with self.assertRaisesRegex(ValueError, "symlink forbidden"):
                 VERIFIER.verify(root)
+            sneaky_link.unlink()
+
+            # A real top-level SwiftPM .build/ directory containing its standard
+            # debug -> arm64-apple-macosx/debug symlink is ignored after swift test,
+            # while a symlinked top-level .build still fails closed.
+            build_target = root / "Engine/RestoreImage/.build/arm64-apple-macosx/debug"
+            build_target.mkdir(parents=True)
+            (root / "Engine/RestoreImage/.build/debug").symlink_to("arm64-apple-macosx/debug")
+            VERIFIER.verify(root)
+            shutil.rmtree(root / "Engine/RestoreImage/.build")
+
+            (root / "Engine/RestoreImage/.build").symlink_to(root / "Engine/RestoreImage/Sources")
+            with self.assertRaisesRegex(ValueError, "symlink forbidden"):
+                VERIFIER.verify(root)
 
     def test_path_traversal_non_canonical_and_decoy_path_substitution_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

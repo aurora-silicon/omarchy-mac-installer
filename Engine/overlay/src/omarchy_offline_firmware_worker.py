@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import errno
 import gzip
 import hashlib
@@ -66,7 +66,9 @@ SAFE_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_FILE_COUNT = 4096
 MAX_FACTORY_METADATA_FILE_BYTES = 16 * 1024 * 1024
-MAX_BLUETOOTH_FILE_BYTES = 64 * 1024 * 1024
+MAX_PERIPHERAL_FILE_BYTES = 64 * 1024 * 1024
+MAX_BLUETOOTH_FILE_BYTES = MAX_PERIPHERAL_FILE_BYTES
+MAX_KERNEL_FILE_BYTES = 256 * 1024 * 1024
 MAX_ASMEDIA_FILE_BYTES = 16 * 1024 * 1024
 # Output artifact ceilings aligned 1:1 with FirmwareOutputContractVerifier,
 # BootAndRecoveryStager, and macOS 13 RecoveryInstallData.
@@ -389,6 +391,7 @@ class ParsedManifest:
     system_wifi_read_only: bool
     system_wifi_files: tuple[CapturedFileEntry, ...]
     all_files: dict[str, CapturedFileEntry]
+    manifest_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -1103,7 +1106,12 @@ def parse_manifest_json(
     rec_raw = raw["recovery_inputs"]
     if not isinstance(rec_raw, dict) or set(rec_raw.keys()) != _RECOVERY_KEYS:
         raise InvalidBundleError("invalid recovery_inputs section")
-    rec_wifi = _parse_file_list(rec_raw, "wifi_files", expected_category="recovery_input")
+    rec_wifi = _parse_file_list(
+        rec_raw,
+        "wifi_files",
+        expected_category="recovery_input",
+        max_file_bytes=MAX_PERIPHERAL_FILE_BYTES,
+    )
     for f in rec_wifi:
         if not f.relative_path.startswith("recovery_inputs/wifi/") or not _is_allowlisted_wifi_path(f.relative_path):
             raise InvalidBundleError(f"disallowed recovery Wi-Fi file: {f.relative_path}")
@@ -1116,19 +1124,39 @@ def parse_manifest_json(
     for f in rec_bt:
         if not f.relative_path.startswith("recovery_inputs/bluetooth/"):
             raise InvalidBundleError(f"disallowed recovery Bluetooth file: {f.relative_path}")
-    rec_cam = _parse_file_list(rec_raw, "camera_daemons", expected_category="recovery_input")
+    rec_cam = _parse_file_list(
+        rec_raw,
+        "camera_daemons",
+        expected_category="recovery_input",
+        max_file_bytes=MAX_PERIPHERAL_FILE_BYTES,
+    )
     for f in rec_cam:
         if not _is_allowlisted_camera_daemon_path(f.relative_path):
             raise InvalidBundleError(f"disallowed camera daemon path: {f.relative_path}")
-    rec_mt = _parse_file_list(rec_raw, "multitouch_files", expected_category="recovery_input")
+    rec_mt = _parse_file_list(
+        rec_raw,
+        "multitouch_files",
+        expected_category="recovery_input",
+        max_file_bytes=MAX_PERIPHERAL_FILE_BYTES,
+    )
     for f in rec_mt:
         if not f.relative_path.startswith("recovery_inputs/multitouch/"):
             raise InvalidBundleError(f"disallowed recovery multitouch file: {f.relative_path}")
-    rec_kern = _parse_file_list(rec_raw, "kernel_files", expected_category="recovery_input")
+    rec_kern = _parse_file_list(
+        rec_raw,
+        "kernel_files",
+        expected_category="recovery_input",
+        max_file_bytes=MAX_KERNEL_FILE_BYTES,
+    )
     for f in rec_kern:
         if not f.relative_path.startswith("recovery_inputs/kernel/"):
             raise InvalidBundleError(f"disallowed recovery kernel file: {f.relative_path}")
-    rec_als = _parse_file_list(rec_raw, "als_files", expected_category="recovery_input")
+    rec_als = _parse_file_list(
+        rec_raw,
+        "als_files",
+        expected_category="recovery_input",
+        max_file_bytes=MAX_FACTORY_METADATA_FILE_BYTES,
+    )
     for f in rec_als:
         if not f.relative_path.startswith("recovery_inputs/als/"):
             raise InvalidBundleError(f"disallowed recovery ALS file: {f.relative_path}")
@@ -1149,11 +1177,21 @@ def parse_manifest_json(
         or not {"fud_firmware_files", "pinned_radio_25g83_files"}.issubset(ipsw_raw.keys())
     ):
         raise InvalidBundleError("invalid ipsw_inputs section")
-    ipsw_fud = _parse_file_list(ipsw_raw, "fud_firmware_files", expected_category="ipsw_input")
+    ipsw_fud = _parse_file_list(
+        ipsw_raw,
+        "fud_firmware_files",
+        expected_category="ipsw_input",
+        max_file_bytes=MAX_PERIPHERAL_FILE_BYTES,
+    )
     for f in ipsw_fud:
         if not f.relative_path.startswith("ipsw_inputs/fud_firmware/") or not f.relative_path.endswith(".im4p"):
             raise InvalidBundleError(f"FUD firmware must be ipsw_inputs/fud_firmware/**/*.im4p: {f.relative_path}")
-    ipsw_kc = _parse_optional_file(ipsw_raw, "kernelcache", expected_category="ipsw_input")
+    ipsw_kc = _parse_optional_file(
+        ipsw_raw,
+        "kernelcache",
+        expected_category="ipsw_input",
+        max_file_bytes=MAX_KERNEL_FILE_BYTES,
+    )
     if ipsw_kc is not None:
         base = ipsw_kc.relative_path.rsplit("/", 1)[-1]
         if ipsw_kc.relative_path != f"ipsw_inputs/kernelcache/{base}" or not base.startswith("kernelcache."):
@@ -1176,7 +1214,12 @@ def parse_manifest_json(
     sys_ro = sys_wifi_raw["source_volume_read_only"]
     if type(sys_ro) is not bool:
         raise InvalidBundleError("installed_system_wifi.source_volume_read_only must be boolean")
-    sys_files = _parse_file_list(sys_wifi_raw, "files", expected_category="installed_system_wifi")
+    sys_files = _parse_file_list(
+        sys_wifi_raw,
+        "files",
+        expected_category="installed_system_wifi",
+        max_file_bytes=MAX_PERIPHERAL_FILE_BYTES,
+    )
     if sys_files and not sys_ro:
         raise InvalidBundleError("installed_system_wifi requires a read-only source volume")
     for f in sys_files:
@@ -1252,8 +1295,14 @@ def load_and_verify_bundle(
     bundle_dir: Path,
     *,
     pinned_25g83_pins: dict[str, tuple[int, str]] | None = AUTHORITATIVE_25G83_RADIO_PINS,
+    expected_manifest_sha256: str | None = None,
 ) -> tuple[ParsedManifest, dict[str, bytes]]:
     """Verify 0700 symlink-free bundle, strict manifest, and SHA-256 of every file."""
+    if expected_manifest_sha256 is not None and (
+        not isinstance(expected_manifest_sha256, str)
+        or SHA256_LOWER_PATTERN.fullmatch(expected_manifest_sha256) is None
+    ):
+        raise InvalidBundleError("invalid --expected-manifest-sha256 format")
     bundle_fd = _open_private_dir_fd(bundle_dir, "--bundle")
     try:
         root_stat = os.fstat(bundle_fd)
@@ -1264,9 +1313,16 @@ def load_and_verify_bundle(
         try:
             if manifest_stat.st_size <= 0 or manifest_stat.st_size > MAX_MANIFEST_BYTES:
                 raise InvalidBundleError("acquisition-manifest.json size out of bounds")
-            manifest_bytes, _ = _read_bounded_fd(manifest_fd, MAX_MANIFEST_BYTES, MANIFEST_FILENAME)
+            manifest_bytes, manifest_sha256 = _read_bounded_fd(
+                manifest_fd, MAX_MANIFEST_BYTES, MANIFEST_FILENAME
+            )
         finally:
             os.close(manifest_fd)
+
+        if expected_manifest_sha256 is not None and manifest_sha256 != expected_manifest_sha256:
+            raise InvalidBundleError(
+                "bundle acquisition-manifest.json digest differs from expected manifest SHA-256"
+            )
 
         try:
             raw_manifest = json.loads(
@@ -1278,7 +1334,10 @@ def load_and_verify_bundle(
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise InvalidBundleError(f"invalid manifest JSON: {error}") from error
 
-        manifest = parse_manifest_json(raw_manifest, pinned_25g83_pins=pinned_25g83_pins)
+        manifest = replace(
+            parse_manifest_json(raw_manifest, pinned_25g83_pins=pinned_25g83_pins),
+            manifest_sha256=manifest_sha256,
+        )
 
         verified_bytes: dict[str, bytes] = {}
         seen_inodes: set[tuple[int, int]] = {(manifest_stat.st_dev, manifest_stat.st_ino)}
@@ -1935,10 +1994,13 @@ def execute_offline_parse(
     *,
     firmware_modules: FirmwareModules | None = None,
     pinned_25g83_pins: dict[str, tuple[int, str]] | None = AUTHORITATIVE_25G83_RADIO_PINS,
+    expected_manifest_sha256: str | None = None,
 ) -> dict[str, object]:
     """Verify bundle, run offline firmware parsers, verify outputs, and publish atomically."""
     manifest, verified_files = load_and_verify_bundle(
-        bundle_dir, pinned_25g83_pins=pinned_25g83_pins
+        bundle_dir,
+        pinned_25g83_pins=pinned_25g83_pins,
+        expected_manifest_sha256=expected_manifest_sha256,
     )
     fw = _load_asahi_firmware() if firmware_modules is None else firmware_modules
 
@@ -2514,6 +2576,7 @@ def execute_offline_parse(
             "schema_version": SCHEMA_VERSION,
             "ok": True,
             "device_class": device_class,
+            "bundle_manifest_sha256": manifest.manifest_sha256,
             "manifest_entry_count": len(manifest_entries),
             "optional_asmedia_present": asmedia_bytes is not None,
             "outputs": {k: outputs[k] for k in sorted(outputs)},
@@ -2796,6 +2859,7 @@ def main(
     parser.add_argument("--bundle", required=True, action=_SingleValueAction)
     parser.add_argument("--output", required=True, action=_SingleValueAction)
     parser.add_argument("--result", required=True, action=_SingleValueAction)
+    parser.add_argument("--expected-manifest-sha256", required=False, action=_SingleValueAction)
 
     result_dir_fd: int | None = None
     result_name: str | None = None
@@ -2828,6 +2892,7 @@ def main(
             bundle_canonical,
             output_canonical,
             firmware_modules=firmware_modules,
+            expected_manifest_sha256=args.expected_manifest_sha256,
         )
         try:
             _write_result_json(result_dir_fd, result_name, payload, raise_on_error=True)
