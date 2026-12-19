@@ -625,6 +625,25 @@ class RequestValidationTests(unittest.TestCase):
         for canary in ("LOG_CANARY", "LOG_PASS", "LOG_Q"):
             self.assertNotIn(canary, captured_logs[0])
 
+        # B9: Redacting logging works on named loggers even when root.handlers == [] (lastResort)
+        saved_handlers = list(root_logger.handlers)
+        for h in saved_handlers:
+            root_logger.removeHandler(h)
+        stderr_capture = io.StringIO()
+        try:
+            with patch.object(sys, "stderr", stderr_capture), worker._redacting_logging():
+                logging.getLogger("omarchy_wifi").warning(
+                    "Authorization: Bearer %s https://u:LR_PASS@h/a?t=LR_Q",
+                    "NO_HANDLER_CANARY",
+                )
+        finally:
+            for h in saved_handlers:
+                root_logger.addHandler(h)
+        lr_out = stderr_capture.getvalue()
+        self.assertIn("[REDACTED]", lr_out)
+        for canary in ("NO_HANDLER_CANARY", "LR_PASS", "LR_Q"):
+            self.assertNotIn(canary, lr_out)
+
     def test_module_cli_subprocess_entrypoint(self):
         req_file = self.root / "subproc-req.json"
         res_file = self.root / "subproc-res.json"
@@ -764,7 +783,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
                         container={
                             "ContainerReference": "disk4",
                             "APFSContainerUUID": "44444444-4444-4444-8444-444444444444",
-                            "Volumes": [{"Roles": []}],
+                            "Volumes": [{"Roles": [], "CapacityInUse": 24576}],
                         },
                         os=[],
                     ),
@@ -1582,6 +1601,8 @@ class StubWorkerExecutionTests(unittest.TestCase):
             rc = worker.main(["--request", str(req_path), "--result", str(res_path)], upstream=upstream)
         self.assertEqual(rc, 1)
         self.assertIn("result_write_failed", err_buf.getvalue())
+        # B5: published vendorfw/ and asahi/ rolled back cleanly when result publication fails
+        self.assertEqual(list(out_dir.iterdir()), [])
 
     def test_b2_rejects_recovery_only_source_and_populated_or_mismatched_target(self):
         # Case 1: Recovery-only source OS with preboot=None fails BEFORE prepare_volume
@@ -1600,7 +1621,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
                     free=False,
                     type="Apple_APFS",
                     uuid=PART_UUID,
-                    container={"ContainerReference": "disk4", "Volumes": [{"Roles": []}]},
+                    container={"ContainerReference": "disk4", "Volumes": [{"Roles": [], "CapacityInUse": 24576}]},
                     os=[],
                 ),
             ]
@@ -1637,7 +1658,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
                     size=2_500_000_000,
                     container={
                         "ContainerReference": "disk4",
-                        "Volumes": [{"Roles": [], "MountPoint": str(populated_mount)}],
+                        "Volumes": [{"Roles": [], "CapacityInUse": 24576, "MountPoint": str(populated_mount)}],
                     },
                     os=[],
                 ),
@@ -1703,7 +1724,7 @@ class StubWorkerExecutionTests(unittest.TestCase):
                     uuid=PART_UUID,
                     offset=8192,
                     size=2_500_000_000,
-                    container={"ContainerReference": "disk4", "Volumes": [{"Roles": []}]},
+                    container={"ContainerReference": "disk4", "Volumes": [{"Roles": [], "CapacityInUse": 24576}]},
                     os=[],
                 ),
             ]
@@ -1715,6 +1736,50 @@ class StubWorkerExecutionTests(unittest.TestCase):
         self.assertEqual(rc4, 1)
         self.assertEqual(res4["error"]["code"], "target_partition_geometry_mismatch")
         self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls4))
+
+        # Case 5 (B2): Missing CapacityInUse on roleless target volume fails closed (unknown usage)
+        def unknown_usage_target():
+            return [
+                SimpleNamespace(
+                    name="disk0s2",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=SOURCE_PART_UUID,
+                    container={"ContainerReference": "disk3", "Volumes": [{"Roles": ["System"]}]},
+                    os=[],
+                ),
+                SimpleNamespace(
+                    name="disk0s4",
+                    free=False,
+                    type="Apple_APFS",
+                    uuid=PART_UUID,
+                    container={"ContainerReference": "disk4", "Volumes": [{"Roles": []}]},
+                    os=[],
+                ),
+            ]
+
+        upstream5, calls5, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=lambda *a: None, parts_factory=unknown_usage_target
+        )
+        rc5, res5, _, _ = self._run_cli(upstream5)
+        self.assertEqual(rc5, 1)
+        self.assertEqual(res5["error"]["code"], "target_partition_not_empty")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls5))
+
+        # Case 6 (B2): Source AdminUserRecoveryInfo.plist missing GeneratedUID/RealName fails BEFORE mutation
+        admin_plist = self.source_preboot / SOURCE_VGID / "var/db/AdminUserRecoveryInfo.plist"
+        saved_plist = admin_plist.read_bytes()
+        try:
+            admin_plist.write_bytes(plistlib.dumps({"alice": {"GeneratedUID": ""}}))
+            upstream6, calls6, _, _ = self._build_upstream(
+                device_class="j715ap", collect_fn=lambda *a: None
+            )
+            rc6, res6, _, _ = self._run_cli(upstream6)
+            self.assertEqual(rc6, 1)
+            self.assertEqual(res6["error"]["code"], "source_os_invalid")
+            self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls6))
+        finally:
+            admin_plist.write_bytes(saved_plist)
 
     def test_b3_local_ipsw_staged_to_private_work_dir_and_urlcache_redirects_confined(self):
         ipsw_box = self.root / "pinned-local-ipsw"
@@ -1923,28 +1988,182 @@ class StubWorkerExecutionTests(unittest.TestCase):
             worker._validate_restore_bundle_path(str(sym_pb / "absent-vgid"), "./Restore")
         self.assertEqual(ctx_parent.exception.code, "unsafe_restore_bundle")
 
-        # _replace_confined_regular_at stages atomically and handles ENOSPC fallback on regular files
+        # _replace_confined_regular_at stages atomically and handles pre-replace ENOSPC fallback
         box = self.root / "b4-replace"
         box.mkdir(mode=0o700)
         (box / "src.bin").write_bytes(b"NEW-CONTENT")
         (box / "dst.bin").write_bytes(b"OLD-CONTENT")
         box_fd = os.open(box, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
-            orig_copy = worker._atomic_copy_at
+            orig_stage = worker._stage_copy_before_replace
             attempts = {"n": 0}
 
-            def enospc_once(sfd, sname, dfd, dname, *, mode=0o600):
+            def enospc_once(sfd, sname, dfd, *, mode=0o644):
                 attempts["n"] += 1
                 if attempts["n"] == 1:
                     raise OSError(errno.ENOSPC, "no space left on stub container")
-                return orig_copy(sfd, sname, dfd, dname, mode=mode)
+                return orig_stage(sfd, sname, dfd, mode=mode)
 
-            with patch.object(worker, "_atomic_copy_at", side_effect=enospc_once):
+            with patch.object(worker, "_stage_copy_before_replace", side_effect=enospc_once):
                 worker._replace_confined_regular_at(box_fd, "src.bin", box_fd, "dst.bin")
             self.assertEqual(attempts["n"], 2)
             self.assertEqual((box / "dst.bin").read_bytes(), b"NEW-CONTENT")
+
+            # B4: Post-replace fsync(target_dir_fd) ENOSPC must NEVER delete the already-replaced image
+            (box / "src2.bin").write_bytes(b"FINAL-CONTENT")
+            orig_fsync = os.fsync
+
+            def fail_dir_fsync(fd):
+                if fd == box_fd:
+                    raise OSError(errno.ENOSPC, "dir fsync enospc")
+                return orig_fsync(fd)
+
+            with (
+                patch.object(os, "fsync", side_effect=fail_dir_fsync),
+                self.assertRaises(OSError),
+            ):
+                worker._replace_confined_regular_at(box_fd, "src2.bin", box_fd, "dst.bin")
+            self.assertTrue((box / "dst.bin").exists())
+            self.assertEqual((box / "dst.bin").read_bytes(), b"FINAL-CONTENT")
+
+            # B4: Symlinked ancestor of an existing pb_vgid fails closed unconditionally
+            existing_vgid = real_pb / "existing-vgid"
+            existing_vgid.mkdir(mode=0o700)
+            with self.assertRaises(worker.StubWorkerError) as ctx_exist_anc:
+                worker._validate_restore_bundle_path(str(sym_pb / "existing-vgid"), "./Restore")
+            self.assertEqual(ctx_exist_anc.exception.code, "unsafe_restore_bundle")
         finally:
             os.close(box_fd)
+
+    def test_round4_b5_b6_b7_b8_umask_launcher_exec_default_assets_disjoint_and_normal_detach_stdev(
+        self,
+    ):
+        # B6: Non-executable step2_launcher.sh fails closed BEFORE prepare_volume
+        noexec_assets = self._make_assets_dir(complete=True)
+        os.chmod(
+            noexec_assets / "step2/Finish Installation.app/Contents/MacOS/step2_launcher.sh",
+            0o644,
+        )
+        upstream_ne, calls_ne, _, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=lambda *a: None
+        )
+        rc_ne, res_ne, _, _ = self._run_cli(upstream_ne, assets_dir=str(noexec_assets))
+        self.assertEqual(rc_ne, 1)
+        self.assertEqual(res_ne["error"]["code"], "unsafe_assets")
+        self.assertFalse(any(c[0] == "stub.prepare_volume" for c in calls_ne))
+
+        # B6/N2: Under helper umask(0o077), staged step2/ dirs stay 0755 & launcher stays 0755,
+        # and stub install_files runs under umask 0022 while restoring caller's umask afterwards.
+        observed_umasks: list[int] = []
+
+        def collect_min(stub_ins, pkg, fake_stub):
+            pkg.add_file("brcm/x.bin", ReferenceFWFile("brcm/x.bin", b"ok"))
+            with tarfile.open("all_firmware.tar.gz", "w:gz") as fallback:
+                info = tarfile.TarInfo("fud_firmware/x")
+                info.size = 2
+                fallback.addfile(info, io.BytesIO(b"ok"))
+
+        upstream_um, _, fake_stub_um, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=collect_min
+        )
+        orig_install_files = fake_stub_um.StubInstaller.install_files
+
+        def capture_umask_install(self_inst, cur_os):
+            cur_mask = os.umask(0o022)
+            os.umask(cur_mask)
+            observed_umasks.append(cur_mask)
+            return orig_install_files(self_inst, cur_os)
+
+        fake_stub_um.StubInstaller.install_files = capture_umask_install
+        good_assets = self._make_assets_dir(complete=True)
+        prev_umask = os.umask(0o077)
+        try:
+            rc_um, res_um, work_um, _ = self._run_cli(upstream_um, assets_dir=str(good_assets))
+            after_umask = os.umask(prev_umask)
+            os.umask(after_umask)
+        finally:
+            os.umask(prev_umask)
+        self.assertEqual(rc_um, 0)
+        self.assertTrue(res_um["ok"])
+        self.assertEqual(observed_umasks, [0o022])
+        self.assertEqual(after_umask, 0o077)
+        self.assertEqual(stat.S_IMODE((work_um / "step2").stat().st_mode), 0o755)
+        self.assertEqual(
+            stat.S_IMODE((work_um / "step2/Finish Installation.app/Contents/MacOS").stat().st_mode),
+            0o755,
+        )
+        self.assertEqual(
+            stat.S_IMODE(
+                (work_um / "step2/Finish Installation.app/Contents/MacOS/step2_launcher.sh").stat().st_mode
+            ),
+            0o755,
+        )
+
+        # B5: Invalid stub identity fails BEFORE publishing anything into output_dir
+        upstream_id, _, fake_stub_id, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=collect_min
+        )
+        orig_check = fake_stub_id.StubInstaller.check_volume
+
+        def bad_boot_obj(self_inst):
+            orig_check(self_inst)
+            self_inst.boot_obj_path = ""
+
+        fake_stub_id.StubInstaller.check_volume = bad_boot_obj
+        rc_id, res_id, _, out_id = self._run_cli(upstream_id)
+        self.assertEqual(rc_id, 1)
+        self.assertEqual(res_id["error"]["code"], "stub_identity_invalid")
+        self.assertEqual(list(out_id.iterdir()), [])
+
+        # B7: Default assets_dir (from stub.__file__) overlapping --result fails without writing --result
+        default_assets = self._make_assets_dir(complete=True)
+        os.chmod(default_assets, 0o700)
+        upstream_def, _, fake_stub_def, _ = self._build_upstream(
+            device_class="j715ap", collect_fn=collect_min
+        )
+        fake_stub_def.__file__ = str(default_assets / "stub.py")
+        work_def, out_def = self._fresh_dirs()
+        req_def = self.root / "b7-def-req.json"
+        res_inside_assets = default_assets / "keep-asset.json"
+        res_inside_assets.write_text("preserve-default-asset", encoding="utf-8")
+        req_def.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "target_partition": "disk0s4",
+                    "expected_partition_uuid": PART_UUID,
+                    "source_os_vgid": SOURCE_VGID,
+                    "ipsw": {"version": "26.6.2", "url": VALID_IPSW_URL},
+                    "work_dir": str(work_def),
+                    "output_dir": str(out_def),
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch.object(omarchy_apple_aea, "decoder", return_value="/private/bin/decoder"):
+            rc_def = worker.main(
+                ["--request", str(req_def), "--result", str(res_inside_assets)],
+                upstream=upstream_def,
+            )
+        self.assertEqual(rc_def, 2)
+        self.assertEqual(res_inside_assets.read_text(encoding="utf-8"), "preserve-default-asset")
+
+        # B8: Normal hdiutil detach verifies recorded st_dev BEFORE calling hdiutil detach
+        mp = self.root / "b8-normal-detach"
+        mp.mkdir(mode=0o700)
+        invoked: list[list[str]] = []
+        proxy = worker._RecoveryMountTracker(
+            SimpleNamespace(run=lambda cmd, *a, **kw: invoked.append(cmd) or subprocess.CompletedProcess(cmd, 0)),
+            mountpoint=str(mp),
+        )
+        proxy.mounted_by_us = True
+        proxy.parent_dev = 100
+        proxy.attached_dev = 200
+        # Current lstat has real st_dev != 200 (and 200 != 100), so detach must refuse without calling hdiutil
+        with self.assertRaises(worker.StubWorkerError) as ctx_norm:
+            proxy.run(["hdiutil", "detach", "-quiet", str(mp)])
+        self.assertEqual(ctx_norm.exception.code, "ramdisk_detach_failed")
+        self.assertEqual(invoked, [])
 
 
 if __name__ == "__main__":

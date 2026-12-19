@@ -501,7 +501,8 @@ class StubWorkerError(RuntimeError):
 class InvalidRequestError(StubWorkerError):
     """Raised when CLI arguments or the JSON request fail strict validation."""
 
-    def __init__(self, message: str, code: str = "invalid_request"):
+    def __init__(self, message: str, code: str = "invalid_request", *, result_unsafe: bool = False):
+        self.result_unsafe = result_unsafe
         super().__init__(code, message)
 
 
@@ -634,12 +635,50 @@ def _redacting_logging():
     for handler in list(root_logger.handlers):
         handler.addFilter(redactor)
         attached_handlers.append(handler)
+    last_resort = getattr(logging, "lastResort", None)
+    if isinstance(last_resort, logging.Handler):
+        last_resort.addFilter(redactor)
+        attached_handlers.append(last_resort)
+
+    old_factory = logging.getLogRecordFactory()
+
+    def _redacting_record_factory(*args, **kwargs):
+        record = old_factory(*args, **kwargs)
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        record.msg = sanitize_message(rendered, MAX_ERROR_MESSAGE_CHARS)
+        record.args = ()
+        if record.exc_info:
+            exc_val = record.exc_info[1] if len(record.exc_info) >= 2 else None
+            record.exc_info = None
+            record.exc_text = (
+                sanitize_message(exc_val, MAX_ERROR_MESSAGE_CHARS)
+                if exc_val is not None
+                else None
+            )
+        elif record.exc_text:
+            record.exc_text = sanitize_message(record.exc_text, MAX_ERROR_MESSAGE_CHARS)
+        return record
+
+    logging.setLogRecordFactory(_redacting_record_factory)
     try:
         yield redactor
     finally:
+        logging.setLogRecordFactory(old_factory)
         root_logger.removeFilter(redactor)
         for handler in attached_handlers:
             handler.removeFilter(redactor)
+
+
+@contextlib.contextmanager
+def _with_umask(mask: int):
+    previous = os.umask(mask)
+    try:
+        yield
+    finally:
+        os.umask(previous)
 
 
 def _record_warning(warnings: list[dict[str, str]], code: str, message: str) -> None:
@@ -1437,28 +1476,33 @@ def _paths_overlap(a: Path, b: Path) -> bool:
 
 
 def _require_all_paths_disjoint(
-    request_path: Path,
-    result_path: Path,
+    request_path: Path | None,
+    result_path: Path | None,
     work_dir: Path,
     output_dir: Path,
     *,
     local_ipsw_path: Path | None = None,
     assets_dir: Path | None = None,
+    extra_paths: tuple[tuple[str, Path], ...] = (),
 ) -> None:
-    labelled: list[tuple[str, Path]] = [
-        ("--request", request_path),
-        ("--result", result_path),
-        ("work_dir", work_dir),
-        ("output_dir", output_dir),
-    ]
+    labelled: list[tuple[str, Path]] = []
+    if request_path is not None:
+        labelled.append(("--request", request_path))
+    if result_path is not None:
+        labelled.append(("--result", result_path))
+    labelled.extend((("work_dir", work_dir), ("output_dir", output_dir)))
     if local_ipsw_path is not None:
         labelled.append(("ipsw.url", local_ipsw_path))
     if assets_dir is not None:
         labelled.append(("assets_dir", assets_dir))
+    labelled.extend(extra_paths)
     for idx, (label_a, path_a) in enumerate(labelled):
         for label_b, path_b in labelled[idx + 1 :]:
             if _paths_overlap(path_a, path_b):
-                raise InvalidRequestError(f"{label_a} and {label_b} must be disjoint paths")
+                raise InvalidRequestError(
+                    f"{label_a} and {label_b} must be disjoint paths",
+                    result_unsafe=("--result" in (label_a, label_b)),
+                )
 
 
 def _valid_console_user(value: str) -> str | None:
@@ -1654,6 +1698,34 @@ class _RecoveryMountTracker:
         if is_attach and self._replace_image is not None:
             orig, decrypted = self._replace_image
             cmd = [decrypted if part == orig else part for part in cmd]
+        if is_detach:
+            if not self.mounted_by_us:
+                raise StubWorkerError(
+                    "ramdisk_detach_failed",
+                    "refusing to detach recovery mountpoint not mounted by this worker",
+                )
+            try:
+                cur_info = os.lstat(self._mountpoint)
+            except OSError as error:
+                raise StubWorkerError(
+                    "ramdisk_detach_failed",
+                    f"could not inspect recovery mountpoint before detach: {sanitize_message(error)}",
+                ) from error
+            if stat.S_ISLNK(cur_info.st_mode) or not stat.S_ISDIR(cur_info.st_mode):
+                raise StubWorkerError(
+                    "ramdisk_detach_failed",
+                    "refusing to detach non-directory or symlinked recovery mountpoint",
+                )
+            if (
+                self.attached_dev is not None
+                and self.parent_dev is not None
+                and self.attached_dev != self.parent_dev
+                and cur_info.st_dev != self.attached_dev
+            ):
+                raise StubWorkerError(
+                    "ramdisk_detach_failed",
+                    "recovery mountpoint device changed; refusing to detach unowned mount",
+                )
         result = self._module.run(cmd, *args, **kwargs)
         if is_attach and getattr(result, "returncode", 0) == 0:
             self.mounted_by_us = True
@@ -1950,18 +2022,26 @@ def _validate_restore_bundle_path(
     """Strictly confine bootcaches['bless2']['RestoreBundlePath'] inside pb_vgid using O_NOFOLLOW."""
     parts = _parse_restore_bundle_parts(raw_path)
     root = Path(pb_vgid)
+    # Unconditionally reject non-system symlink ancestors and symlinked root/parent (B4).
+    try:
+        _reject_symlink_ancestors(root, "Preboot volume root", leaf_must_exist=require_exists)
+    except InvalidRequestError as error:
+        raise StubWorkerError("unsafe_restore_bundle", error.safe_message) from error
+    try:
+        parent_info = os.lstat(root.parent)
+    except FileNotFoundError:
+        parent_info = None
+    except OSError as error:
+        raise StubWorkerError(
+            "unsafe_restore_bundle", f"Preboot parent cannot be inspected: {sanitize_message(error)}"
+        ) from error
+    if parent_info is not None and (stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode)):
+        raise StubWorkerError("unsafe_restore_bundle", "Preboot parent is not a real directory")
     try:
         root_info = os.lstat(root)
     except FileNotFoundError:
         if require_exists:
             raise StubWorkerError("unsafe_restore_bundle", "Preboot volume root is missing") from None
-        # Even before Preboot VGID directory is created, ensure its parent is not a symlink.
-        try:
-            parent_info = os.lstat(root.parent)
-        except FileNotFoundError:
-            parent_info = None
-        if parent_info is not None and (stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode)):
-            raise StubWorkerError("unsafe_restore_bundle", "Preboot parent is not a real directory")
         return root.joinpath(*parts)
     if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
         raise StubWorkerError("unsafe_restore_bundle", "Preboot volume root is not a real directory")
@@ -2001,6 +2081,7 @@ def _validate_restore_bundle_path(
 
 def _open_restore_bundle_dir_fd(pb_vgid: str, raw_path: object) -> tuple[int, Path]:
     """Open RestoreBundlePath leaf directory strictly via O_NOFOLLOW at every component."""
+    _validate_restore_bundle_path(pb_vgid, raw_path, require_exists=True)
     parts = _parse_restore_bundle_parts(raw_path)
     root = Path(pb_vgid)
     try:
@@ -2034,6 +2115,56 @@ def _open_restore_bundle_dir_fd(pb_vgid: str, raw_path: object) -> tuple[int, Pa
         raise
 
 
+def _stage_copy_before_replace(
+    src_dir_fd: int,
+    src_name: str,
+    target_dir_fd: int,
+    *,
+    mode: int,
+) -> str:
+    """Copy src_name into an exclusive temp file inside target_dir_fd, fsync, and return tmp_name."""
+    src_fd = _openat_regular_readonly(src_dir_fd, src_name, src_name)
+    tmp_name = f".omarchy-replace-{secrets.token_hex(8)}"
+    dst_fd = -1
+    created = False
+    try:
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | os.O_CLOEXEC
+        )
+        dst_fd = os.open(tmp_name, flags, 0o600, dir_fd=target_dir_fd)
+        created = True
+        while True:
+            chunk = os.read(src_fd, 1024 * 1024)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                n = os.write(dst_fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write")
+                written += n
+        os.fsync(dst_fd)
+        os.fchmod(dst_fd, mode)
+        os.close(dst_fd)
+        dst_fd = -1
+        created = False
+        return tmp_name
+    finally:
+        os.close(src_fd)
+        if dst_fd >= 0:
+            os.close(dst_fd)
+        if created:
+            try:
+                os.unlink(tmp_name, dir_fd=target_dir_fd)
+            except OSError:
+                pass
+
+
 def _replace_confined_regular_at(
     src_dir_fd: int,
     src_name: str,
@@ -2042,12 +2173,13 @@ def _replace_confined_regular_at(
     *,
     mode: int = 0o644,
 ) -> None:
-    """Replace a confined regular file atomically, falling back to unlink-first only on ENOSPC.
+    """Replace a confined regular file atomically, falling back to unlink-first only on pre-replace ENOSPC.
 
     On space-constrained APFS stub containers, a large decrypted macOS BaseSystem image
     cannot always coexist beside the encrypted copy during staging. When staging hits
-    ENOSPC, we re-verify via fstatat that the target is still a confined regular file
-    before unlinking and writing the verified replacement.
+    ENOSPC *before* os.replace publishes the new file, we re-verify via fstatat that the
+    target is still a confined regular file before unlinking and writing the replacement.
+    Post-replace fsync errors NEVER trigger unlink-first fallback.
     """
     try:
         target_info = os.lstat(target_name, dir_fd=target_dir_fd)
@@ -2055,8 +2187,9 @@ def _replace_confined_regular_at(
         raise StubWorkerError("unsafe_restore_bundle", f"target image is missing: {target_name}") from error
     if not stat.S_ISREG(target_info.st_mode):
         raise StubWorkerError("unsafe_restore_bundle", f"refusing to replace non-regular image: {target_name}")
+
     try:
-        _atomic_copy_at(src_dir_fd, src_name, target_dir_fd, target_name, mode=mode)
+        tmp_name = _stage_copy_before_replace(src_dir_fd, src_name, target_dir_fd, mode=mode)
     except OSError as error:
         if error.errno != errno.ENOSPC:
             raise
@@ -2064,7 +2197,18 @@ def _replace_confined_regular_at(
         if not stat.S_ISREG(recheck.st_mode):
             raise StubWorkerError("unsafe_restore_bundle", f"target image changed type: {target_name}") from error
         os.unlink(target_name, dir_fd=target_dir_fd)
-        _atomic_copy_at(src_dir_fd, src_name, target_dir_fd, target_name, mode=mode)
+        tmp_name = _stage_copy_before_replace(src_dir_fd, src_name, target_dir_fd, mode=mode)
+
+    try:
+        os.replace(tmp_name, target_name, src_dir_fd=target_dir_fd, dst_dir_fd=target_dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=target_dir_fd)
+        except OSError:
+            pass
+        raise
+    # Post-replace fsync runs outside the ENOSPC unlink fallback so a published image is never deleted.
+    os.fsync(target_dir_fd)
 
 
 def _decrypt_into_tempdir(image: str, temp_dir: Path, counter: int) -> Path:
@@ -2573,6 +2717,8 @@ def _validate_and_copy_tree_at(src_dir_fd: int, dst_dir_fd: int) -> None:
                 os.close(child_src)
                 raise
             try:
+                # Explicitly set 0755 so a restrictive caller umask (0077) cannot create 0700 app dirs.
+                os.fchmod(child_dst, 0o755)
                 _validate_and_copy_tree_at(child_src, child_dst)
             finally:
                 os.close(child_src)
@@ -2635,6 +2781,12 @@ def _validate_assets_tree_complete(assets_dir: Path) -> None:
                     _validate_asset_stat(leaf_info, rel_file)
                     if not stat.S_ISREG(leaf_info.st_mode):
                         raise StubWorkerError("unsafe_assets", f"{rel_file} must be a regular file")
+                    if rel_file.endswith("/Contents/MacOS/step2_launcher.sh") and (
+                        leaf_info.st_mode & 0o111
+                    ) == 0:
+                        raise StubWorkerError(
+                            "unsafe_assets", f"{rel_file} must have executable permissions"
+                        )
                 finally:
                     if close_parent:
                         os.close(parent_fd)
@@ -2661,6 +2813,7 @@ def _stage_stub_assets(assets_dir: Path | None, work_dir_fd: int) -> None:
             os.close(src_step2)
             raise
         try:
+            os.fchmod(dst_step2, 0o755)
             _validate_and_copy_tree_at(src_step2, dst_step2)
         finally:
             os.close(src_step2)
@@ -3242,15 +3395,21 @@ def _stage_firmware_outputs(
     except BaseException:
         if stage_fd >= 0:
             os.close(stage_fd)
+        rollback_errors: list[str] = []
         for pub in published_dirs:
             try:
                 _rmtree_at(output_dir_fd, pub)
-            except OSError:
-                pass
+            except OSError as cleanup_err:
+                rollback_errors.append(f"{pub}: {sanitize_message(cleanup_err)}")
         try:
             _rmtree_at(output_dir_fd, stage_name)
-        except OSError:
-            pass
+        except OSError as cleanup_err:
+            rollback_errors.append(f"{stage_name}: {sanitize_message(cleanup_err)}")
+        if rollback_errors:
+            logging.error(
+                "firmware staging rollback encountered cleanup error(s): %s",
+                "; ".join(rollback_errors),
+            )
         raise
 
     return {
@@ -3328,6 +3487,20 @@ def _verify_source_os_preboot_ready(source_os) -> None:
             "source_os_invalid",
             "source macOS AdminUserRecoveryInfo.plist contains no admin user records",
         )
+    for username, record in parsed.items():
+        if (
+            not isinstance(username, str)
+            or not username
+            or not isinstance(record, dict)
+            or not isinstance(record.get("GeneratedUID"), str)
+            or not record["GeneratedUID"]
+            or not isinstance(record.get("RealName"), str)
+            or not record["RealName"]
+        ):
+            raise StubWorkerError(
+                "source_os_invalid",
+                "source macOS AdminUserRecoveryInfo.plist entry lacks valid GeneratedUID or RealName",
+            )
 
 
 def _resolve_target_and_source(request: WorkerRequest, parts):
@@ -3435,7 +3608,12 @@ def _resolve_target_and_source(request: WorkerRequest, parts):
                 "target_partition APFS volume is encrypted and cannot be overwritten as an empty stub",
             )
         used_bytes = vol.get("CapacityInUse")
-        if type(used_bytes) is int and used_bytes > TARGET_EMPTY_VOLUME_MAX_USED_BYTES:
+        if type(used_bytes) is not int or used_bytes < 0:
+            raise StubWorkerError(
+                "target_partition_not_empty",
+                "target_partition APFS volume usage is missing or unverifiable",
+            )
+        if used_bytes > TARGET_EMPTY_VOLUME_MAX_USED_BYTES:
             raise StubWorkerError(
                 "target_partition_not_empty",
                 "target_partition APFS volume already contains data",
@@ -3482,10 +3660,39 @@ def _without_ipsw_base():
             os.environ.pop("IPSW_BASE", None)
 
 
+def _build_verified_stub_summary(installer, request: WorkerRequest) -> dict[str, object]:
+    osi = getattr(installer, "osi", None)
+    vgid = getattr(osi, "vgid", None)
+    if not isinstance(vgid, str) or UUID_PATTERN.fullmatch(vgid) is None:
+        raise StubWorkerError("stub_identity_invalid", "stub volume group UUID is invalid")
+
+    boot_obj_path = getattr(installer, "boot_obj_path", None)
+    if not isinstance(boot_obj_path, str) or not boot_obj_path:
+        raise StubWorkerError("stub_identity_invalid", "stub boot object path is missing")
+
+    return {
+        "partition": request.target_partition,
+        "volume_group_uuid": vgid.upper(),
+        "system_volume": getattr(osi, "sys_volume", None),
+        "system_mount": getattr(osi, "system", None),
+        "preboot_volume_group_uuid": (
+            getattr(osi, "preboot_vgid", None).upper()
+            if isinstance(getattr(osi, "preboot_vgid", None), str)
+            else None
+        ),
+        "boot_object_path": boot_obj_path,
+        "iapm_path": getattr(installer, "iapm_path", None),
+        "step2_sh_path": getattr(installer, "step2_sh", None),
+        "icon_path": getattr(installer, "icon_path", None),
+        "ipsw_version": request.ipsw.version,
+    }
+
+
 def execute_request(
     request: WorkerRequest,
     *,
     upstream: UpstreamModules | None = None,
+    extra_disjoint_paths: tuple[tuple[str, Path], ...] = (),
 ) -> dict[str, object]:
     """Execute one validated stub-and-firmware request and return structured result."""
     modules = _load_upstream_modules() if upstream is None else upstream
@@ -3501,7 +3708,7 @@ def execute_request(
         _require_directory_empty(work_dir_fd, "work_dir")
         _require_directory_empty(output_dir_fd, "output_dir")
 
-        # Pre-mutation validations: Step 2 env, decoder admission, assets, local IPSW pin.
+        # Pre-mutation validations: Step 2 env, decoder admission, assets + disjointness, local IPSW pin.
         _validate_step2_environment()
         try:
             omarchy_apple_aea.decoder()
@@ -3516,6 +3723,15 @@ def execute_request(
                 if candidate.is_dir():
                     assets_dir = _validate_assets_directory(str(candidate), "assets_dir")
         if assets_dir is not None:
+            _require_all_paths_disjoint(
+                None,
+                None,
+                request.work_dir,
+                request.output_dir,
+                local_ipsw_path=Path(request.ipsw.url) if request.ipsw.url.startswith("/") else None,
+                assets_dir=assets_dir,
+                extra_paths=extra_disjoint_paths,
+            )
             _validate_assets_tree_complete(assets_dir)
 
         staged_ipsw = _stage_verified_local_ipsw(request.ipsw, work_dir_fd, request.work_dir)
@@ -3572,9 +3788,15 @@ def execute_request(
                 dutil.get_info()
                 osinfo, target_part, cur_os = refresh_and_resolve()
                 installer.osinfo = osinfo
-                installer.prepare_volume(target_part)
-                installer.check_volume()
-                installer.install_files(cur_os)
+                # Match omarchy_stage1.py:220-228 so helper umask(0o077) does not make stub
+                # System/Preboot/Recovery directories inaccessible while private outputs use fchmod.
+                with _with_umask(0o022):
+                    installer.prepare_volume(target_part)
+                    installer.check_volume()
+                    installer.install_files(cur_os)
+
+            # Validate stub identity BEFORE publishing anything into output_dir (B5).
+            stub_summary = _build_verified_stub_summary(installer, request)
 
             if request.collect_firmware:
                 vendorfw_rel = f"vendorfw-{secrets.token_hex(8)}"
@@ -3611,31 +3833,6 @@ def execute_request(
         os.close(work_dir_fd)
         os.close(output_dir_fd)
 
-    osi = getattr(installer, "osi", None)
-    vgid = getattr(osi, "vgid", None)
-    if not isinstance(vgid, str) or UUID_PATTERN.fullmatch(vgid) is None:
-        raise StubWorkerError("stub_identity_invalid", "stub volume group UUID is invalid")
-
-    boot_obj_path = getattr(installer, "boot_obj_path", None)
-    if not isinstance(boot_obj_path, str) or not boot_obj_path:
-        raise StubWorkerError("stub_identity_invalid", "stub boot object path is missing")
-
-    stub_summary = {
-        "partition": request.target_partition,
-        "volume_group_uuid": vgid.upper(),
-        "system_volume": getattr(osi, "sys_volume", None),
-        "system_mount": getattr(osi, "system", None),
-        "preboot_volume_group_uuid": (
-            getattr(osi, "preboot_vgid", None).upper()
-            if isinstance(getattr(osi, "preboot_vgid", None), str)
-            else None
-        ),
-        "boot_object_path": boot_obj_path,
-        "iapm_path": getattr(installer, "iapm_path", None),
-        "step2_sh_path": getattr(installer, "step2_sh", None),
-        "icon_path": getattr(installer, "icon_path", None),
-        "ipsw_version": request.ipsw.version,
-    }
     return {
         "schema_version": SCHEMA_VERSION,
         "ok": True,
@@ -3719,6 +3916,28 @@ def _result_overlaps_raw_paths(result_canonical: Path, raw: object) -> bool:
     return False
 
 
+def _rollback_published_outputs(output_dir: Path) -> list[str]:
+    """Remove published vendorfw/ and asahi/ after a result-write failure; return any cleanup errors."""
+    errors: list[str] = []
+    try:
+        out_fd = _open_dir_fd(output_dir, "output_dir", require_private_0700=True)
+    except Exception as error:
+        return [f"open output_dir: {sanitize_message(error)}"]
+    try:
+        for top_dir in ("vendorfw", "asahi"):
+            try:
+                _rmtree_at(out_fd, top_dir)
+            except OSError as error:
+                errors.append(f"{top_dir}: {sanitize_message(error)}")
+        try:
+            os.fsync(out_fd)
+        except OSError as error:
+            errors.append(f"fsync output_dir: {sanitize_message(error)}")
+    finally:
+        os.close(out_fd)
+    return errors
+
+
 def main(argv: list[str] | None = None, *, upstream: UpstreamModules | None = None) -> int:
     parser = _SanitizedArgumentParser(
         prog="omarchy_stub_worker",
@@ -3773,11 +3992,24 @@ def main(argv: list[str] | None = None, *, upstream: UpstreamModules | None = No
                 assets_dir=request.assets_dir,
             )
             result_safe_to_write = True
-            payload = execute_request(request, upstream=upstream)
-            _write_result_json(result_dir_fd, result_name, payload, raise_on_error=True)
+            payload = execute_request(
+                request,
+                upstream=upstream,
+                extra_disjoint_paths=(("--request", request_canonical), ("--result", result_canonical)),
+            )
+            try:
+                _write_result_json(result_dir_fd, result_name, payload, raise_on_error=True)
+            except StubWorkerError as write_error:
+                rollback_errors = _rollback_published_outputs(request.output_dir)
+                if rollback_errors:
+                    raise StubWorkerError(
+                        "result_write_failed",
+                        f"{write_error.safe_message}; output rollback failed: {'; '.join(rollback_errors)}",
+                    ) from write_error
+                raise
             return 0
         except InvalidRequestError as error:
-            if result_safe_to_write:
+            if result_safe_to_write and not error.result_unsafe:
                 _write_result_json(
                     result_dir_fd,
                     result_name,

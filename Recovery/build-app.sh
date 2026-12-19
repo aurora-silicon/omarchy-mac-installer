@@ -7,7 +7,7 @@ OUT="${2:-build}"
 export OMARCHY_RECOVERY_BUILD="$MODE"
 
 # Validate $OUT, its ancestors, $APP, and pre-existing build outputs BEFORE any write, mkdir, or codesign.
-script_dir_x=$(pwd -P; printf x)
+script_dir_x="$(pwd -P && printf x)" || exit 1
 script_dir=${script_dir_x%$'\nx'}
 if [[ -z "$OUT" || "$OUT" == *$'\n'* ]]; then
   echo 'Recovery output path is invalid' >&2
@@ -75,9 +75,11 @@ check_regular_file_slot() {
 }
 
 check_no_non_system_symlinks "$logical_out"
+check_directory_slot "$OUT"
 APP="$OUT/Omarchy Installer.app"
 logical_app="$logical_out/Omarchy Installer.app"
 for dir_slot in \
+  "$logical_out" \
   "$logical_app" \
   "$logical_app/Contents" \
   "$logical_app/Contents/MacOS" \
@@ -159,7 +161,7 @@ if [[ "$MODE" == "recovery" ]]; then
     echo 'Recovery app bundle or output directory is missing or a symbolic link' >&2
     exit 1
   fi
-  abs_out_dir_x=$(cd -- "$OUT" && pwd -P; printf x)
+  abs_out_dir_x="$(cd -- "$OUT" && pwd -P && printf x)" || exit 1
   abs_out_dir=${abs_out_dir_x%$'\nx'}
   abs_app="$abs_out_dir/Omarchy Installer.app"
   abs_out="$abs_out_dir/omarchy-recovery-app.json"
