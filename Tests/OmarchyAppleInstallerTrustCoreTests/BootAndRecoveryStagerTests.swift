@@ -717,6 +717,151 @@
       XCTAssertFalse(try freshStore.isConsumed(key: targetBinding.canonicalKey))
     }
 
+    func testDefaultInSessionInstallConfWritersShareReplayStoreAcrossInstances() throws {
+      let tempRoot = FileManager.default.temporaryDirectory
+        .appendingPathComponent("omarchy-default-store-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+      let espDir = tempRoot.appendingPathComponent("ESP", isDirectory: true)
+      try FileManager.default.createDirectory(at: espDir, withIntermediateDirectories: true)
+
+      let uniqueStoreID = "disk\(UInt32.random(in: 100...99_999))"
+      let targetBinding = InSessionInstallConfTargetBinding(
+        storeIdentifier: uniqueStoreID,
+        offsetBytes: 100_000_000_000,
+        lengthBytes: 100_000_000_000
+      )
+      let espPartition = InstallConfESPPartition(
+        identifier: "\(uniqueStoreID)s5",
+        storeIdentifier: uniqueStoreID,
+        type: "EFI",
+        name: "EFI - OMARC",
+        offsetBytes: 102_500_000_000,
+        lengthBytes: 524_288_000
+      )
+      let openESP: @Sendable (String, URL) throws -> Int32 = { _, url in
+        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw InstallConfESPError.mountFailed }
+        return fd
+      }
+
+      // Neither writer injects a consumptionStore; both must share the default store.
+      let writerOne = InSessionInstallConfWriter(
+        approvedTarget: targetBinding,
+        partitionsProvider: { _ in [espPartition] },
+        openMount: openESP
+      )
+      let writerTwo = InSessionInstallConfWriter(
+        approvedTarget: targetBinding,
+        partitionsProvider: { _ in [espPartition] },
+        openMount: openESP
+      )
+      let conf = try InstallConf(encrypt: true, lane: "edge")
+      let first = try writerOne.write(
+        conf,
+        storeIdentifier: targetBinding.storeIdentifier,
+        offsetBytes: targetBinding.offsetBytes,
+        lengthBytes: targetBinding.lengthBytes,
+        mountedAt: espDir
+      )
+      XCTAssertEqual(first, .recorded)
+
+      XCTAssertThrowsError(
+        try writerTwo.write(
+          try InstallConf(encrypt: false, lane: "edge"),
+          storeIdentifier: targetBinding.storeIdentifier,
+          offsetBytes: targetBinding.offsetBytes,
+          lengthBytes: targetBinding.lengthBytes,
+          mountedAt: espDir
+        )
+      ) {
+        XCTAssertEqual($0 as? InSessionInstallConfError, .replayRejected)
+      }
+      let onDisk = try Data(contentsOf: espDir.appendingPathComponent("omarchy/install.conf"))
+      XCTAssertEqual(onDisk, conf.serializedData)
+    }
+
+    func testQuarantinedSourceRecoveryTemplateIsAcceptedAndStagedCleanly() throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("omarchy-quarantine-tpl-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let system = root.appendingPathComponent("System", isDirectory: true)
+      let esp = root.appendingPathComponent("ESP", isDirectory: true)
+      let template = root.appendingPathComponent(
+        "Template/\(InstallerProductIdentity.recoveryAppBundleName)", isDirectory: true)
+      try createMinimalRecoveryTemplate(at: template)
+      try createStubAndESPFixtures(system: system, esp: esp)
+
+      // Simulate Safari attaching com.apple.quarantine on an unpacked download ZIP.
+      let quarantineValue = Array("0083;67000000;Safari;".utf8)
+      XCTAssertEqual(
+        setxattr(
+          template.path, "com.apple.quarantine", quarantineValue, quarantineValue.count, 0,
+          XATTR_NOFOLLOW),
+        0
+      )
+      let execURL = template.appendingPathComponent("Contents/MacOS/OmarchyRecovery")
+      XCTAssertEqual(
+        setxattr(
+          execURL.path, "com.apple.quarantine", quarantineValue, quarantineValue.count, 0,
+          XATTR_NOFOLLOW),
+        0
+      )
+
+      // Strict default audit (used on staged copies) STILL rejects com.apple.quarantine.
+      XCTAssertThrowsError(try RecoveryBundleInventory.computeAudit(for: template))
+
+      // Source template archival accepts the signed quarantined template cleanly.
+      let archived = try NativeRecoveryTemplate.archiveData(from: template)
+      XCTAssertFalse(archived.isEmpty)
+
+      // Fresh Recovery staging accepts the quarantined source template and produces
+      // a clean staged copy passing strict default WalkOptions (no quarantine xattr).
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444"
+      )
+      let verifier = makeMockLiveRecoveryVerifier(
+        deviceIdentifier: "apple,j314s",
+        chipID: 0x6000,
+        target: target,
+        espUUID: espUUIDUpper,
+        system: system,
+        esp: esp
+      )
+      let stager = BootAndRecoveryStager(
+        signatureVerifier: AlwaysPassBundleVerifier(),
+        targetVerifier: verifier
+      )
+      _ = try stager.stageFreshRecovery(
+        FreshRecoveryStagingRequest(
+          target: target,
+          espUUID: espUUIDUpper,
+          deviceIdentifier: "apple,j314s",
+          bootMode: .raw,
+          systemVolumeURL: system,
+          espMountURL: esp,
+          bootObjectURL: system.appendingPathComponent("boot.bin"),
+          templateAppURL: template,
+          signingRequirement: validPinnedRequirement,
+          bootstrap: validBootstrap,
+          walkOptions: .init(requiredOwner: geteuid())
+        )
+      )
+      let stagedApp = system.appendingPathComponent(
+        InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
+      _ = try RecoveryBundleInventory.computeAudit(
+        for: stagedApp,
+        options: .init(requiredOwner: geteuid())
+      )
+    }
+
     // MARK: - Single-Pass Fresh Recovery Staging (B6 + B7 Hardening)
 
     func testFreshRecoveryStagingEnforcesSigningLiveHostVerificationCeilingAndNonDestructiveResume()

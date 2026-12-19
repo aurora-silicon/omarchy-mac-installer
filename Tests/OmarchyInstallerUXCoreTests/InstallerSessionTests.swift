@@ -998,6 +998,73 @@
       XCTAssertEqual(environment.executeCount, 2)
     }
 
+    func testTypedHelperRefusalWithDiskUnchangedReleasesLatchAndPreservesFreshPlanRoute()
+      async throws
+    {
+      let layoutMismatch = TypedHelperErrorPayload(
+        category: .invalidRequest,
+        code: "live_layout_digest_mismatch",
+        diskUnchanged: true,
+        summary: "live disk layout changed after approval"
+      )
+      let environment = MockInstallerEnvironment()
+      environment.executeResults = [
+        .failure(EngineXPCSubmissionError.typedHelperError(layoutMismatch))
+      ]
+      let session = InstallerSession(environment: environment)
+      await session.inspect()
+      await session.continueToPlan()
+      session.continueToPlanReview()
+      session.setAcknowledged(true)
+      session.approve()
+      session.presentInstallCredentials()
+
+      await session.submit(try authorization())
+
+      XCTAssertFalse(session.hasExecutionStarted)
+      XCTAssertTrue(session.canInspect)
+      guard case .failed(let display) = session.phase else {
+        return XCTFail("Expected .failed, got \(session.phase)")
+      }
+      XCTAssertNotEqual(display.headline, "The installation result is unknown")
+      XCTAssertTrue(
+        display.plainDetail.contains("No disk changes") || display.plainDetail.contains("unchanged")
+      )
+
+      // Re-inspection and fresh plan route remain unblocked.
+      await session.inspect()
+      await session.continueToPlan()
+      switch session.phase {
+      case .planPrepared, .planReview:
+        break
+      default:
+        return XCTFail("Expected fresh plan after re-inspect, got \(session.phase)")
+      }
+
+      // Conversely, a typed helper error without diskUnchanged keeps the one-shot latch locked.
+      let ambiguousError = TypedHelperErrorPayload(
+        category: .internalFailure,
+        code: "post_mutation_failure",
+        diskUnchanged: false,
+        summary: "mutation state unknown"
+      )
+      let lockedEnv = MockInstallerEnvironment()
+      lockedEnv.executeResults = [
+        .failure(EngineXPCSubmissionError.typedHelperError(ambiguousError))
+      ]
+      let lockedSession = InstallerSession(environment: lockedEnv)
+      await lockedSession.inspect()
+      await lockedSession.continueToPlan()
+      lockedSession.continueToPlanReview()
+      lockedSession.setAcknowledged(true)
+      lockedSession.approve()
+      lockedSession.presentInstallCredentials()
+
+      await lockedSession.submit(try authorization())
+      XCTAssertTrue(lockedSession.hasExecutionStarted)
+      XCTAssertFalse(lockedSession.canInspect)
+    }
+
     func testNonCredentialFailureKeepsTheOneShotLatch() async throws {
       let environment = MockInstallerEnvironment()
       environment.executeResults = [

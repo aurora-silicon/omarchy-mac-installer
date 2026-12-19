@@ -757,18 +757,35 @@
       }
 
       if context.kind == .install,
-        case .engineFailed(let notice) = error as? EngineXPCSubmissionError,
-        notice.diskUnchanged
+        let submission = error as? EngineXPCSubmissionError
       {
-        // The helper derived this from the run's root-owned journal, not from
-        // engine output: no event, checkpoint or completion was recorded, so
-        // no disk mutation began. The latch may be released, as for rejected
-        // credentials; any new attempt still needs a new reviewed plan.
-        hasExecutionStarted = false
-        refusedPlan = plan
+        switch submission {
+        case .engineFailed(let notice) where notice.diskUnchanged:
+          // The helper derived this from the run's root-owned journal, not from
+          // engine output: no event, checkpoint or completion was recorded, so
+          // no disk mutation began. The latch may be released, as for rejected
+          // credentials; any new attempt still needs a new reviewed plan.
+          hasExecutionStarted = false
+          refusedPlan = plan
+        case .typedHelperError(let payload) where payload.diskUnchanged:
+          // Typed helper pre-mutation refusal (e.g., live layout/extent drift
+          // or catalog/import precheck rejection): the helper confirmed no disk
+          // mutation began, so release the latch for a fresh plan.
+          hasExecutionStarted = false
+          refusedPlan = plan
+        default:
+          break
+        }
       }
-      if case .engineFailed = error as? EngineXPCSubmissionError {
-        engineExitedAfterStarting = true
+      if let submission = error as? EngineXPCSubmissionError {
+        switch submission {
+        case .engineFailed:
+          engineExitedAfterStarting = true
+        case .typedHelperError(let payload) where payload.category == .engineFailed:
+          engineExitedAfterStarting = true
+        default:
+          break
+        }
       }
       beginInstallingIfNeeded()
       recoveryRetryAvailable = RecoveryAuthorizationRetryPolicy.isEligible(
