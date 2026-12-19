@@ -126,7 +126,7 @@
       XCTAssertEqual(header.uncompressedSize, UInt64(input.count))
       XCTAssertTrue(header.inlinePayload.isEmpty)
 
-      // Verify com.apple.ResourceFork exists and begins with the expected table offset.
+      // Verify com.apple.ResourceFork offset table structure and LZFSE chunk header.
       let fd = Darwin.open(targetURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
       XCTAssertGreaterThanOrEqual(fd, 0)
       defer { Darwin.close(fd) }
@@ -138,7 +138,40 @@
         0,
         OMARCHY_XATTR_SHOWCOMPRESSION
       )
-      XCTAssertGreaterThan(rsrcSize, (receipt.chunkCount + 1) * 4)
+      let tableBytes = (receipt.chunkCount + 1) * 4
+      XCTAssertGreaterThan(rsrcSize, tableBytes)
+      var rsrcData = Data(count: rsrcSize)
+      let readRsrc = rsrcData.withUnsafeMutableBytes { raw in
+        omarchy_fgetxattr(
+          fd,
+          AppleDecmpfsWriter.resourceForkXattrName,
+          raw.baseAddress,
+          raw.count,
+          0,
+          OMARCHY_XATTR_SHOWCOMPRESSION
+        )
+      }
+      XCTAssertEqual(readRsrc, rsrcSize)
+      var offsets = [Int]()
+      for idx in 0...receipt.chunkCount {
+        let base = idx * 4
+        let val =
+          UInt32(rsrcData[base])
+          | (UInt32(rsrcData[base + 1]) << 8)
+          | (UInt32(rsrcData[base + 2]) << 16)
+          | (UInt32(rsrcData[base + 3]) << 24)
+        offsets.append(Int(val))
+      }
+      XCTAssertEqual(offsets.first, tableBytes)
+      XCTAssertEqual(offsets.last, rsrcSize)
+      for idx in 0..<receipt.chunkCount {
+        XCTAssertLessThan(offsets[idx], offsets[idx + 1])
+        // Compressible chunks use Apple LZFSE magic "bvx" (0x62 0x76 0x78).
+        XCTAssertEqual(
+          rsrcData.subdata(in: offsets[idx]..<(offsets[idx] + 3)),
+          Data("bvx".utf8)
+        )
+      }
 
       // Real macOS kernel transparent decompression readback.
       let kernelReadback = try Data(contentsOf: targetURL)
@@ -168,6 +201,53 @@
       XCTAssertEqual(receipt.storageMode, .resourceForkLZFSE)
       XCTAssertEqual(receipt.chunkCount, 3)
       XCTAssertTrue(receipt.readbackVerified)
+
+      // Inspect raw com.apple.ResourceFork binary layout: each incompressible
+      // chunk must begin with 0xFF followed by the exact raw uncompressed slice.
+      let fd = Darwin.open(targetURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(fd, 0)
+      defer { Darwin.close(fd) }
+      let rsrcSize = omarchy_fgetxattr(
+        fd,
+        AppleDecmpfsWriter.resourceForkXattrName,
+        nil,
+        0,
+        0,
+        OMARCHY_XATTR_SHOWCOMPRESSION
+      )
+      XCTAssertGreaterThan(rsrcSize, (receipt.chunkCount + 1) * 4)
+      var rsrcData = Data(count: rsrcSize)
+      let readRsrc = rsrcData.withUnsafeMutableBytes { raw in
+        omarchy_fgetxattr(
+          fd,
+          AppleDecmpfsWriter.resourceForkXattrName,
+          raw.baseAddress,
+          raw.count,
+          0,
+          OMARCHY_XATTR_SHOWCOMPRESSION
+        )
+      }
+      XCTAssertEqual(readRsrc, rsrcSize)
+      for idx in 0..<receipt.chunkCount {
+        let base = idx * 4
+        let start = Int(
+          UInt32(rsrcData[base])
+            | (UInt32(rsrcData[base + 1]) << 8)
+            | (UInt32(rsrcData[base + 2]) << 16)
+            | (UInt32(rsrcData[base + 3]) << 24)
+        )
+        let end = Int(
+          UInt32(rsrcData[base + 4])
+            | (UInt32(rsrcData[base + 5]) << 8)
+            | (UInt32(rsrcData[base + 6]) << 16)
+            | (UInt32(rsrcData[base + 7]) << 24)
+        )
+        let expectedPlainStart = idx * AppleDecmpfsWriter.chunkSize
+        let expectedPlainEnd = min(expectedPlainStart + AppleDecmpfsWriter.chunkSize, input.count)
+        let expectedSlice = input.subdata(in: expectedPlainStart..<expectedPlainEnd)
+        XCTAssertEqual(rsrcData[start], 0xFF)
+        XCTAssertEqual(rsrcData.subdata(in: (start + 1)..<end), expectedSlice)
+      }
 
       // Real macOS kernel transparent readback across 0xFF fallback chunks.
       let kernelReadback = try Data(contentsOf: targetURL)
@@ -305,6 +385,77 @@
       XCTAssertEqual(receipt.storageMode, .resourceForkLZFSE)
       XCTAssertEqual(receipt.uncompressedSize, UInt64(fullPlain.count))
       XCTAssertEqual(try Data(contentsOf: outputURL), fullPlain)
+    }
+
+    func testDecmpfsBXDIFF50PBZXShorterFinalXZChunkStreamingReadback() throws {
+      // Apple OTA PBZX streams commonly stamp the final chunk header with the
+      // nominal 16 MiB block size even though the XZ payload decodes to fewer
+      // bytes (cf. `.28/util.py:164-170`).
+      let chunk1 = Data(repeating: 0x5A, count: 65_536)
+      let chunk2 = Data(repeating: 0xA5, count: 12_345)
+      let fullPlain = chunk1 + chunk2
+
+      let stream = try Self.makeBXDIFF50PBZXStream(
+        chunks: [
+          (declaredUncompressed: 65_536, plain: chunk1, xzCompress: true),
+          (declaredUncompressed: 16 * 1_024 * 1_024, plain: chunk2, xzCompress: true),
+        ],
+        totalUncompressedSize: UInt64(fullPlain.count),
+        sha1: Data(Insecure.SHA1.hash(data: fullPlain))
+      )
+
+      // Stream in irregular 7,777 B slices to verify true streaming reassembly.
+      let outputURL = tempRoot.appendingPathComponent("ota-short-final.dmg", isDirectory: false)
+      var cursor = 0
+      let receipt = try AppleDecmpfsWriter.writeRecompressedBXDIFF50Stream(to: outputURL) {
+        maxBytes in
+        guard cursor < stream.count else { return Data() }
+        let take = min(maxBytes, 7_777, stream.count - cursor)
+        let slice = stream.subdata(in: cursor..<(cursor + take))
+        cursor += take
+        return slice
+      }
+      XCTAssertEqual(receipt.storageMode, .resourceForkLZFSE)
+      XCTAssertEqual(receipt.uncompressedSize, UInt64(fullPlain.count))
+      XCTAssertEqual(try Data(contentsOf: outputURL), fullPlain)
+
+      // Truncated XZ footer in final chunk must fail closed without publishing.
+      let truncatedStream = Data(stream.dropLast(6))
+      let truncURL = tempRoot.appendingPathComponent("ota-truncated.dmg", isDirectory: false)
+      XCTAssertThrowsError(
+        try AppleDecmpfsWriter.writeRecompressedBXDIFF50(from: truncatedStream, to: truncURL)
+      ) { error in
+        guard case .invalidPBZXStream = error as? AppleDecmpfsError else {
+          XCTFail("Expected invalidPBZXStream for truncated XZ, got \(error)")
+          return
+        }
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: truncURL.path))
+
+      // Trailing garbage appended inside XZ chunk must fail closed.
+      let xzOnly = try Self.encodeXZ(chunk2) + Data([0xDE, 0xAD, 0xBE, 0xEF])
+      var trailingStream = Data("BXDIFF50".utf8)
+      trailingStream.append(Data(repeating: 0, count: 8))
+      Self.appendLE64(UInt64(chunk2.count), to: &trailingStream)
+      Self.appendLE64(0, to: &trailingStream)
+      Self.appendLE64(UInt64(xzOnly.count), to: &trailingStream)
+      trailingStream.append(Data(Insecure.SHA1.hash(data: chunk2)))
+      trailingStream.append(Data("pbzx".utf8))
+      Self.appendBE64(0x0100_0000, to: &trailingStream)
+      Self.appendBE64(16 * 1_024 * 1_024, to: &trailingStream)
+      Self.appendBE64(UInt64(xzOnly.count), to: &trailingStream)
+      trailingStream.append(xzOnly)
+
+      let trailURL = tempRoot.appendingPathComponent("ota-trailing.dmg", isDirectory: false)
+      XCTAssertThrowsError(
+        try AppleDecmpfsWriter.writeRecompressedBXDIFF50(from: trailingStream, to: trailURL)
+      ) { error in
+        guard case .invalidPBZXStream = error as? AppleDecmpfsError else {
+          XCTFail("Expected invalidPBZXStream for trailing XZ bytes, got \(error)")
+          return
+        }
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: trailURL.path))
     }
 
     func testCShimsXattrFlagsAndAPFSBootableValidation() throws {
@@ -520,6 +671,60 @@
         }
       }
       XCTAssertTrue(mismatchFixture.diskRunner.recordedActions.isEmpty)
+
+      // Case E: Locked volume reported only via `diskutil info -plist` (not `apfs list -plist`)
+      let lockedFixture = try makeStubTestFixture(host: m1ProHost, targetInfoLocked: true)
+      do {
+        _ = try await lockedFixture.builder.buildStub(lockedFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for locked volume via diskutil info")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+      }
+      XCTAssertTrue(lockedFixture.diskRunner.recordedActions.isEmpty)
+
+      // Case F: FileVault volume reported only via `diskutil info -plist`
+      let fvFixture = try makeStubTestFixture(host: m1ProHost, targetInfoFileVault: true)
+      do {
+        _ = try await fvFixture.builder.buildStub(fvFixture.request)
+        XCTFail("Expected targetPartitionNotEmpty for FileVault volume via diskutil info")
+      } catch let error as AppleStubBuilderError {
+        guard case .targetPartitionNotEmpty = error else {
+          XCTFail("Expected targetPartitionNotEmpty, got \(error)")
+          return
+        }
+      }
+      XCTAssertTrue(fvFixture.diskRunner.recordedActions.isEmpty)
+    }
+
+    func testBuildStubSupportsDualBootMultiMacOSSourceContainer() async throws {
+      // Source APFS container `disk3` hosts TWO macOS System+Data volume groups
+      // sharing a single Preboot volume (cf. `.28/osenum.py:144-166`).
+      let fixture = try makeStubTestFixture(
+        host: m1ProHost,
+        includeSecondSourceMacOSGroup: true
+      )
+      let result = try await fixture.builder.buildStub(fixture.request)
+      XCTAssertEqual(result.volumeGroupUUID, stubVGID)
+      XCTAssertEqual(result.systemVolumeUUID, stubSystemUUID)
+    }
+
+    func testBuildStubRejectsTargetVolumeGroupBindingWrongDevices() async throws {
+      let fixture = try makeStubTestFixture(
+        host: m1ProHost,
+        corruptTargetVGMemberDevice: true
+      )
+      do {
+        _ = try await fixture.builder.buildStub(fixture.request)
+        XCTFail("Expected invalidVolumeGroupState when target VG binds wrong device")
+      } catch let error as AppleStubBuilderError {
+        guard case .invalidVolumeGroupState = error else {
+          XCTFail("Expected invalidVolumeGroupState, got \(error)")
+          return
+        }
+      }
     }
 
     func testAdminUserRecoveryInfoValidationRefusesMissingFields() throws {
@@ -637,6 +842,84 @@
           XCTFail("Expected buildIdentityNotFound, got \(error)")
           return
         }
+      }
+    }
+
+    func testBuildManifestIdentitySelectionCoversM1ThroughM4AndNeo() throws {
+      let hosts: [(StubHostIdentity, String, String)] = [
+        (m1ProHost, "0x06", "0x6000"),
+        (
+          StubHostIdentity(
+            deviceIdentifier: "apple,j416c",
+            deviceClass: "j416cap",
+            boardID: 0x0E,
+            chipID: 0x6021
+          ),
+          "0x0e",
+          "0x6021"
+        ),
+        (
+          StubHostIdentity(
+            deviceIdentifier: "apple,j516c",
+            deviceClass: "j516cap",
+            boardID: 0x06,
+            chipID: 0x6031
+          ),
+          "0x06",
+          "0x6031"
+        ),
+        (
+          StubHostIdentity(
+            deviceIdentifier: "apple,j616c",
+            deviceClass: "j616cap",
+            boardID: 0x06,
+            chipID: 0x6041
+          ),
+          "0x06",
+          "0x6041"
+        ),
+        (neoHost, "0x18", "0x8140"),
+      ]
+      let identities: [[String: Any]] = hosts.map { host, boardHex, chipHex in
+        [
+          "ApBoardID": boardHex,
+          "ApChipID": chipHex,
+          "Info": [
+            "BuildNumber": "25G83",
+            "DeviceClass": host.deviceClass,
+            "RestoreBehavior": "Erase",
+            "Variant": "macOS Customer",
+          ],
+          "Manifest": [
+            "BaseSystem": ["Info": ["Path": "094-00001.dmg"]],
+            "KernelCache": ["Info": ["Path": "kernelcache.\(host.deviceClass)"]],
+          ],
+        ]
+      }
+      let manifestData = try PropertyListSerialization.data(
+        fromPropertyList: ["ProductVersion": "26.6.2", "BuildIdentities": identities],
+        format: .xml,
+        options: 0
+      )
+      let bootcaches = try PropertyListSerialization.data(
+        fromPropertyList: ["bless2": ["RestoreBundlePath": "./Restore"]],
+        format: .xml,
+        options: 0
+      )
+      let archive = InMemoryStubIPSWArchive(
+        isOTA: false,
+        files: [
+          "BuildManifest.plist": manifestData,
+          "usr/standalone/bootcaches.plist": bootcaches,
+          "094-00001.dmg": Self.makeFakeUDIFDMG(size: 4096),
+        ]
+      )
+
+      for (host, expectedBoard, expectedChip) in hosts {
+        let selected = try AppleStubBuilder.selectBuildIdentity(from: archive, host: host)
+        XCTAssertEqual(selected.deviceClass, host.deviceClass)
+        XCTAssertEqual(selected.boardID.lowercased(), expectedBoard.lowercased())
+        XCTAssertEqual(selected.chipID.lowercased(), expectedChip.lowercased())
       }
     }
 
@@ -800,6 +1083,36 @@
       }
     }
 
+    func testZIP64ParsingAndOutOfBoundsOffsetRejection() throws {
+      let payload = Data(String(repeating: "ZIP64-Omarchy-Entry\n", count: 120).utf8)
+      let zip64Bytes = try Self.makeZIP64Archive([("manifest/test.plist", payload, true)])
+      let zip64URL = tempRoot.appendingPathComponent("valid-zip64.ipsw", isDirectory: false)
+      try zip64Bytes.write(to: zip64URL)
+
+      let archive = try LocalZIPStubIPSWArchive(fileURL: zip64URL, isOTA: false)
+      XCTAssertEqual(try archive.listEntryPaths(), ["manifest/test.plist"])
+      XCTAssertEqual(try archive.readEntry(at: "manifest/test.plist"), payload)
+
+      // Corrupt ZIP64 locator offset to UInt64.max - 10 to verify checked overflow
+      // handling fails cleanly with .ipswArchiveError instead of trapping.
+      var corrupt = zip64Bytes
+      let locatorOffset = corrupt.count - 22 - 20
+      let badOffset = (UInt64.max - 10).littleEndian
+      withUnsafeBytes(of: badOffset) { raw in
+        corrupt.replaceSubrange((locatorOffset + 8)..<(locatorOffset + 16), with: raw)
+      }
+      let corruptURL = tempRoot.appendingPathComponent("corrupt-zip64.ipsw", isDirectory: false)
+      try corrupt.write(to: corruptURL)
+
+      XCTAssertThrowsError(try LocalZIPStubIPSWArchive(fileURL: corruptURL, isOTA: false)) {
+        error in
+        guard case .ipswArchiveError = error as? AppleStubBuilderError else {
+          XCTFail("Expected ipswArchiveError for overflowing zip64Offset, got \(error)")
+          return
+        }
+      }
+    }
+
     // MARK: - 5. hdiutil st_dev Ownership Verification Tests
 
     func testRecoveryRamdiskOwnershipNormalAttachAndDetach() throws {
@@ -949,6 +1262,96 @@
       }
 
       // First attempted normal detach, then fell back to -force detach, both after verifying st_dev!
+      XCTAssertEqual(mountCtrl.detachCalls.count, 2)
+      XCTAssertEqual(mountCtrl.detachCalls[0].force, false)
+      XCTAssertEqual(mountCtrl.detachCalls[1].force, true)
+    }
+
+    func testRecoveryRamdiskPostAttachSameDevReportsDeviceNodeAndRefusesDetach() {
+      let mountCtrl = MockStubMountController()
+      let parentURL = tempRoot.appendingPathComponent("ramdisk-parent-same", isDirectory: true)
+      let mountPoint = parentURL.appendingPathComponent("recovery", isDirectory: true)
+      let imageURL = tempRoot.appendingPathComponent("arm64eBaseSystem.dmg", isDirectory: false)
+
+      mountCtrl.deviceIdentities[parentURL.standardizedFileURL.path] = StubPathDeviceIdentity(
+        deviceID: 100,
+        isDirectory: true,
+        isSymbolicLink: false
+      )
+      mountCtrl.deviceIdentities[mountPoint.standardizedFileURL.path] = StubPathDeviceIdentity(
+        deviceID: 100,
+        isDirectory: true,
+        isSymbolicLink: false
+      )
+      // Simulate hdiutil returning success without establishing a distinct st_dev.
+      mountCtrl.onAttach = nil
+
+      XCTAssertThrowsError(
+        try StubRecoveryRamdiskSession.withAttachedImage(
+          imageURL: imageURL,
+          mountPoint: mountPoint,
+          mountController: mountCtrl
+        ) { _ in
+          XCTFail("body must not run when post-attach st_dev verification fails")
+        }
+      ) { error in
+        guard case .ramdiskOwnershipViolation(let detail) = error as? AppleStubBuilderError else {
+          XCTFail("Expected ramdiskOwnershipViolation, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("/dev/disk9s1"), "Expected device node in detail: \(detail)")
+      }
+      XCTAssertTrue(mountCtrl.detachCalls.isEmpty)
+    }
+
+    func testRecoveryRamdiskCleanupFailurePreservesBothBodyAndCleanupErrors() {
+      let mountCtrl = MockStubMountController()
+      let parentURL = tempRoot.appendingPathComponent("ramdisk-parent-fail", isDirectory: true)
+      let mountPoint = parentURL.appendingPathComponent("recovery", isDirectory: true)
+      let imageURL = tempRoot.appendingPathComponent("arm64eBaseSystem.dmg", isDirectory: false)
+
+      mountCtrl.deviceIdentities[parentURL.standardizedFileURL.path] = StubPathDeviceIdentity(
+        deviceID: 100,
+        isDirectory: true,
+        isSymbolicLink: false
+      )
+      mountCtrl.deviceIdentities[mountPoint.standardizedFileURL.path] = StubPathDeviceIdentity(
+        deviceID: 100,
+        isDirectory: true,
+        isSymbolicLink: false
+      )
+      mountCtrl.onAttach = { mp in
+        mountCtrl.deviceIdentities[mp.standardizedFileURL.path] = StubPathDeviceIdentity(
+          deviceID: 200,
+          isDirectory: true,
+          isSymbolicLink: false
+        )
+      }
+      mountCtrl.failNonForceDetach = true
+      mountCtrl.failForceDetach = true
+
+      struct BodyFailure: Error, CustomStringConvertible {
+        var description: String { "simulated-body-failure" }
+      }
+      XCTAssertThrowsError(
+        try StubRecoveryRamdiskSession.withAttachedImage(
+          imageURL: imageURL,
+          mountPoint: mountPoint,
+          mountController: mountCtrl
+        ) { _ in
+          throw BodyFailure()
+        }
+      ) { error in
+        guard
+          case .ramdiskCleanupFailed(let bodyDesc, let cleanupDesc) =
+            error as? AppleStubBuilderError
+        else {
+          XCTFail("Expected ramdiskCleanupFailed, got \(error)")
+          return
+        }
+        XCTAssertTrue(bodyDesc.contains("simulated-body-failure"), "bodyDesc: \(bodyDesc)")
+        XCTAssertTrue(cleanupDesc.contains("resource busy"), "cleanupDesc: \(cleanupDesc)")
+      }
       XCTAssertEqual(mountCtrl.detachCalls.count, 2)
       XCTAssertEqual(mountCtrl.detachCalls[0].force, false)
       XCTAssertEqual(mountCtrl.detachCalls[1].force, true)
@@ -1171,13 +1574,163 @@
       XCTAssertEqual(decoded.osVersion, "26.6.2")
       XCTAssertEqual(decoded.ipswVersion, "26.6.2")
       XCTAssertEqual(decoded.adminUsers["maralc"]?.realName, "Marcelo Alcantara")
+      XCTAssertEqual(decoded.systemVolumeUUID, stubSystemUUID)
+      XCTAssertEqual(decoded.prebootVGID, stubPrebootUUID)
+      XCTAssertEqual(decoded.systemVersion?["ProductVersion"], "26.6.2")
 
-      // Cross-check compatibility with existing LegacyAsahiReceiptReader!
+      // Cross-check full field compatibility with existing LegacyAsahiReceiptReader!
       let legacy = try LegacyAsahiReceiptReader.readStubInfo(
         underESPRoot: fixture.receiptDir
       )
       XCTAssertEqual(legacy.volumeGroupUUID, stubVGID)
+      XCTAssertEqual(legacy.systemVolumeUUID, stubSystemUUID)
+      XCTAssertEqual(legacy.prebootVolumeGroupUUID, stubPrebootUUID)
       XCTAssertEqual(legacy.version, "26.6.2")
+    }
+
+    func testEndToEndBuildStubOTAStreamedBXDIFF50AndManifestWithoutBaseSystem() async throws {
+      // Full OTA archive: BuildManifest omits BaseSystem, Variant is
+      // "macOS Customer Software Update", RestoreBehavior is "Update", and
+      // BaseSystem lives at the fixed OTA BXDIFF50/PBZX patch path with a
+      // shorter final XZ chunk header (16 MiB declared, 140 KiB decoded).
+      let fixture = try makeStubTestFixture(host: m1ProHost, isOTA: true)
+      let result = try await fixture.builder.buildStub(fixture.request)
+
+      XCTAssertEqual(result.selectedIdentity.variant, "macOS Customer Software Update")
+      XCTAssertEqual(result.selectedIdentity.restoreBehavior, "Update")
+      XCTAssertEqual(
+        result.selectedIdentity.baseSystemPath,
+        "AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg"
+      )
+      let baseHeader = try XCTUnwrap(
+        try AppleDecmpfsWriter.readDecmpfsHeader(at: result.recoveryBaseSystemURL)
+      )
+      XCTAssertEqual(baseHeader.compressionType, AppleDecmpfsWriter.resourceForkLZFSEType)
+      XCTAssertEqual(try Data(contentsOf: result.recoveryBaseSystemURL), fixture.plainBaseSystemDMG)
+
+      // Missing OTA BaseSystem member fails closed BEFORE any APFS mutation.
+      let missingFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        isOTA: true,
+        omitBaseSystemMember: true
+      )
+      do {
+        _ = try await missingFixture.builder.buildStub(missingFixture.request)
+        XCTFail("Expected ipswArchiveError for missing OTA BaseSystem")
+      } catch let error as AppleStubBuilderError {
+        guard case .ipswArchiveError = error else {
+          XCTFail("Expected ipswArchiveError, got \(error)")
+          return
+        }
+      }
+      XCTAssertTrue(missingFixture.diskRunner.recordedActions.isEmpty)
+    }
+
+    func testBuildStubFailsClosedWhenMandatoryBootabilityTreeMissing() async throws {
+      let fixture = try makeStubTestFixture(host: m1ProHost, omitBootabilityTree: true)
+      do {
+        _ = try await fixture.builder.buildStub(fixture.request)
+        XCTFail("Expected ipswArchiveError when BootabilityBundle/Restore/Bootability is missing")
+      } catch let error as AppleStubBuilderError {
+        guard case .ipswArchiveError(let detail) = error else {
+          XCTFail("Expected ipswArchiveError, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("Bootability"), "Unexpected detail: \(detail)")
+      }
+    }
+
+    func testBuildStubReconcilesSpuriousAddVolumeMountingFailureAndFailsWhenAbsent() async throws {
+      // 1. Spurious "Mounting APFS Volume" returned as output when Preboot WAS created -> succeeds.
+      let okReturnFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        simulateSpuriousAddVolumeMountErrorForRole: (
+          role: "B", stillCreateVolume: true, throwError: false
+        )
+      )
+      let result1 = try await okReturnFixture.builder.buildStub(okReturnFixture.request)
+      XCTAssertEqual(result1.prebootVolumeUUID, stubPrebootUUID)
+
+      // 2. Spurious "Mounting APFS Volume" thrown as .diskutilFailed when Recovery WAS created -> succeeds.
+      let okThrowFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        simulateSpuriousAddVolumeMountErrorForRole: (
+          role: "R", stillCreateVolume: true, throwError: true
+        )
+      )
+      let result2 = try await okThrowFixture.builder.buildStub(okThrowFixture.request)
+      XCTAssertEqual(result2.recoveryVolumeUUID, stubRecoveryUUID)
+
+      // 3. "Mounting APFS Volume" reported when volume was NOT created -> fails closed!
+      let absentFixture = try makeStubTestFixture(
+        host: m1ProHost,
+        simulateSpuriousAddVolumeMountErrorForRole: (
+          role: "B", stillCreateVolume: false, throwError: false
+        )
+      )
+      do {
+        _ = try await absentFixture.builder.buildStub(absentFixture.request)
+        XCTFail("Expected diskutilFailed when reconciled Preboot volume is absent")
+      } catch let error as AppleStubBuilderError {
+        guard case .diskutilFailed(_, let detail) = error else {
+          XCTFail("Expected diskutilFailed, got \(error)")
+          return
+        }
+        XCTAssertTrue(detail.contains("Mounting APFS Volume"), "Unexpected detail: \(detail)")
+      }
+    }
+
+    func testLiveDiskRunnerMergedOutputCapturesBothStdoutAndStderr() throws {
+      let result = try LiveStubDiskCommandRunner.runMergedOutput(
+        executable: "/bin/sh",
+        arguments: [
+          "-c",
+          "echo 'Creating APFS Volume'; echo 'Mounting APFS Volume'; echo 'Error: -69842' >&2; exit 1",
+        ],
+        timeout: 10,
+        outputLimit: 64 * 1_024
+      )
+      XCTAssertEqual(result.exitStatus, 1)
+      XCTAssertTrue(result.combinedOutput.contains("Mounting APFS Volume"))
+      XCTAssertTrue(result.combinedOutput.contains("Error: -69842"))
+    }
+
+    func testBuildStubSkipsFinderCustomIconWhenNoLogoProvided() async throws {
+      let fixture = try makeStubTestFixture(host: m1ProHost, logoIconData: nil)
+      let result = try await fixture.builder.buildStub(fixture.request)
+      XCTAssertTrue(fixture.mountController.finderInfoPaths.isEmpty)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: result.volumeIconURL.path))
+    }
+
+    func testVisibilityTransitionsFailClosedWhenFilesMissing() throws {
+      let fakeMount = tempRoot.appendingPathComponent("empty-visibility-sys", isDirectory: true)
+      let csDir = fakeMount.appendingPathComponent("System/Library/CoreServices", isDirectory: true)
+      try FileManager.default.createDirectory(at: csDir, withIntermediateDirectories: true)
+
+      XCTAssertThrowsError(try AppleStubBuilder.prepareForBless(systemMount: fakeMount)) { error in
+        guard case .unsafeFilesystemPath = error as? AppleStubBuilderError else {
+          XCTFail("Expected unsafeFilesystemPath, got \(error)")
+          return
+        }
+      }
+      XCTAssertThrowsError(try AppleStubBuilder.prepareForStep2(systemMount: fakeMount)) { error in
+        guard case .unsafeFilesystemPath = error as? AppleStubBuilderError else {
+          XCTFail("Expected unsafeFilesystemPath, got \(error)")
+          return
+        }
+      }
+
+      // If SystemVersion.plist exists but BOTH .IAPhysicalMedia and disabled are missing,
+      // prepareForStep2 must fail BEFORE renaming SystemVersion.plist.
+      let svURL = csDir.appendingPathComponent("SystemVersion.plist")
+      try Data("plist".utf8).write(to: svURL)
+      XCTAssertThrowsError(try AppleStubBuilder.prepareForStep2(systemMount: fakeMount)) { error in
+        guard case .unsafeFilesystemPath = error as? AppleStubBuilderError else {
+          XCTFail("Expected unsafeFilesystemPath, got \(error)")
+          return
+        }
+      }
+      XCTAssertTrue(FileManager.default.fileExists(atPath: svURL.path))
     }
 
     func testEndToEndBuildStubMacBookNeoUsesNCAAndDecryptsAEAImagesInPlace() async throws {
@@ -1368,6 +1921,47 @@
       XCTAssertEqual(finderInfo, LiveStubMountController.finderCustomIconInfo)
     }
 
+    func testExtractFUDFirmwareRejectsUnsafeManifestKeys() throws {
+      let archive = InMemoryStubIPSWArchive(
+        isOTA: false,
+        files: ["Firmware/fud/mtp.im4p": Data("fud".utf8)]
+      )
+      let fudDir = tempRoot.appendingPathComponent("fud-unsafe", isDirectory: true)
+      try FileManager.default.createDirectory(at: fudDir, withIntermediateDirectories: true)
+
+      for badKey in ["", ".", "..", "../escape", "sub/key", "a\\b", "bad key"] {
+        let identity = StubBuildIdentity(
+          buildNumber: "25G83",
+          variant: "macOS Customer",
+          restoreBehavior: "Erase",
+          deviceClass: "j700ap",
+          boardID: "0x18",
+          chipID: "0x8140",
+          baseSystemPath: "094-00001.dmg",
+          restoreBundlePath: "./Restore",
+          manifestAssets: [
+            StubManifestAsset(
+              manifestKey: badKey,
+              relativePath: "Firmware/fud/mtp.im4p",
+              isFUDFirmware: true,
+              isLoadedByiBoot: false,
+              isLoadedByiBootStage1: false
+            )
+          ],
+          filteredBuildManifestPlistData: Data()
+        )
+        XCTAssertThrowsError(
+          try AppleStubBuilder.extractFUDFirmware(from: archive, identity: identity, into: fudDir),
+          "Expected rejection for FUD manifestKey \(badKey)"
+        ) { error in
+          guard case .unsafeFilesystemPath = error as? AppleStubBuilderError else {
+            XCTFail("Expected unsafeFilesystemPath for \(badKey), got \(error)")
+            return
+          }
+        }
+      }
+    }
+
     func testStep2ScriptRejectsInvalidOwnerTitleOrNilUUID() {
       XCTAssertThrowsError(
         try AppleStubBuilder.renderStep2Script(
@@ -1418,8 +2012,19 @@
       targetSharesSourceContainer: Bool = false,
       targetCapacityInUseBytes: UInt64 = 1_048_576,
       targetEncrypted: Bool = false,
+      targetInfoFileVault: Bool = false,
+      targetInfoLocked: Bool = false,
       observedTargetUUID: String? = nil,
-      overrideSourceAdminPlist: Data? = nil
+      overrideSourceAdminPlist: Data? = nil,
+      includeSecondSourceMacOSGroup: Bool = false,
+      corruptTargetVGMemberDevice: Bool = false,
+      simulateSpuriousAddVolumeMountErrorForRole: (
+        role: String, stillCreateVolume: Bool, throwError: Bool
+      )? = nil,
+      isOTA: Bool = false,
+      omitBaseSystemMember: Bool = false,
+      omitBootabilityTree: Bool = false,
+      logoIconData: Data? = Data("icns-fake-logo".utf8)
     ) throws -> StubTestFixture {
       let fm = FileManager.default
       let sourcePreboot = tempRoot.appendingPathComponent("mnt-source-preboot", isDirectory: true)
@@ -1475,6 +2080,11 @@
         targetSharesSourceContainer: targetSharesSourceContainer,
         targetCapacityInUseBytes: targetCapacityInUseBytes,
         targetEncrypted: targetEncrypted,
+        targetInfoFileVault: targetInfoFileVault,
+        targetInfoLocked: targetInfoLocked,
+        includeSecondSourceMacOSGroup: includeSecondSourceMacOSGroup,
+        corruptTargetVGMemberDevice: corruptTargetVGMemberDevice,
+        simulateSpuriousAddVolumeMountErrorForRole: simulateSpuriousAddVolumeMountErrorForRole,
         stubVGID: stubVGID,
         stubSystemUUID: stubSystemUUID,
         stubDataUUID: stubDataUUID,
@@ -1491,7 +2101,10 @@
       let archive = try makeMockIPSWArchive(
         includeRestoreBundlePathInBootcaches: true,
         aeaEncryptedRecovery: aeaEncryptedRecovery,
-        plainBaseSystemDMG: plainDMG
+        plainBaseSystemDMG: plainDMG,
+        isOTA: isOTA,
+        omitBaseSystemMember: omitBaseSystemMember,
+        omitBootabilityTree: omitBootabilityTree
       )
       let fetcher = MockStubIPSWFetcher(archive: archive)
       let decryptor = MockStubImageDecryptor(decryptedDMG: plainDMG)
@@ -1504,7 +2117,11 @@
       )
 
       let ipswURL = try XCTUnwrap(
-        URL(string: "https://updates.cdn-apple.com/2026SummerFCS/UniversalMac_26.6.2_Restore.ipsw")
+        URL(
+          string: isOTA
+            ? "https://updates.cdn-apple.com/2026SummerFCS/ota/macOS_26.6.2_OTA.zip"
+            : "https://updates.cdn-apple.com/2026SummerFCS/UniversalMac_26.6.2_Restore.ipsw"
+        )
       )
       let request = StubBuildRequest(
         targetPartition: "disk0s4",
@@ -1519,7 +2136,7 @@
         machineOwner: "maralc",
         installerTitle: "Omarchy installer",
         assetsDirectory: nil,
-        logoIconData: Data("icns-fake-logo".utf8),
+        logoIconData: logoIconData,
         receiptDirectory: receiptDir,
         stagingParentDirectory: stagingParent
       )
@@ -1540,7 +2157,10 @@
     private func makeMockIPSWArchive(
       includeRestoreBundlePathInBootcaches: Bool,
       aeaEncryptedRecovery: Bool,
-      plainBaseSystemDMG: Data? = nil
+      plainBaseSystemDMG: Data? = nil,
+      isOTA: Bool = false,
+      omitBaseSystemMember: Bool = false,
+      omitBootabilityTree: Bool = false
     ) throws -> InMemoryStubIPSWArchive {
       let baseDMGPayload: Data
       if aeaEncryptedRecovery {
@@ -1554,23 +2174,35 @@
         ? Data("AEA1".utf8) + Data("encrypted-exclave".utf8)
         : Data("plain-exclave".utf8)
 
+      let variant = isOTA ? "macOS Customer Software Update" : "macOS Customer"
+      let restoreBehavior = isOTA ? "Update" : "Erase"
+
+      var m1Manifest: [String: Any] = [
+        "OS": ["Info": ["Path": "094-00002.dmg"]],
+        "Cryptex1,SystemOS": ["Info": ["Path": "cryptex.dmg"]],
+        "KernelCache": ["Info": ["Path": "kernelcache.release.mac13"]],
+        "iBoot": ["Info": ["Path": "Firmware/all_flash/iBoot.j314s.RELEASE.im4p"]],
+        "ExclaveOS": ["Info": ["Path": "ExclaveOS.dmg.aea"]],
+      ]
+      var neoManifest: [String: Any] = [
+        "KernelCache": ["Info": ["Path": "kernelcache.release.mac18"]],
+        "ExclaveOS": ["Info": ["Path": "ExclaveOS.dmg.aea"]],
+      ]
+      if !isOTA {
+        m1Manifest["BaseSystem"] = ["Info": ["Path": "094-00001.dmg"]]
+        neoManifest["BaseSystem"] = ["Info": ["Path": "094-00001.dmg"]]
+      }
+
       let m1Identity: [String: Any] = [
         "ApBoardID": "0x06",
         "ApChipID": "0x6000",
         "Info": [
           "BuildNumber": "25G83",
           "DeviceClass": "j314sap",
-          "RestoreBehavior": "Erase",
-          "Variant": "macOS Customer",
+          "RestoreBehavior": restoreBehavior,
+          "Variant": variant,
         ],
-        "Manifest": [
-          "BaseSystem": ["Info": ["Path": "094-00001.dmg"]],
-          "OS": ["Info": ["Path": "094-00002.dmg"]],
-          "Cryptex1,SystemOS": ["Info": ["Path": "cryptex.dmg"]],
-          "KernelCache": ["Info": ["Path": "kernelcache.release.mac13"]],
-          "iBoot": ["Info": ["Path": "Firmware/all_flash/iBoot.j314s.RELEASE.im4p"]],
-          "ExclaveOS": ["Info": ["Path": "ExclaveOS.dmg.aea"]],
-        ],
+        "Manifest": m1Manifest,
       ]
       let neoIdentity: [String: Any] = [
         "ApBoardID": "0x18",
@@ -1578,14 +2210,10 @@
         "Info": [
           "BuildNumber": "25G83",
           "DeviceClass": "j700ap",
-          "RestoreBehavior": "Erase",
-          "Variant": "macOS Customer",
+          "RestoreBehavior": restoreBehavior,
+          "Variant": variant,
         ],
-        "Manifest": [
-          "BaseSystem": ["Info": ["Path": "094-00001.dmg"]],
-          "KernelCache": ["Info": ["Path": "kernelcache.release.mac18"]],
-          "ExclaveOS": ["Info": ["Path": "ExclaveOS.dmg.aea"]],
-        ],
+        "Manifest": neoManifest,
       ]
 
       let manifestData = try PropertyListSerialization.data(
@@ -1625,24 +2253,75 @@
         options: 0
       )
 
-      return InMemoryStubIPSWArchive(
-        isOTA: false,
-        files: [
-          "BuildManifest.plist": manifestData,
-          "usr/standalone/bootcaches.plist": bootcachesData,
-          "SystemVersion.plist": sysVerData,
-          "RestoreVersion.plist": restoreVerData,
-          "PlatformSupport.plist": platformSupportData,
-          "BootabilityBundle/Restore/Bootability/Bootability.dmg": Data("bootability-dmg".utf8),
-          "BootabilityBundle/Restore/Firmware/Bootability.dmg.trustcache": Data("trustcache".utf8),
-          "Firmware/Manifests/restore/macOS Customer/manifest.plist": Data("rm".utf8),
-          "kernelcache.release.mac13": Data("kernelcache-m1pro".utf8),
-          "kernelcache.release.mac18": Data("kernelcache-neo".utf8),
-          "Firmware/all_flash/iBoot.j314s.RELEASE.im4p": Data("iboot-im4p".utf8),
-          "ExclaveOS.dmg.aea": exclavePayload,
-          "094-00001.dmg": baseDMGPayload,
-        ]
-      )
+      func mapped(_ rel: String) -> String {
+        AppleStubBuilder.archiveMemberPath(rel, isOTA: isOTA)
+      }
+
+      var files: [String: Data] = [
+        mapped("BuildManifest.plist"): manifestData,
+        mapped("usr/standalone/bootcaches.plist"): bootcachesData,
+        mapped("SystemVersion.plist"): sysVerData,
+        mapped("RestoreVersion.plist"): restoreVerData,
+        mapped("PlatformSupport.plist"): platformSupportData,
+        mapped("BootabilityBundle/Restore/Firmware/Bootability.dmg.trustcache"): Data(
+          "trustcache".utf8),
+        mapped("Firmware/Manifests/restore/\(variant)/manifest.plist"): Data("rm".utf8),
+        mapped("kernelcache.release.mac13"): Data("kernelcache-m1pro".utf8),
+        mapped("kernelcache.release.mac18"): Data("kernelcache-neo".utf8),
+        mapped("Firmware/all_flash/iBoot.j314s.RELEASE.im4p"): Data("iboot-im4p".utf8),
+        mapped("ExclaveOS.dmg.aea"): exclavePayload,
+      ]
+      if !omitBootabilityTree {
+        files[mapped("BootabilityBundle/Restore/Bootability/Bootability.dmg")] = Data(
+          "bootability-dmg".utf8
+        )
+      }
+      if !omitBaseSystemMember {
+        if isOTA {
+          let split = min(65_536, baseDMGPayload.count / 2)
+          let first = baseDMGPayload.subdata(in: 0..<split)
+          let second = baseDMGPayload.subdata(in: split..<baseDMGPayload.count)
+          let otaPatch = try Self.makeBXDIFF50PBZXStream(
+            chunks: [
+              (declaredUncompressed: UInt64(first.count), plain: first, xzCompress: true),
+              (declaredUncompressed: 16 * 1_024 * 1_024, plain: second, xzCompress: true),
+            ],
+            totalUncompressedSize: UInt64(baseDMGPayload.count),
+            sha1: Data(Insecure.SHA1.hash(data: baseDMGPayload))
+          )
+          files["AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg"] = otaPatch
+        } else {
+          files["094-00001.dmg"] = baseDMGPayload
+        }
+      }
+
+      return InMemoryStubIPSWArchive(isOTA: isOTA, files: files)
+    }
+
+    private static func makeBXDIFF50PBZXStream(
+      chunks: [(declaredUncompressed: UInt64, plain: Data, xzCompress: Bool)],
+      totalUncompressedSize: UInt64,
+      sha1: Data
+    ) throws -> Data {
+      var pbzxBody = Data("pbzx".utf8)
+      appendBE64(0x0100_0000, to: &pbzxBody)
+      var totalCompressedPayload: UInt64 = 0
+      for chunk in chunks {
+        let encoded = chunk.xzCompress ? try encodeXZ(chunk.plain) : chunk.plain
+        appendBE64(chunk.declaredUncompressed, to: &pbzxBody)
+        appendBE64(UInt64(encoded.count), to: &pbzxBody)
+        pbzxBody.append(encoded)
+        totalCompressedPayload += UInt64(encoded.count)
+      }
+
+      var stream = Data("BXDIFF50".utf8)
+      stream.append(Data(repeating: 0, count: 8))
+      appendLE64(totalUncompressedSize, to: &stream)
+      appendLE64(0, to: &stream)
+      appendLE64(totalCompressedPayload, to: &stream)
+      stream.append(sha1)
+      stream.append(pbzxBody)
+      return stream
     }
 
     private static func makeFakeUDIFDMG(size: Int) -> Data {
@@ -1767,6 +2446,122 @@
       return body
     }
 
+    private static func makeZIP64Archive(_ members: [(String, Data, Bool)]) throws -> Data {
+      var body = Data()
+      var central = Data()
+      var count: UInt64 = 0
+
+      for (name, plain, deflate) in members {
+        let crc = crc32(plain)
+        let compressed: Data
+        let method: UInt16
+        if deflate {
+          var out = Data(count: plain.count + 1024)
+          let cap = out.count
+          let n = out.withUnsafeMutableBytes { outRaw in
+            plain.withUnsafeBytes { inRaw in
+              compression_encode_buffer(
+                outRaw.bindMemory(to: UInt8.self).baseAddress!,
+                cap,
+                inRaw.bindMemory(to: UInt8.self).baseAddress!,
+                plain.count,
+                nil,
+                COMPRESSION_ZLIB
+              )
+            }
+          }
+          XCTAssertGreaterThan(n, 0)
+          compressed = Data(out.prefix(n))
+          method = 8
+        } else {
+          compressed = plain
+          method = 0
+        }
+
+        let nameBytes = Data(name.utf8)
+        let localOffset = UInt64(body.count)
+
+        // Local file header
+        appendLE32(0x0403_4b50, to: &body)
+        appendLE16(45, to: &body)
+        appendLE16(0, to: &body)
+        appendLE16(method, to: &body)
+        appendLE16(0, to: &body)
+        appendLE16(0, to: &body)
+        appendLE32(crc, to: &body)
+        appendLE32(UInt32(compressed.count), to: &body)
+        appendLE32(UInt32(plain.count), to: &body)
+        appendLE16(UInt16(nameBytes.count), to: &body)
+        appendLE16(0, to: &body)
+        body.append(nameBytes)
+        body.append(compressed)
+
+        // ZIP64 extra field (0x0001) carrying 64-bit uncomp, comp, localOffset
+        var extra = Data()
+        appendLE16(0x0001, to: &extra)
+        appendLE16(24, to: &extra)
+        appendLE64(UInt64(plain.count), to: &extra)
+        appendLE64(UInt64(compressed.count), to: &extra)
+        appendLE64(localOffset, to: &extra)
+
+        // Central directory header with 0xFFFF_FFFF sentinels
+        appendLE32(0x0201_4b50, to: &central)
+        appendLE16(0x032D, to: &central)
+        appendLE16(45, to: &central)
+        appendLE16(0, to: &central)
+        appendLE16(method, to: &central)
+        appendLE16(0, to: &central)
+        appendLE16(0, to: &central)
+        appendLE32(crc, to: &central)
+        appendLE32(0xFFFF_FFFF, to: &central)
+        appendLE32(0xFFFF_FFFF, to: &central)
+        appendLE16(UInt16(nameBytes.count), to: &central)
+        appendLE16(UInt16(extra.count), to: &central)
+        appendLE16(0, to: &central)
+        appendLE16(0, to: &central)
+        appendLE16(0, to: &central)
+        appendLE32(UInt32(0o100644) << 16, to: &central)
+        appendLE32(0xFFFF_FFFF, to: &central)
+        central.append(nameBytes)
+        central.append(extra)
+        count += 1
+      }
+
+      let cdOffset = UInt64(body.count)
+      let cdSize = UInt64(central.count)
+      body.append(central)
+
+      let zip64EOCDOffset = UInt64(body.count)
+      // ZIP64 End of Central Directory Record (56 bytes)
+      appendLE32(0x0606_4b50, to: &body)
+      appendLE64(44, to: &body)
+      appendLE16(45, to: &body)
+      appendLE16(45, to: &body)
+      appendLE32(0, to: &body)
+      appendLE32(0, to: &body)
+      appendLE64(count, to: &body)
+      appendLE64(count, to: &body)
+      appendLE64(cdSize, to: &body)
+      appendLE64(cdOffset, to: &body)
+
+      // ZIP64 End of Central Directory Locator (20 bytes)
+      appendLE32(0x0706_4b50, to: &body)
+      appendLE32(0, to: &body)
+      appendLE64(zip64EOCDOffset, to: &body)
+      appendLE32(1, to: &body)
+
+      // Standard EOCD with ZIP64 sentinel values (22 bytes)
+      appendLE32(0x0605_4b50, to: &body)
+      appendLE16(0, to: &body)
+      appendLE16(0, to: &body)
+      appendLE16(0xFFFF, to: &body)
+      appendLE16(0xFFFF, to: &body)
+      appendLE32(0xFFFF_FFFF, to: &body)
+      appendLE32(0xFFFF_FFFF, to: &body)
+      appendLE16(0, to: &body)
+      return body
+    }
+
     private static func appendLE16(_ v: UInt16, to data: inout Data) {
       var le = v.littleEndian
       withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
@@ -1885,6 +2680,7 @@
     var deviceIdentities: [String: StubPathDeviceIdentity] = [:]
     var onAttach: ((URL) -> Void)?
     var failNonForceDetach = false
+    var failForceDetach = false
 
     func setAPFSVolumeBootable(mountPath: URL, bootable: Bool) throws {
       bootableCalls.append((mountPath.path, bootable))
@@ -1917,6 +2713,9 @@
       if failNonForceDetach && !force {
         throw AppleStubBuilderError.ramdiskOperationFailed("resource busy")
       }
+      if failForceDetach && force {
+        throw AppleStubBuilderError.ramdiskOperationFailed("resource busy (force)")
+      }
     }
 
     func statDeviceIdentity(at url: URL) throws -> StubPathDeviceIdentity? {
@@ -1932,6 +2731,12 @@
     let targetSharesSourceContainer: Bool
     let targetCapacityInUseBytes: UInt64
     let targetEncrypted: Bool
+    let targetInfoFileVault: Bool
+    let targetInfoLocked: Bool
+    let includeSecondSourceMacOSGroup: Bool
+    let corruptTargetVGMemberDevice: Bool
+    let simulateSpuriousAddVolumeMountErrorForRole:
+      (role: String, stillCreateVolume: Bool, throwError: Bool)?
     let stubVGID: String
     let stubSystemUUID: String
     let stubDataUUID: String
@@ -1945,6 +2750,7 @@
     var recordedActions: [[String]] = []
     private var targetVolumes: [[String: Any]]
     private var targetVolumeGroups: [[String: Any]] = []
+    private var mountedStubData = false
 
     init(
       sourceVGID: String,
@@ -1954,6 +2760,13 @@
       targetSharesSourceContainer: Bool,
       targetCapacityInUseBytes: UInt64,
       targetEncrypted: Bool,
+      targetInfoFileVault: Bool = false,
+      targetInfoLocked: Bool = false,
+      includeSecondSourceMacOSGroup: Bool = false,
+      corruptTargetVGMemberDevice: Bool = false,
+      simulateSpuriousAddVolumeMountErrorForRole: (
+        role: String, stillCreateVolume: Bool, throwError: Bool
+      )? = nil,
       stubVGID: String,
       stubSystemUUID: String,
       stubDataUUID: String,
@@ -1971,6 +2784,11 @@
       self.targetSharesSourceContainer = targetSharesSourceContainer
       self.targetCapacityInUseBytes = targetCapacityInUseBytes
       self.targetEncrypted = targetEncrypted
+      self.targetInfoFileVault = targetInfoFileVault
+      self.targetInfoLocked = targetInfoLocked
+      self.includeSecondSourceMacOSGroup = includeSecondSourceMacOSGroup
+      self.corruptTargetVGMemberDevice = corruptTargetVGMemberDevice
+      self.simulateSpuriousAddVolumeMountErrorForRole = simulateSpuriousAddVolumeMountErrorForRole
       self.stubVGID = stubVGID
       self.stubSystemUUID = stubSystemUUID
       self.stubDataUUID = stubDataUUID
@@ -1981,6 +2799,8 @@
       self.stubPrebootMount = stubPrebootMount
       self.stubRecoveryMount = stubRecoveryMount
 
+      // Matches real macOS `diskutil apfs list -plist`, which omits `MountPoint`
+      // and `APFSVolumeGroupID` (those are queried via `diskutil info -plist`).
       self.targetVolumes = [
         [
           "DeviceIdentifier": "disk4s1",
@@ -1988,7 +2808,6 @@
           "Name": "Omarchy",
           "Roles": [String](),
           "CapacityInUse": NSNumber(value: targetCapacityInUseBytes),
-          "MountPoint": targetInitialMount,
           "Encryption": targetEncrypted,
           "FileVault": false,
         ]
@@ -2024,27 +2843,50 @@
       }
 
       if arguments == ["apfs", "list", "-plist"] {
+        var sourceVolumes: [[String: Any]] = [
+          [
+            "DeviceIdentifier": "disk3s1",
+            "APFSVolumeUUID": "33333333-1111-4111-8111-000000000001",
+            "Name": "Macintosh HD",
+            "Roles": ["System"],
+            "CapacityInUse": NSNumber(value: 10_000_000_000 as UInt64),
+          ],
+          [
+            "DeviceIdentifier": "disk3s5",
+            "APFSVolumeUUID": "33333333-5555-4555-8555-000000000005",
+            "Name": "Macintosh HD - Data",
+            "Roles": ["Data"],
+            "CapacityInUse": NSNumber(value: 40_000_000_000 as UInt64),
+          ],
+          [
+            "DeviceIdentifier": "disk3s2",
+            "APFSVolumeUUID": "33333333-2222-4222-8222-000000000002",
+            "Name": "Preboot",
+            "Roles": ["Preboot"],
+            "CapacityInUse": NSNumber(value: 500_000_000 as UInt64),
+          ],
+        ]
+        if includeSecondSourceMacOSGroup {
+          sourceVolumes.append([
+            "DeviceIdentifier": "disk3s3",
+            "APFSVolumeUUID": "33333333-3333-4333-8333-000000000003",
+            "Name": "macOS Beta",
+            "Roles": ["System"],
+            "CapacityInUse": NSNumber(value: 10_000_000_000 as UInt64),
+          ])
+          sourceVolumes.append([
+            "DeviceIdentifier": "disk3s4",
+            "APFSVolumeUUID": "33333333-4444-4444-8444-000000000004",
+            "Name": "macOS Beta - Data",
+            "Roles": ["Data"],
+            "CapacityInUse": NSNumber(value: 12_000_000_000 as UInt64),
+          ])
+        }
         let sourceContainer: [String: Any] = [
           "ContainerReference": "disk3",
           "APFSContainerUUID": "33333333-0000-4000-8000-000000000003",
           "DesignatedPhysicalStore": targetSharesSourceContainer ? "disk0s4" : "disk0s2",
-          "Volumes": [
-            [
-              "DeviceIdentifier": "disk3s1",
-              "APFSVolumeUUID": "33333333-1111-4111-8111-000000000001",
-              "Name": "Macintosh HD",
-              "Roles": ["System"],
-              "CapacityInUse": NSNumber(value: 10_000_000_000 as UInt64),
-            ],
-            [
-              "DeviceIdentifier": "disk3s2",
-              "APFSVolumeUUID": "33333333-2222-4222-8222-000000000002",
-              "Name": "Preboot",
-              "Roles": ["Preboot"],
-              "MountPoint": sourcePrebootMount,
-              "CapacityInUse": NSNumber(value: 500_000_000 as UInt64),
-            ],
-          ],
+          "Volumes": sourceVolumes,
         ]
         var containers: [[String: Any]] = [sourceContainer]
         if !targetSharesSourceContainer {
@@ -2072,19 +2914,29 @@
       }
 
       if arguments == ["apfs", "listVolumeGroups", "disk3", "-plist"] {
+        var groups: [[String: Any]] = [
+          [
+            "APFSVolumeGroupUUID": sourceVGID,
+            "Volumes": [
+              ["DeviceIdentifier": "disk3s1", "Role": "System"],
+              ["DeviceIdentifier": "disk3s5", "Role": "Data"],
+            ],
+          ]
+        ]
+        if includeSecondSourceMacOSGroup {
+          groups.append([
+            "APFSVolumeGroupUUID": "77777777-7777-4777-8777-777777777777",
+            "Volumes": [
+              ["DeviceIdentifier": "disk3s3", "Role": "System"],
+              ["DeviceIdentifier": "disk3s4", "Role": "Data"],
+            ],
+          ])
+        }
         return try encodePlist([
           "Containers": [
             [
               "ContainerReference": "disk3",
-              "VolumeGroups": [
-                [
-                  "APFSVolumeGroupUUID": sourceVGID,
-                  "Volumes": [
-                    ["DeviceIdentifier": "disk3s1", "Role": "System"],
-                    ["DeviceIdentifier": "disk3s5", "Role": "Data"],
-                  ],
-                ]
-              ],
+              "VolumeGroups": groups,
             ]
           ]
         ])
@@ -2102,8 +2954,15 @@
       }
 
       if arguments.count == 3, arguments[0] == "info", arguments[1] == "-plist" {
+        if arguments[2] == "disk4s1" {
+          return try encodePlist([
+            "DeviceIdentifier": "disk4s1",
+            "MountPoint": mountedStubData ? stubDataMount : targetInitialMount,
+            "FileVault": targetInfoFileVault,
+            "Locked": targetInfoLocked,
+          ])
+        }
         let mountByDev: [String: String] = [
-          "disk4s1": stubDataMount,
           "disk4s2": stubSystemMount,
           "disk4s3": stubPrebootMount,
           "disk4s4": stubRecoveryMount,
@@ -2126,48 +2985,69 @@
     @discardableResult
     func runDiskutilAction(_ arguments: [String]) throws -> String {
       recordedActions.append(arguments)
-      if arguments == ["apfs", "changeVolumeRole", "disk4s1", "D"] {
+      if arguments == ["mount", "disk4s1"] {
+        mountedStubData = true
+      } else if arguments == ["apfs", "changeVolumeRole", "disk4s1", "D"] {
         targetVolumes[0]["Roles"] = ["Data"]
       } else if arguments.prefix(2) == ["rename", "disk4s1"], arguments.count == 3 {
         targetVolumes[0]["Name"] = arguments[2]
       } else if arguments.prefix(3) == ["apfs", "addVolume", "disk4"] {
         if let roleIdx = arguments.firstIndex(of: "-role"), roleIdx + 1 < arguments.count {
-          switch arguments[roleIdx + 1] {
-          case "S":
-            targetVolumes.append([
-              "DeviceIdentifier": "disk4s2",
-              "APFSVolumeUUID": stubSystemUUID,
-              "Name": arguments[4],
-              "Roles": ["System"],
-              "CapacityInUse": NSNumber(value: 0 as UInt64),
-            ])
-            targetVolumeGroups = [
-              [
-                "APFSVolumeGroupUUID": stubVGID,
-                "Volumes": [
-                  ["DeviceIdentifier": "disk4s2", "Role": "System"],
-                  ["DeviceIdentifier": "disk4s1", "Role": "Data"],
-                ],
+          let roleCode = arguments[roleIdx + 1]
+          let spurious =
+            simulateSpuriousAddVolumeMountErrorForRole?.role == roleCode
+            ? simulateSpuriousAddVolumeMountErrorForRole : nil
+          let shouldCreate = spurious?.stillCreateVolume ?? true
+          if shouldCreate {
+            switch roleCode {
+            case "S":
+              targetVolumes.append([
+                "DeviceIdentifier": "disk4s2",
+                "APFSVolumeUUID": stubSystemUUID,
+                "Name": arguments[4],
+                "Roles": ["System"],
+                "CapacityInUse": NSNumber(value: 0 as UInt64),
+              ])
+              targetVolumeGroups = [
+                [
+                  "APFSVolumeGroupUUID": stubVGID,
+                  "Volumes": [
+                    [
+                      "DeviceIdentifier": corruptTargetVGMemberDevice ? "disk4s99" : "disk4s2",
+                      "Role": "System",
+                    ],
+                    ["DeviceIdentifier": "disk4s1", "Role": "Data"],
+                  ],
+                ]
               ]
-            ]
-          case "B":
-            targetVolumes.append([
-              "DeviceIdentifier": "disk4s3",
-              "APFSVolumeUUID": stubPrebootUUID,
-              "Name": "Preboot",
-              "Roles": ["Preboot"],
-              "CapacityInUse": NSNumber(value: 0 as UInt64),
-            ])
-          case "R":
-            targetVolumes.append([
-              "DeviceIdentifier": "disk4s4",
-              "APFSVolumeUUID": stubRecoveryUUID,
-              "Name": "Recovery",
-              "Roles": ["Recovery"],
-              "CapacityInUse": NSNumber(value: 0 as UInt64),
-            ])
-          default:
-            break
+            case "B":
+              targetVolumes.append([
+                "DeviceIdentifier": "disk4s3",
+                "APFSVolumeUUID": stubPrebootUUID,
+                "Name": "Preboot",
+                "Roles": ["Preboot"],
+                "CapacityInUse": NSNumber(value: 0 as UInt64),
+              ])
+            case "R":
+              targetVolumes.append([
+                "DeviceIdentifier": "disk4s4",
+                "APFSVolumeUUID": stubRecoveryUUID,
+                "Name": "Recovery",
+                "Roles": ["Recovery"],
+                "CapacityInUse": NSNumber(value: 0 as UInt64),
+              ])
+            default:
+              break
+            }
+          }
+          if let spurious {
+            if spurious.throwError {
+              throw AppleStubBuilderError.diskutilFailed(
+                command: "diskutil \(arguments.joined(separator: " "))",
+                detail: "status 1: Mounting APFS Volume failed"
+              )
+            }
+            return "Creating APFS Volume\nMounting APFS Volume\nError: -69842"
           }
         }
       }

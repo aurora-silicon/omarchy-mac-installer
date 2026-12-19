@@ -645,90 +645,256 @@
     }
 
     /// Ports `.28/util.py:137-175, 224-233` (`BXDIFF50` + `PBZX` OTA
-    /// BaseSystem recompression), decompressing XZ/raw PBZX blocks natively via
-    /// Apple's `Compression` framework (`COMPRESSION_LZMA`) and writing a
-    /// verified APFS LZFSE-compressed file with SHA-1 and SHA-256 readback.
+    /// BaseSystem recompression) from an in-memory buffer.
     @discardableResult
     public static func writeRecompressedBXDIFF50(
       from bxdiffData: Data,
       to destination: URL,
       mode: mode_t = 0o644
     ) throws -> AppleDecmpfsWriteReceipt {
-      // BXDIFF50 header: 8B magic + 8B reserved + 3*8B sizes + 20B SHA-1 = 60B
-      guard bxdiffData.count >= 60 + 12 else {
-        throw AppleDecmpfsError.invalidPBZXStream("truncated BXDIFF50 header")
+      var cursor = 0
+      return try writeRecompressedBXDIFF50Stream(to: destination, mode: mode) { maxBytes in
+        guard cursor < bxdiffData.count else { return Data() }
+        let take = min(maxBytes, bxdiffData.count - cursor)
+        let slice = bxdiffData.subdata(in: cursor..<(cursor + take))
+        cursor += take
+        return slice
       }
-      guard bxdiffData.prefix(8) == Data("BXDIFF50".utf8) else {
+    }
+
+    /// Streams a `BXDIFF50` + `PBZX` OTA BaseSystem patch (which can exceed
+    /// 500–900 MiB) directly into an APFS LZFSE-compressed file without
+    /// buffering the full patch or uncompressed image in memory.
+    ///
+    /// Uses streaming XZ decompression (`COMPRESSION_LZMA`) and permits valid
+    /// Apple PBZX final chunks whose decompressed output is shorter than the
+    /// chunk header's declared block size (`0 < decoded <= chunkUncompressed`,
+    /// with total decoded stream length strictly equal to `uncompressedSize`
+    /// and verified against the embedded 20-byte SHA-1 digest).
+    @discardableResult
+    public static func writeRecompressedBXDIFF50Stream(
+      to destination: URL,
+      mode: mode_t = 0o644,
+      readChunk: (_ maxBytes: Int) throws -> Data
+    ) throws -> AppleDecmpfsWriteReceipt {
+      var inputBuffer = Data()
+      var inputCursor = 0
+      var inputEOF = false
+
+      func readInputExact(_ count: Int, label: String) throws -> Data {
+        guard count >= 0 else {
+          throw AppleDecmpfsError.invalidPBZXStream("negative read length for \(label)")
+        }
+        if count == 0 { return Data() }
+        var out = Data()
+        out.reserveCapacity(count)
+        while out.count < count {
+          let avail = inputBuffer.count - inputCursor
+          if avail > 0 {
+            let take = min(count - out.count, avail)
+            out.append(inputBuffer.subdata(in: inputCursor..<(inputCursor + take)))
+            inputCursor += take
+            if inputCursor == inputBuffer.count {
+              inputBuffer.removeAll(keepingCapacity: true)
+              inputCursor = 0
+            }
+            continue
+          }
+          if inputEOF {
+            throw AppleDecmpfsError.invalidPBZXStream("unexpected EOF reading \(label)")
+          }
+          let fetched = try readChunk(max(chunkSize, count - out.count))
+          if fetched.isEmpty {
+            inputEOF = true
+            throw AppleDecmpfsError.invalidPBZXStream("unexpected EOF reading \(label)")
+          }
+          inputBuffer = fetched
+          inputCursor = 0
+        }
+        return out
+      }
+
+      // BXDIFF50 header: 8B magic + 8B reserved + 3*8B sizes + 20B SHA-1 = 60B
+      let bxHeader = try readInputExact(60, label: "BXDIFF50 header")
+      guard bxHeader.prefix(8) == Data("BXDIFF50".utf8) else {
         throw AppleDecmpfsError.invalidPBZXStream("missing BXDIFF50 magic")
       }
-      let uncompressedSize = readLittleEndianUInt64(bxdiffData, at: 16)
-      let controlSize = readLittleEndianUInt64(bxdiffData, at: 24)
+      let uncompressedSize = readLittleEndianUInt64(bxHeader, at: 16)
+      let controlSize = readLittleEndianUInt64(bxHeader, at: 24)
       guard controlSize == 0 else {
         throw AppleDecmpfsError.invalidPBZXStream("non-zero BXDIFF50 control size")
       }
-      let expectedSHA1 = bxdiffData.subdata(in: 40..<60)
+      let expectedSHA1 = bxHeader.subdata(in: 40..<60)
 
       // PBZX header: 4B "pbzx" + 8B big-endian block size
-      var offset = 60
-      guard bxdiffData.subdata(in: offset..<(offset + 4)) == Data("pbzx".utf8) else {
+      let pbzxHeader = try readInputExact(12, label: "pbzx header")
+      guard pbzxHeader.prefix(4) == Data("pbzx".utf8) else {
         throw AppleDecmpfsError.invalidPBZXStream("missing pbzx magic")
       }
-      offset += 12
 
-      var buffered = Data()
-      var bufferCursor = 0
+      // Active PBZX chunk decompression state (streams 64 KiB slices).
+      var outputBuffer = Data()
+      var outputCursor = 0
       var totalProduced: UInt64 = 0
 
-      func nextChunk(maxBytes: Int) throws -> Data {
-        while buffered.count - bufferCursor < maxBytes, totalProduced < uncompressedSize {
-          guard offset + 16 <= bxdiffData.count else {
-            throw AppleDecmpfsError.invalidPBZXStream("unexpected EOF reading pbzx chunk header")
-          }
-          let chunkUncompressed = readBigEndianUInt64(bxdiffData, at: offset)
-          let chunkCompressed = readBigEndianUInt64(bxdiffData, at: offset + 8)
-          offset += 16
+      var activeChunkCompressedRemaining: UInt64 = 0
+      var activeChunkMaxUncompressed: UInt64 = 0
+      var activeChunkDecodedSoFar: UInt64 = 0
+      var activeChunkIsXZ = false
+      var xzStreamActive = false
+      var xzStream = compression_stream(
+        dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!,
+        dst_size: 0,
+        src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!,
+        src_size: 0,
+        state: nil
+      )
+      defer {
+        if xzStreamActive {
+          compression_stream_destroy(&xzStream)
+          xzStreamActive = false
+        }
+      }
 
-          guard chunkUncompressed > 0,
-            chunkUncompressed <= UInt64(maxPBZXChunkBytes),
-            chunkCompressed > 0,
-            chunkCompressed <= UInt64(maxPBZXChunkBytes),
-            chunkCompressed <= UInt64(bxdiffData.count - offset)
+      func destroyXZIfNeeded() {
+        if xzStreamActive {
+          compression_stream_destroy(&xzStream)
+          xzStreamActive = false
+        }
+      }
+
+      func startNextPBZXChunk() throws {
+        destroyXZIfNeeded()
+        let hdr = try readInputExact(16, label: "pbzx chunk header")
+        let chunkUncompressed = readBigEndianUInt64(hdr, at: 0)
+        let chunkCompressed = readBigEndianUInt64(hdr, at: 8)
+        guard chunkUncompressed > 0,
+          chunkUncompressed <= UInt64(maxPBZXChunkBytes),
+          chunkCompressed > 0,
+          chunkCompressed <= UInt64(maxPBZXChunkBytes)
+        else {
+          throw AppleDecmpfsError.invalidPBZXStream("invalid pbzx chunk bounds")
+        }
+        activeChunkMaxUncompressed = chunkUncompressed
+        activeChunkCompressedRemaining = chunkCompressed
+        activeChunkDecodedSoFar = 0
+        activeChunkIsXZ = (chunkCompressed != chunkUncompressed)
+        if !activeChunkIsXZ {
+          let (projected, overflow) = totalProduced.addingReportingOverflow(chunkUncompressed)
+          guard !overflow, projected <= uncompressedSize else {
+            throw AppleDecmpfsError.invalidPBZXStream(
+              "pbzx raw chunk exceeds declared total uncompressed size"
+            )
+          }
+        }
+        if activeChunkIsXZ {
+          guard
+            compression_stream_init(&xzStream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA)
+              == COMPRESSION_STATUS_OK
           else {
-            throw AppleDecmpfsError.invalidPBZXStream("invalid pbzx chunk bounds")
+            throw AppleDecmpfsError.invalidPBZXStream("failed to initialize XZ decoder")
           }
-          let rawBlock = bxdiffData.subdata(in: offset..<(offset + Int(chunkCompressed)))
-          offset += Int(chunkCompressed)
+          xzStreamActive = true
+        }
+      }
 
-          let decodedBlock: Data
-          if chunkCompressed == chunkUncompressed {
-            decodedBlock = rawBlock
+      func pumpDecodedBytes(minDesired: Int) throws {
+        var decodeOut = [UInt8](repeating: 0, count: chunkSize)
+        while ((outputBuffer.count - outputCursor) < minDesired && totalProduced < uncompressedSize)
+          || (totalProduced == uncompressedSize && xzStreamActive)
+        {
+          if activeChunkCompressedRemaining == 0 && !xzStreamActive {
+            try startNextPBZXChunk()
+          }
+          if outputCursor > 0 {
+            outputBuffer = Data(outputBuffer.dropFirst(outputCursor))
+            outputCursor = 0
+          }
+          if !activeChunkIsXZ {
+            let take = Int(min(activeChunkCompressedRemaining, UInt64(chunkSize)))
+            let raw = try readInputExact(take, label: "pbzx raw payload")
+            activeChunkCompressedRemaining -= UInt64(raw.count)
+            activeChunkDecodedSoFar += UInt64(raw.count)
+            let (newTotal, overflow) = totalProduced.addingReportingOverflow(UInt64(raw.count))
+            guard !overflow, newTotal <= uncompressedSize else {
+              throw AppleDecmpfsError.invalidPBZXStream("pbzx raw chunk exceeded declared size")
+            }
+            totalProduced = newTotal
+            outputBuffer.append(raw)
           } else {
-            decodedBlock = try decodeXZBlock(rawBlock, expectedSize: Int(chunkUncompressed))
-          }
-
-          if bufferCursor > 0 {
-            buffered = Data(buffered.dropFirst(bufferCursor))
-            bufferCursor = 0
-          }
-          buffered.append(decodedBlock)
-          totalProduced += UInt64(decodedBlock.count)
-          guard totalProduced <= uncompressedSize else {
-            throw AppleDecmpfsError.invalidPBZXStream("pbzx stream exceeded declared size")
+            let inSlice: Data
+            if activeChunkCompressedRemaining > 0 {
+              let take = Int(min(activeChunkCompressedRemaining, UInt64(chunkSize)))
+              inSlice = try readInputExact(take, label: "pbzx XZ payload")
+              activeChunkCompressedRemaining -= UInt64(inSlice.count)
+            } else {
+              inSlice = Data()
+            }
+            let flags: Int32 =
+              activeChunkCompressedRemaining == 0
+              ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue)
+              : 0
+            var finishedChunk = false
+            try inSlice.withUnsafeBytes { inRaw in
+              xzStream.src_ptr =
+                inRaw.bindMemory(to: UInt8.self).baseAddress
+                ?? UnsafePointer<UInt8>(bitPattern: 1)!
+              xzStream.src_size = inSlice.count
+              while true {
+                let (produced, status): (Int, compression_status) =
+                  decodeOut.withUnsafeMutableBytes { outRaw in
+                    xzStream.dst_ptr = outRaw.bindMemory(to: UInt8.self).baseAddress!
+                    xzStream.dst_size = chunkSize
+                    let st = compression_stream_process(&xzStream, flags)
+                    return (chunkSize - xzStream.dst_size, st)
+                  }
+                if produced > 0 {
+                  activeChunkDecodedSoFar += UInt64(produced)
+                  guard activeChunkDecodedSoFar <= activeChunkMaxUncompressed else {
+                    throw AppleDecmpfsError.invalidPBZXStream(
+                      "pbzx XZ chunk exceeded declared chunk uncompressed size"
+                    )
+                  }
+                  let (newTotal, overflow) = totalProduced.addingReportingOverflow(UInt64(produced))
+                  guard !overflow, newTotal <= uncompressedSize else {
+                    throw AppleDecmpfsError.invalidPBZXStream(
+                      "pbzx stream exceeded declared total uncompressed size"
+                    )
+                  }
+                  totalProduced = newTotal
+                  outputBuffer.append(contentsOf: decodeOut[0..<produced])
+                }
+                if status == COMPRESSION_STATUS_END {
+                  guard activeChunkCompressedRemaining == 0, xzStream.src_size == 0 else {
+                    throw AppleDecmpfsError.invalidPBZXStream(
+                      "trailing bytes after XZ end-of-stream in pbzx chunk"
+                    )
+                  }
+                  guard activeChunkDecodedSoFar > 0 else {
+                    throw AppleDecmpfsError.invalidPBZXStream("pbzx XZ chunk decoded 0 bytes")
+                  }
+                  finishedChunk = true
+                  break
+                }
+                guard status == COMPRESSION_STATUS_OK else {
+                  throw AppleDecmpfsError.invalidPBZXStream("pbzx XZ decompression failed")
+                }
+                if xzStream.src_size == 0 && produced == 0 {
+                  if activeChunkCompressedRemaining == 0 {
+                    throw AppleDecmpfsError.invalidPBZXStream(
+                      "truncated XZ stream in pbzx chunk before end-of-stream"
+                    )
+                  }
+                  break
+                }
+              }
+            }
+            if finishedChunk {
+              destroyXZIfNeeded()
+              activeChunkIsXZ = false
+            }
           }
         }
-
-        let available = buffered.count - bufferCursor
-        guard available > 0 else {
-          return Data()
-        }
-        let take = min(maxBytes, available)
-        let slice = buffered.subdata(in: bufferCursor..<(bufferCursor + take))
-        bufferCursor += take
-        if bufferCursor == buffered.count {
-          buffered.removeAll(keepingCapacity: true)
-          bufferCursor = 0
-        }
-        return slice
       }
 
       return try writeCompressedStream(
@@ -736,9 +902,20 @@
         to: destination,
         mode: mode,
         storagePolicy: .forceResourceFork,
-        expectedSHA1: expectedSHA1,
-        readChunk: nextChunk
-      )
+        expectedSHA1: expectedSHA1
+      ) { maxBytes in
+        try pumpDecodedBytes(minDesired: maxBytes)
+        let available = outputBuffer.count - outputCursor
+        guard available > 0 else { return Data() }
+        let take = min(maxBytes, available)
+        let slice = outputBuffer.subdata(in: outputCursor..<(outputCursor + take))
+        outputCursor += take
+        if outputCursor == outputBuffer.count {
+          outputBuffer.removeAll(keepingCapacity: true)
+          outputCursor = 0
+        }
+        return slice
+      }
     }
 
     // MARK: - Private Helpers
@@ -997,38 +1174,6 @@
           )
         }
       }
-    }
-
-    private static func decodeXZBlock(_ compressed: Data, expectedSize: Int) throws -> Data {
-      guard expectedSize > 0, expectedSize <= maxPBZXChunkBytes else {
-        throw AppleDecmpfsError.invalidPBZXStream("invalid XZ decoded block size")
-      }
-      var output = Data(count: expectedSize + 1)
-      let capacity = output.count
-      let decoded = output.withUnsafeMutableBytes { outRaw in
-        compressed.withUnsafeBytes { inRaw in
-          guard
-            let dst = outRaw.bindMemory(to: UInt8.self).baseAddress,
-            let src = inRaw.bindMemory(to: UInt8.self).baseAddress
-          else {
-            return 0
-          }
-          return compression_decode_buffer(
-            dst,
-            capacity,
-            src,
-            compressed.count,
-            nil,
-            COMPRESSION_LZMA
-          )
-        }
-      }
-      guard decoded == expectedSize else {
-        throw AppleDecmpfsError.invalidPBZXStream(
-          "XZ decode size \(decoded) != expected \(expectedSize)"
-        )
-      }
-      return Data(output.prefix(decoded))
     }
 
     private static func readExactChunk(

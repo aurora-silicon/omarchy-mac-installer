@@ -52,7 +52,7 @@ int omarchy_set_apfs_volume_bootable(const char *mount_path, int bootable) {
     return -1;
   }
   int32_t value = bootable ? 1 : -1;
-  while (fsctl(mount_path, OMARCHY_APFSIOC_VOL_BOOTABLE, &value, 0) < 0) {
+  while (fsctl(mount_path, OMARCHY_APFSIOC_VOL_BOOTABLE, &value, FSOPT_NOFOLLOW) < 0) {
     if (errno == EINTR) {
       continue;
     }
@@ -67,7 +67,7 @@ int omarchy_get_apfs_volume_bootable(const char *mount_path, int *is_bootable) {
     return -1;
   }
   int32_t value = 0;
-  while (fsctl(mount_path, OMARCHY_APFSIOC_VOL_BOOTABLE, &value, 0) < 0) {
+  while (fsctl(mount_path, OMARCHY_APFSIOC_VOL_BOOTABLE, &value, FSOPT_NOFOLLOW) < 0) {
     if (errno == EINTR) {
       continue;
     }

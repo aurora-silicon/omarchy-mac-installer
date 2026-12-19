@@ -41,6 +41,7 @@
     case invalidRecoveryDiskImage(String)
     case ramdiskOwnershipViolation(String)
     case ramdiskOperationFailed(String)
+    case ramdiskCleanupFailed(bodyError: String, cleanupError: String)
     case diskutilFailed(command: String, detail: String)
     case mountControlFailed(operation: String, detail: String)
     case step2ConfigurationInvalid(String)
@@ -174,6 +175,7 @@
     public let volumeGroupUUID: String?
     public let isEncrypted: Bool
     public let isFileVault: Bool
+    public let isLocked: Bool
 
     public init(
       deviceIdentifier: String,
@@ -184,7 +186,8 @@
       mountPoint: String? = nil,
       volumeGroupUUID: String? = nil,
       isEncrypted: Bool = false,
-      isFileVault: Bool = false
+      isFileVault: Bool = false,
+      isLocked: Bool = false
     ) {
       self.deviceIdentifier = deviceIdentifier
       self.uuid = uuid
@@ -195,6 +198,7 @@
       self.volumeGroupUUID = volumeGroupUUID
       self.isEncrypted = isEncrypted
       self.isFileVault = isFileVault
+      self.isLocked = isLocked
     }
   }
 
@@ -342,9 +346,15 @@
     public let dataUUID: String
     public let prebootUUID: String
     public let recoveryUUID: String
+    /// Legacy alias for `systemUUID` read by `LegacyAsahiReceiptReader`.
+    public let systemVolumeUUID: String?
+    /// Legacy alias for `prebootUUID` read by `LegacyAsahiReceiptReader`.
+    public let prebootVGID: String?
     public let bootObjPath: String
     public let osVersion: String
     public let ipswVersion: String
+    /// Legacy `SystemVersion.plist` fields preserved for downstream readers.
+    public let systemVersion: [String: String]?
     public let manifestInfo: ManifestSummary
     public let adminUsers: [String: StubAdminUserRecord]
 
@@ -355,9 +365,12 @@
       case dataUUID = "data_uuid"
       case prebootUUID = "preboot_uuid"
       case recoveryUUID = "recovery_uuid"
+      case systemVolumeUUID = "system_volume_uuid"
+      case prebootVGID = "preboot_vgid"
       case bootObjPath = "boot_obj_path"
       case osVersion = "os_version"
       case ipswVersion = "ipsw_version"
+      case systemVersion = "system_version"
       case manifestInfo = "manifest_info"
       case adminUsers = "admin_users"
     }
@@ -369,9 +382,12 @@
       dataUUID: String,
       prebootUUID: String,
       recoveryUUID: String,
+      systemVolumeUUID: String? = nil,
+      prebootVGID: String? = nil,
       bootObjPath: String,
       osVersion: String,
       ipswVersion: String,
+      systemVersion: [String: String]? = nil,
       manifestInfo: ManifestSummary,
       adminUsers: [String: StubAdminUserRecord]
     ) {
@@ -381,9 +397,12 @@
       self.dataUUID = dataUUID
       self.prebootUUID = prebootUUID
       self.recoveryUUID = recoveryUUID
+      self.systemVolumeUUID = systemVolumeUUID ?? systemUUID
+      self.prebootVGID = prebootVGID ?? prebootUUID
       self.bootObjPath = bootObjPath
       self.osVersion = osVersion
       self.ipswVersion = ipswVersion
+      self.systemVersion = systemVersion
       self.manifestInfo = manifestInfo
       self.adminUsers = adminUsers
     }
@@ -560,33 +579,127 @@
 
     @discardableResult
     public func runDiskutilAction(_ arguments: [String]) throws -> String {
-      do {
-        let data = try BoundedProcessRunner.run(
-          executable: "/usr/sbin/diskutil",
-          arguments: arguments,
-          timeout: 300
-        )
-        return String(decoding: data, as: UTF8.self)
-      } catch let error as BoundedProcessError {
-        if case .nonZeroExit(_, let stderrLine) = error,
-          arguments.prefix(2) == ["apfs", "addVolume"],
-          let stderrLine,
-          stderrLine.contains("Mounting APFS Volume")
-        {
-          // Upstream `.28/diskutil.py:210-214`: diskutil addVolume can exit
-          // non-zero spuriously on mount while still creating the volume.
-          return stderrLine
+      let result = try Self.runMergedOutput(
+        executable: "/usr/sbin/diskutil",
+        arguments: arguments,
+        timeout: 300,
+        outputLimit: 256 * 1_024
+      )
+      if result.exitStatus == 0 {
+        return result.combinedOutput
+      }
+      if arguments.prefix(2) == ["apfs", "addVolume"],
+        result.combinedOutput.contains("Mounting APFS Volume")
+      {
+        // Upstream `.28/diskutil.py:204-214`: diskutil addVolume can exit
+        // non-zero spuriously while mounting even though volume creation
+        // succeeded. Callers always reconcile live APFS volumes afterwards.
+        return result.combinedOutput
+      }
+      let summary =
+        result.combinedOutput
+        .split(whereSeparator: \.isNewline)
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .last { !$0.isEmpty }
+        .map { String($0.prefix(300)) }
+        ?? "exit status \(result.exitStatus)"
+      throw AppleStubBuilderError.diskutilFailed(
+        command: "diskutil \(arguments.joined(separator: " "))",
+        detail: "status \(result.exitStatus): \(summary)"
+      )
+    }
+
+    /// Runs a command merging stdout and stderr into one bounded pipe so
+    /// messages emitted on either stream (such as `diskutil apfs addVolume`'s
+    /// `"Mounting APFS Volume"`) are reliably captured.
+    static func runMergedOutput(
+      executable: String,
+      arguments: [String],
+      timeout: TimeInterval,
+      outputLimit: Int
+    ) throws -> (exitStatus: Int32, combinedOutput: String) {
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: executable)
+      process.arguments = arguments
+      process.environment = BoundedProcessRunner.defaultEnvironment
+      let mergedPipe = Pipe()
+      process.standardOutput = mergedPipe
+      process.standardError = mergedPipe
+      process.standardInput = FileHandle.nullDevice
+
+      let bufferBox = MergedOutputBox(limit: outputLimit)
+      let reader = mergedPipe.fileHandleForReading
+      reader.readabilityHandler = { handle in
+        let chunk = handle.availableData
+        if chunk.isEmpty {
+          handle.readabilityHandler = nil
+          return
         }
-        throw AppleStubBuilderError.diskutilFailed(
-          command: "diskutil \(arguments.joined(separator: " "))",
-          detail: String(describing: error)
-        )
+        bufferBox.append(chunk)
+      }
+
+      let exited = DispatchSemaphore(value: 0)
+      process.terminationHandler = { _ in exited.signal() }
+      do {
+        try process.run()
       } catch {
+        reader.readabilityHandler = nil
         throw AppleStubBuilderError.diskutilFailed(
-          command: "diskutil \(arguments.joined(separator: " "))",
-          detail: String(describing: error)
+          command: "\(executable) \(arguments.joined(separator: " "))",
+          detail: "launch failed: \(error.localizedDescription)"
         )
       }
+      try? mergedPipe.fileHandleForWriting.close()
+
+      let ns = Int(max(0.01, timeout) * 1_000_000_000)
+      if exited.wait(timeout: .now() + .nanoseconds(ns)) == .timedOut {
+        let pid = process.processIdentifier
+        process.terminate()
+        var reaped = exited.wait(timeout: .now() + .milliseconds(500)) == .success
+        if !reaped, pid > 0 {
+          _ = Darwin.kill(pid, SIGKILL)
+          reaped = exited.wait(timeout: .now() + .seconds(2)) == .success
+        }
+        reader.readabilityHandler = nil
+        if reaped {
+          process.waitUntilExit()
+        } else {
+          DispatchQueue.global(qos: .utility).async { process.waitUntilExit() }
+        }
+        throw AppleStubBuilderError.diskutilFailed(
+          command: "\(executable) \(arguments.joined(separator: " "))",
+          detail: "timed out after \(Int(timeout))s"
+        )
+      }
+      process.waitUntilExit()
+      reader.readabilityHandler = nil
+      if let trailing = try? reader.readToEnd(), !trailing.isEmpty {
+        bufferBox.append(trailing)
+      }
+      try? reader.close()
+      let output = String(decoding: bufferBox.snapshot(), as: UTF8.self)
+      let status: Int32 = process.terminationReason == .exit ? process.terminationStatus : -1
+      return (status, output)
+    }
+  }
+
+  private final class MergedOutputBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int
+    private var data = Data()
+
+    init(limit: Int) { self.limit = limit }
+
+    func append(_ chunk: Data) {
+      lock.withLock {
+        let remaining = limit - data.count
+        guard remaining > 0 else { return }
+        data.append(chunk.prefix(remaining))
+      }
+    }
+
+    func snapshot() -> Data {
+      lock.withLock { data }
     }
   }
 
@@ -753,15 +866,22 @@
     }
   }
 
-  /// Direct in-process `RestoreImageCore` bridge — replaces spawning an
-  /// external `omarchy-restore-image` helper binary for AEA decryption,
-  /// authenticated range extraction, and Stage 1 verification.
+  /// Direct in-process `RestoreImageCore` bridge — links `RestoreImageCore`
+  /// into `OmarchyAppleInstallerTrustCore` so callers no longer spawn the
+  /// standalone `omarchy-restore-image` helper executable, while preserving
+  /// `RestoreImageCore`'s `1800s`/`240s` deadlines (note `decodeImage` still
+  /// invokes Apple's `/usr/bin/aea` and `/usr/bin/hdiutil` under its lease).
   public struct InProcessRestoreImageDecryptor: StubImageDecrypting {
+    public static let decodeImageDeadlineSeconds = 1800
+    public static let firmwareRangesDeadlineSeconds = 240
+
     public init() {}
 
     public func decryptAEAImage(input: URL, expectedSHA256: String, output: URL) async throws {
       do {
-        try await RestoreImageCore.decodeImage(input, digest: expectedSHA256, output: output)
+        try await RestoreImageCore.withDeadline(seconds: Self.decodeImageDeadlineSeconds) {
+          try await RestoreImageCore.decodeImage(input, digest: expectedSHA256, output: output)
+        }
       } catch let failure as RestoreFailure {
         throw AppleStubBuilderError.aeaDecryptionFailed(failure.message)
       } catch {
@@ -775,11 +895,13 @@
       outputDirectory: URL
     ) async throws {
       do {
-        try await RestoreImageCore.extractFirmwareRanges(
-          recipePath,
-          digest: expectedSHA256,
-          output: outputDirectory
-        )
+        try await RestoreImageCore.withDeadline(seconds: Self.firmwareRangesDeadlineSeconds) {
+          try await RestoreImageCore.extractFirmwareRanges(
+            recipePath,
+            digest: expectedSHA256,
+            output: outputDirectory
+          )
+        }
       } catch let failure as RestoreFailure {
         throw AppleStubBuilderError.aeaDecryptionFailed(failure.message)
       } catch {
@@ -1121,10 +1243,17 @@
         throw AppleStubBuilderError.ipswArchiveError("negative ZIP read length")
       }
       if length == 0 { return Data() }
+      let (endOffset, endOverflow) = offset.addingReportingOverflow(UInt64(length))
+      guard !endOverflow, off_t(exactly: endOffset) != nil else {
+        throw AppleStubBuilderError.ipswArchiveError("ZIP read offset exceeds off_t bounds")
+      }
       var buffer = Data(count: length)
       var total = 0
       while total < length {
-        let currentOffset = off_t(offset + UInt64(total))
+        let (posU64, posOverflow) = offset.addingReportingOverflow(UInt64(total))
+        guard !posOverflow, let currentOffset = off_t(exactly: posU64) else {
+          throw AppleStubBuilderError.ipswArchiveError("ZIP read offset overflow")
+        }
         let n: Int = buffer.withUnsafeMutableBytes { raw in
           while true {
             let result = Darwin.pread(
@@ -1156,7 +1285,7 @@
       @unchecked Sendable
     {
       private let lock = NSLock()
-      private var redirectCount = 0
+      private var redirectsByTaskID: [Int: Int] = [:]
 
       func urlSession(
         _ session: URLSession,
@@ -1170,16 +1299,29 @@
           return
         }
         let allowed: Bool = lock.withLock {
-          guard redirectCount < 8 else { return false }
+          let current = redirectsByTaskID[task.taskIdentifier] ?? 0
+          guard current < 8 else { return false }
           guard (try? StubIPSWURLValidator.validateRemoteURL(url)) != nil else {
             return false
           }
-          redirectCount += 1
+          redirectsByTaskID[task.taskIdentifier] = current + 1
           return true
         }
         completionHandler(allowed ? request : nil)
       }
+
+      func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: (any Error)?
+      ) {
+        lock.withLock {
+          _ = redirectsByTaskID.removeValue(forKey: task.taskIdentifier)
+        }
+      }
     }
+
+    public static let maxInMemoryReadBytes: UInt64 = 256 * 1_024 * 1_024
 
     public let isOTA: Bool
     private let url: URL
@@ -1198,32 +1340,37 @@
       config.urlCache = nil
       config.timeoutIntervalForRequest = 45
       config.timeoutIntervalForResource = 300
-      self.session = URLSession(
+      let createdSession = URLSession(
         configuration: config,
         delegate: AllowlistedRedirectDelegate(),
         delegateQueue: nil
       )
-
-      self.totalSize = try Self.fetchContentLength(url: url, session: session)
-      let sessionCopy = session
-      let sizeCopy = totalSize
-      let parsed = try ZIPCentralDirectoryParser.parse(totalSize: sizeCopy) { offset, length in
-        try Self.fetchRange(
-          url: url,
-          session: sessionCopy,
-          offset: offset,
-          length: length,
-          totalSize: sizeCopy
-        )
+      do {
+        let fetchedSize = try Self.fetchContentLength(url: url, session: createdSession)
+        let parsed = try ZIPCentralDirectoryParser.parse(totalSize: fetchedSize) {
+          offset, length in
+          try Self.fetchRange(
+            url: url,
+            session: createdSession,
+            offset: offset,
+            length: length,
+            totalSize: fetchedSize
+          )
+        }
+        var map = [String: ZIPCentralDirectoryRecord]()
+        var ordered = [String]()
+        for record in parsed {
+          map[record.info.path] = record
+          ordered.append(record.info.path)
+        }
+        self.session = createdSession
+        self.totalSize = fetchedSize
+        self.entries = map
+        self.orderedPaths = ordered
+      } catch {
+        createdSession.invalidateAndCancel()
+        throw error
       }
-      var map = [String: ZIPCentralDirectoryRecord]()
-      var ordered = [String]()
-      for record in parsed {
-        map[record.info.path] = record
-        ordered.append(record.info.path)
-      }
-      self.entries = map
-      self.orderedPaths = ordered
     }
 
     deinit {
@@ -1241,6 +1388,11 @@
     public func readEntry(at path: String) throws -> Data {
       guard let entry = entries[path] else {
         throw AppleStubBuilderError.ipswArchiveError("ZIP member not found: \(path)")
+      }
+      guard entry.info.uncompressedSize <= Self.maxInMemoryReadBytes else {
+        throw AppleStubBuilderError.ipswArchiveError(
+          "ZIP member \(path) exceeds in-memory read limit; use streamEntry"
+        )
       }
       var collected = Data()
       collected.reserveCapacity(Int(min(entry.info.uncompressedSize, 64 * 1_024 * 1_024)))
@@ -1303,19 +1455,32 @@
       length: Int,
       totalSize: UInt64
     ) throws -> Data {
+      guard length >= 0 else {
+        throw AppleStubBuilderError.ipswArchiveError("negative ZIP range length")
+      }
       guard length > 0 else { return Data() }
-      let end = offset + UInt64(length) - 1
-      guard end < totalSize else {
+      let (exclusiveEnd, overflow) = offset.addingReportingOverflow(UInt64(length))
+      guard !overflow, exclusiveEnd <= totalSize else {
         throw AppleStubBuilderError.ipswArchiveError("ZIP range exceeds remote archive size")
       }
+      let end = exclusiveEnd - 1
       var request = URLRequest(url: url)
       request.httpMethod = "GET"
       request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       let (data, response) = try performSynchronousRequest(request, session: session)
-      guard response.statusCode == 206, data.count == length else {
+      let contentEncoding = (response.value(forHTTPHeaderField: "Content-Encoding") ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+      let expectedRange = "bytes \(offset)-\(end)/\(totalSize)"
+      guard response.statusCode == 206,
+        data.count == length,
+        response.value(forHTTPHeaderField: "Content-Range") == expectedRange,
+        response.value(forHTTPHeaderField: "Content-Length") == String(length),
+        contentEncoding.isEmpty || contentEncoding == "identity"
+      else {
         throw AppleStubBuilderError.ipswArchiveError(
-          "Apple CDN range fetch returned status \(response.statusCode), bytes \(data.count)"
+          "Apple CDN range fetch failed header/length check (status \(response.statusCode), bytes \(data.count))"
         )
       }
       return data
@@ -1423,6 +1588,10 @@
           throw AppleStubBuilderError.ipswArchiveError("ZIP64 EOCD locator missing")
         }
         let zip64Offset = readLE64(locator, at: 8)
+        let (zip64End, zip64Overflow) = zip64Offset.addingReportingOverflow(56)
+        guard !zip64Overflow, zip64End <= totalSize else {
+          throw AppleStubBuilderError.ipswArchiveError("ZIP64 EOCD record out of bounds")
+        }
         let zip64 = try readRange(zip64Offset, 56)
         guard readLE32(zip64, at: 0) == zip64EOCDSignature else {
           throw AppleStubBuilderError.ipswArchiveError("ZIP64 EOCD record missing")
@@ -1779,8 +1948,9 @@
         afterAttach.deviceID != parentIdentity.deviceID
       else {
         self.attachedDeviceID = nil
+        let deviceLabel = attached.deviceNode ?? "unknown"
         throw AppleStubBuilderError.ramdiskOwnershipViolation(
-          "hdiutil attach did not establish distinct st_dev ownership at mountpoint"
+          "hdiutil attach succeeded (device: \(deviceLabel)) but did not establish distinct st_dev ownership at mountpoint"
         )
       }
       self.attachedDeviceID = afterAttach.deviceID
@@ -1801,6 +1971,11 @@
         clearState()
       } catch {
         guard forceFallback else { throw error }
+        let stillOwned = try verifyOwnedMount(allowAlreadyUnmounted: allowAlreadyUnmounted)
+        guard stillOwned else {
+          clearState()
+          return
+        }
         try mountController.detachDiskImage(mountPoint: mountPoint, force: true)
         clearState()
       }
@@ -1830,7 +2005,16 @@
             if case .ramdiskOwnershipViolation = cleanupError {
               throw cleanupError
             }
-          } catch {}
+            throw AppleStubBuilderError.ramdiskCleanupFailed(
+              bodyError: String(describing: bodyError),
+              cleanupError: String(describing: cleanupError)
+            )
+          } catch let cleanupError {
+            throw AppleStubBuilderError.ramdiskCleanupFailed(
+              bodyError: String(describing: bodyError),
+              cleanupError: String(describing: cleanupError)
+            )
+          }
         }
         throw bodyError
       }
@@ -2408,16 +2592,29 @@
         )
       }
 
-      guard let baseSystemEntry = manifest["BaseSystem"] as? [String: Any],
-        let baseSystemInfo = baseSystemEntry["Info"] as? [String: Any],
-        let baseSystemPath = baseSystemInfo["Path"] as? String,
-        !baseSystemPath.isEmpty
-      else {
-        throw AppleStubBuilderError.ipswArchiveError(
-          "selected build identity lacks BaseSystem manifest path"
-        )
+      let baseSystemPath: String
+      if archive.isOTA {
+        // Upstream `.28/stub.py:360-362`: OTA archives store the BaseSystem
+        // BXDIFF50/PBZX patch at a fixed path rather than BuildManifest.BaseSystem.
+        baseSystemPath = "AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg"
+      } else {
+        guard let baseSystemEntry = manifest["BaseSystem"] as? [String: Any],
+          let baseSystemInfo = baseSystemEntry["Info"] as? [String: Any],
+          let resolvedPath = baseSystemInfo["Path"] as? String,
+          !resolvedPath.isEmpty
+        else {
+          throw AppleStubBuilderError.ipswArchiveError(
+            "selected build identity lacks BaseSystem manifest path"
+          )
+        }
+        baseSystemPath = resolvedPath
       }
       _ = try validateArchiveRelativePath(baseSystemPath)
+      guard try archive.entryInfo(at: baseSystemPath) != nil else {
+        throw AppleStubBuilderError.ipswArchiveError(
+          "BaseSystem member \(baseSystemPath) is missing from archive"
+        )
+      }
 
       var assets = [StubManifestAsset]()
       for key in manifest.keys.sorted() {
@@ -2715,9 +2912,16 @@
         at: coreServices, requirePrivate0700: false)
       defer { StubFilesystemGuard.closeFD(dirFD) }
 
-      if !StubFilesystemGuard.entryExistsAt(dirFD: dirFD, name: "SystemVersion.plist"),
-        StubFilesystemGuard.entryExistsAt(dirFD: dirFD, name: "SystemVersion-disabled.plist")
-      {
+      let activeExists = StubFilesystemGuard.entryExistsAt(
+        dirFD: dirFD, name: "SystemVersion.plist")
+      let disabledExists = StubFilesystemGuard.entryExistsAt(
+        dirFD: dirFD, name: "SystemVersion-disabled.plist")
+      guard activeExists || disabledExists else {
+        throw AppleStubBuilderError.unsafeFilesystemPath(
+          "SystemVersion.plist and SystemVersion-disabled.plist are both missing"
+        )
+      }
+      if !activeExists && disabledExists {
         try StubFilesystemGuard.renameRegularAt(
           dirFD: dirFD,
           from: "SystemVersion-disabled.plist",
@@ -2738,11 +2942,12 @@
         at: coreServices, requirePrivate0700: false)
       defer { StubFilesystemGuard.closeFD(csFD) }
 
-      if StubFilesystemGuard.entryExistsAt(dirFD: csFD, name: "SystemVersion.plist") {
-        try StubFilesystemGuard.renameRegularAt(
-          dirFD: csFD,
-          from: "SystemVersion.plist",
-          to: "SystemVersion-disabled.plist"
+      let svActive = StubFilesystemGuard.entryExistsAt(dirFD: csFD, name: "SystemVersion.plist")
+      let svDisabled = StubFilesystemGuard.entryExistsAt(
+        dirFD: csFD, name: "SystemVersion-disabled.plist")
+      guard svActive || svDisabled else {
+        throw AppleStubBuilderError.unsafeFilesystemPath(
+          "SystemVersion.plist and SystemVersion-disabled.plist are both missing"
         )
       }
 
@@ -2750,9 +2955,23 @@
         at: systemMount, requirePrivate0700: false)
       defer { StubFilesystemGuard.closeFD(sysFD) }
 
-      if !StubFilesystemGuard.entryExistsAt(dirFD: sysFD, name: ".IAPhysicalMedia"),
-        StubFilesystemGuard.entryExistsAt(dirFD: sysFD, name: "IAPhysicalMedia-disabled.plist")
-      {
+      let iapmActive = StubFilesystemGuard.entryExistsAt(dirFD: sysFD, name: ".IAPhysicalMedia")
+      let iapmDisabled = StubFilesystemGuard.entryExistsAt(
+        dirFD: sysFD, name: "IAPhysicalMedia-disabled.plist")
+      guard iapmActive || iapmDisabled else {
+        throw AppleStubBuilderError.unsafeFilesystemPath(
+          ".IAPhysicalMedia and IAPhysicalMedia-disabled.plist are both missing"
+        )
+      }
+
+      if svActive {
+        try StubFilesystemGuard.renameRegularAt(
+          dirFD: csFD,
+          from: "SystemVersion.plist",
+          to: "SystemVersion-disabled.plist"
+        )
+      }
+      if !iapmActive && iapmDisabled {
         try StubFilesystemGuard.renameRegularAt(
           dirFD: sysFD,
           from: "IAPhysicalMedia-disabled.plist",
@@ -2863,6 +3082,19 @@
             mode: 0o644
           )
           writtenFiles.append(extractedURL)
+        }
+        guard !asset.manifestKey.isEmpty,
+          asset.manifestKey.utf8.count <= 128,
+          asset.manifestKey != ".",
+          asset.manifestKey != "..",
+          !asset.manifestKey.contains("/"),
+          !asset.manifestKey.contains("\\"),
+          !asset.manifestKey.contains("\0"),
+          matches(asset.manifestKey, pattern: #"^[A-Za-z0-9._,-]+$"#)
+        else {
+          throw AppleStubBuilderError.unsafeFilesystemPath(
+            "unsafe FUD manifest key: \(asset.manifestKey)"
+          )
         }
         let deviceFileName = "\(asset.manifestKey).im4p"
         let deviceFileURL =
@@ -3027,14 +3259,17 @@
         ".VolumeIcon.icns",
         isDirectory: false
       )
+      var wroteVolumeIcon = false
       if let assetsDir = request.assetsDirectory {
         let logoBytes = try StubFilesystemGuard.readBoundedRegularFile(
           at: assetsDir.appendingPathComponent("logo.icns", isDirectory: false),
           maximumBytes: 16 * 1_024 * 1_024
         )
         try StubFilesystemGuard.atomicWriteFile(logoBytes, to: volumeIconURL, mode: 0o644)
+        wroteVolumeIcon = true
       } else if let logoData = request.logoIconData {
         try StubFilesystemGuard.atomicWriteFile(logoData, to: volumeIconURL, mode: 0o644)
+        wroteVolumeIcon = true
       }
 
       try StubFilesystemGuard.createDirectoryHierarchy(
@@ -3050,10 +3285,13 @@
         mode: 0o644
       )
 
-      do {
-        try mountController.setFinderCustomIconFlag(at: mountedStub.systemMountURL)
-      } catch {
-        warnings.append("Failed to set com.apple.FinderInfo custom icon flag; logo may not appear.")
+      if wroteVolumeIcon {
+        do {
+          try mountController.setFinderCustomIconFlag(at: mountedStub.systemMountURL)
+        } catch {
+          warnings.append(
+            "Failed to set com.apple.FinderInfo custom icon flag; logo may not appear.")
+        }
       }
 
       try mountController.setAPFSVolumeBootable(
@@ -3234,64 +3472,66 @@
         .appendingPathComponent("firmware", isDirectory: true)
         .appendingPathComponent("arm64eBaseSystem.dmg", isDirectory: false)
 
-      if archive.isOTA {
-        let patchData = try archive.readEntry(
-          at: "AssetData/payloadv2/basesystem_patches/arm64eBaseSystem.dmg"
+      let baseSystemMember = identity.baseSystemPath
+      guard let baseSystemInfo = try archive.entryInfo(at: baseSystemMember) else {
+        throw AppleStubBuilderError.ipswArchiveError(
+          "BaseSystem member \(baseSystemMember) not found in archive"
         )
-        _ = try AppleDecmpfsWriter.writeRecompressedBXDIFF50(
-          from: patchData,
-          to: recoveryBaseSystemURL,
-          mode: 0o644
+      }
+      // Stream the potentially 500–900 MiB BaseSystem/OTA patch via private 0700
+      // temp file so neither IPSW nor OTA ever buffers the full image in RAM.
+      let baseSystemTemp = runStagingDir.appendingPathComponent(
+        "basesystem-source.dmg",
+        isDirectory: false
+      )
+      try streamMemberToFile(
+        archive: archive,
+        memberPath: baseSystemMember,
+        destination: baseSystemTemp
+      )
+      defer { try? FileManager.default.removeItem(at: baseSystemTemp) }
+      let srcFD = Darwin.open(baseSystemTemp.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      guard srcFD >= 0 else {
+        throw AppleStubBuilderError.ioFailed(
+          operation: "open(basesystem_temp)",
+          detail: "errno \(errno)"
         )
-      } else {
-        let baseSystemMember = identity.baseSystemPath
-        guard let info = try archive.entryInfo(at: baseSystemMember) else {
-          throw AppleStubBuilderError.ipswArchiveError(
-            "BaseSystem member \(baseSystemMember) not found in IPSW"
-          )
+      }
+      defer { StubFilesystemGuard.closeFD(srcFD) }
+
+      func readStagedBaseSystemChunk(_ maxBytes: Int) throws -> Data {
+        var buf = [UInt8](repeating: 0, count: maxBytes)
+        let count: Int = buf.withUnsafeMutableBytes { raw in
+          while true {
+            let n = Darwin.read(srcFD, raw.baseAddress, raw.count)
+            if n < 0, errno == EINTR { continue }
+            return n
+          }
         }
-        // Stream via temp buffer or chunk bridge into AppleDecmpfsWriter.
-        let baseSystemTemp = runStagingDir.appendingPathComponent(
-          "basesystem-source.dmg",
-          isDirectory: false
-        )
-        try streamMemberToFile(
-          archive: archive,
-          memberPath: baseSystemMember,
-          destination: baseSystemTemp
-        )
-        defer { try? FileManager.default.removeItem(at: baseSystemTemp) }
-        let srcFD = Darwin.open(baseSystemTemp.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard srcFD >= 0 else {
+        if count < 0 {
           throw AppleStubBuilderError.ioFailed(
-            operation: "open(basesystem_temp)",
+            operation: "read(basesystem_temp)",
             detail: "errno \(errno)"
           )
         }
-        defer { StubFilesystemGuard.closeFD(srcFD) }
+        return count == 0 ? Data() : Data(buf[0..<count])
+      }
+
+      if archive.isOTA {
+        _ = try AppleDecmpfsWriter.writeRecompressedBXDIFF50Stream(
+          to: recoveryBaseSystemURL,
+          mode: 0o644,
+          readChunk: readStagedBaseSystemChunk
+        )
+      } else {
         _ = try AppleDecmpfsWriter.writeCompressedStream(
-          uncompressedSize: info.uncompressedSize,
+          uncompressedSize: baseSystemInfo.uncompressedSize,
           to: recoveryBaseSystemURL,
           mode: 0o644,
           storagePolicy: .forceResourceFork,
-          expectedCRC32: info.crc32
-        ) { maxBytes in
-          var buf = [UInt8](repeating: 0, count: maxBytes)
-          let count: Int = buf.withUnsafeMutableBytes { raw in
-            while true {
-              let n = Darwin.read(srcFD, raw.baseAddress, raw.count)
-              if n < 0, errno == EINTR { continue }
-              return n
-            }
-          }
-          if count < 0 {
-            throw AppleStubBuilderError.ioFailed(
-              operation: "read(basesystem_temp)",
-              detail: "errno \(errno)"
-            )
-          }
-          return count == 0 ? Data() : Data(buf[0..<count])
-        }
+          expectedCRC32: baseSystemInfo.crc32,
+          readChunk: readStagedBaseSystemChunk
+        )
       }
 
       // Decrypt macOS 26 AEA Recovery & ExclaveOS images in place via RestoreImageCore.
@@ -3381,15 +3621,24 @@
       )
 
       // E.6 Versioned ownership receipt (asahi/stub_info.json)
+      var legacySystemVersion = [String: String]()
+      for (key, value) in systemVersionDict {
+        if let str = value as? String {
+          legacySystemVersion[key] = str
+        }
+      }
       let receipt = AppleStubOwnershipReceipt(
         vgid: mountedStub.volumeGroupUUID,
         systemUUID: mountedStub.systemVolumeUUID,
         dataUUID: mountedStub.dataVolumeUUID,
         prebootUUID: mountedStub.prebootVolumeUUID,
         recoveryUUID: mountedStub.recoveryVolumeUUID,
+        systemVolumeUUID: mountedStub.systemVolumeUUID,
+        prebootVGID: mountedStub.prebootVolumeUUID,
         bootObjPath: bootObjectURL.path,
         osVersion: productVersion,
         ipswVersion: request.ipsw.version,
+        systemVersion: legacySystemVersion.isEmpty ? nil : legacySystemVersion,
         manifestInfo: AppleStubOwnershipReceipt.ManifestSummary(
           buildNumber: identity.buildNumber,
           variant: identity.variant,
@@ -3746,13 +3995,37 @@
         let vgData = try diskRunner.runDiskutilPlist([
           "apfs", "listVolumeGroups", cRef, "-plist",
         ])
-        let volumeGroups = try Self.parseVolumeGroupUUIDs(from: vgData)
-        if volumeGroups.contains(validated.sourceOSVolumeGroupUUID) {
-          let volumes = Self.parseContainerVolumes(from: container)
-          let classified = try Self.validateAndClassifyContainerRoles(volumes)
-          guard let preboot = classified.preboot else {
+        let volumeGroups = try Self.parseVolumeGroups(from: vgData)
+        let matchingSourceGroups = volumeGroups.filter {
+          $0.uuid == validated.sourceOSVolumeGroupUUID
+        }
+        if !matchingSourceGroups.isEmpty {
+          guard matchingSourceGroups.count == 1,
+            let matchedVG = matchingSourceGroups.first,
+            let sysDev = matchedVG.systemDeviceIdentifier,
+            let dataDev = matchedVG.dataDeviceIdentifier
+          else {
             throw AppleStubBuilderError.sourceOSInvalid(
-              "source container \(cRef) lacks a Preboot volume"
+              "source macOS volume group \(validated.sourceOSVolumeGroupUUID) lacks unique System/Data members"
+            )
+          }
+          // Multi-macOS containers legitimately carry multiple System+Data VGs
+          // sharing one Preboot volume (cf. `.28/osenum.py:144-166`). Require
+          // unique Preboot and verify the selected VG's System/Data exist here.
+          let volumes = Self.parseContainerVolumes(from: container)
+          let byDevice = Dictionary(uniqueKeysWithValues: volumes.map { ($0.deviceIdentifier, $0) })
+          guard byDevice[sysDev] != nil, byDevice[dataDev] != nil else {
+            throw AppleStubBuilderError.sourceOSInvalid(
+              "source container \(cRef) does not contain VG \(matchedVG.uuid) member volumes"
+            )
+          }
+          let preboots = volumes.filter { $0.roles.contains("Preboot") }
+          guard preboots.count == 1,
+            let preboot = preboots.first,
+            preboot.roles == ["Preboot"]
+          else {
+            throw AppleStubBuilderError.sourceOSInvalid(
+              "source container \(cRef) must have exactly one Preboot volume"
             )
           }
           sourceMatches.append(
@@ -3794,7 +4067,7 @@
       let targetVGsData = try diskRunner.runDiskutilPlist([
         "apfs", "listVolumeGroups", targetContainerRef, "-plist",
       ])
-      let targetVGs = try Self.parseVolumeGroupUUIDs(from: targetVGsData)
+      let targetVGs = try Self.parseVolumeGroups(from: targetVGsData)
       if !targetVGs.isEmpty {
         throw AppleStubBuilderError.targetPartitionNotEmpty(
           "target APFS container already contains a volume group"
@@ -3811,14 +4084,9 @@
             "target APFS container already holds role-assigned volumes"
           )
         }
-        if let vg = vol.volumeGroupUUID?.uppercased(), vg == validated.sourceOSVolumeGroupUUID {
-          throw AppleStubBuilderError.targetOverlapsSource(
-            "target APFS volume belongs to source macOS volume group"
-          )
-        }
-        if vol.isEncrypted || vol.isFileVault {
+        if vol.isEncrypted || vol.isFileVault || vol.isLocked {
           throw AppleStubBuilderError.targetPartitionNotEmpty(
-            "target APFS volume is encrypted and cannot be reused as an empty stub"
+            "target APFS volume is encrypted or locked and cannot be reused as an empty stub"
           )
         }
         guard let used = vol.capacityInUseBytes else {
@@ -3831,7 +4099,28 @@
             "target APFS volume already contains \(used) bytes of data"
           )
         }
-        if let mountPoint = vol.mountPoint, !mountPoint.isEmpty {
+        // Real macOS `diskutil apfs list -plist` omits `MountPoint` and
+        // `APFSVolumeGroupID`; always query `diskutil info -plist <vol>`.
+        let volInfo = try fetchVolumeInfoPlist(vol.deviceIdentifier)
+        let observedVGID =
+          ((volInfo["APFSVolumeGroupID"] as? String) ?? vol.volumeGroupUUID)?.uppercased()
+        if let vg = observedVGID, !vg.isEmpty {
+          if vg == validated.sourceOSVolumeGroupUUID {
+            throw AppleStubBuilderError.targetOverlapsSource(
+              "target APFS volume belongs to source macOS volume group"
+            )
+          }
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "target APFS volume already belongs to volume group \(vg)"
+          )
+        }
+        if (volInfo["FileVault"] as? Bool) == true || (volInfo["Locked"] as? Bool) == true {
+          throw AppleStubBuilderError.targetPartitionNotEmpty(
+            "target APFS volume is FileVault-protected or locked"
+          )
+        }
+        let observedMountPoint = (volInfo["MountPoint"] as? String) ?? vol.mountPoint
+        if let mountPoint = observedMountPoint, !mountPoint.isEmpty {
           let mpURL = URL(fileURLWithPath: mountPoint, isDirectory: true)
           let mpFD = try StubFilesystemGuard.openDirectoryFD(at: mpURL, requirePrivate0700: false)
           defer { StubFilesystemGuard.closeFD(mpFD) }
@@ -3845,9 +4134,12 @@
         }
       }
 
-      // Mount source Preboot if needed and validate AdminUserRecoveryInfo.plist before mutation.
+      // Resolve source Preboot mount via `diskutil info -plist` before mounting.
       let sourcePrebootMountPath: String
-      if let existingMount = sourceMatch.prebootMount, !existingMount.isEmpty {
+      let sourcePrebootInfo = try? fetchVolumeInfoPlist(sourceMatch.prebootDev)
+      if let infoMount = sourcePrebootInfo?["MountPoint"] as? String, !infoMount.isEmpty {
+        sourcePrebootMountPath = infoMount
+      } else if let existingMount = sourceMatch.prebootMount, !existingMount.isEmpty {
         sourcePrebootMountPath = existingMount
       } else {
         sourcePrebootMountPath = try mountVolumeAndResolveMountPoint(sourceMatch.prebootDev)
@@ -3891,9 +4183,13 @@
             "rename", defaultVol.deviceIdentifier, "\(label) - Data",
           ])
         } else {
-          try diskRunner.runDiskutilAction([
-            "apfs", "addVolume", containerReference, "apfs", label, "-role", "D",
-          ])
+          try addAPFSVolumeWithReconciliation(
+            containerReference: containerReference,
+            name: label,
+            roleCode: "D",
+            expectedRoleName: "Data",
+            groupWith: nil
+          )
         }
         volumes = try fetchContainerVolumes(containerReference: containerReference)
         classified = try Self.validateAndClassifyContainerRoles(volumes)
@@ -3906,20 +4202,31 @@
       }
 
       if classified.system == nil {
-        try diskRunner.runDiskutilAction([
-          "apfs", "addVolume", containerReference, "apfs", label,
-          "-role", "S", "-groupWith", dataVolume.deviceIdentifier,
-        ])
+        try addAPFSVolumeWithReconciliation(
+          containerReference: containerReference,
+          name: label,
+          roleCode: "S",
+          expectedRoleName: "System",
+          groupWith: dataVolume.deviceIdentifier
+        )
       }
       if classified.preboot == nil {
-        try diskRunner.runDiskutilAction([
-          "apfs", "addVolume", containerReference, "apfs", "Preboot", "-role", "B",
-        ])
+        try addAPFSVolumeWithReconciliation(
+          containerReference: containerReference,
+          name: "Preboot",
+          roleCode: "B",
+          expectedRoleName: "Preboot",
+          groupWith: nil
+        )
       }
       if classified.recovery == nil {
-        try diskRunner.runDiskutilAction([
-          "apfs", "addVolume", containerReference, "apfs", "Recovery", "-role", "R",
-        ])
+        try addAPFSVolumeWithReconciliation(
+          containerReference: containerReference,
+          name: "Recovery",
+          roleCode: "R",
+          expectedRoleName: "Recovery",
+          groupWith: nil
+        )
       }
 
       // Refresh and verify exact volume group readiness (.28/stub.py:98-112).
@@ -3938,12 +4245,17 @@
       let vgData = try diskRunner.runDiskutilPlist([
         "apfs", "listVolumeGroups", containerReference, "-plist",
       ])
-      let vgUUIDs = try Self.parseVolumeGroupUUIDs(from: vgData)
-      guard vgUUIDs.count == 1, let vgid = vgUUIDs.first else {
+      let vgs = try Self.parseVolumeGroups(from: vgData)
+      guard vgs.count == 1,
+        let vg = vgs.first,
+        vg.systemDeviceIdentifier == systemVol.deviceIdentifier,
+        vg.dataDeviceIdentifier == finalDataVol.deviceIdentifier
+      else {
         throw AppleStubBuilderError.invalidVolumeGroupState(
-          "expected exactly 1 APFS volume group in \(containerReference), found \(vgUUIDs.count)"
+          "expected 1 APFS volume group in \(containerReference) binding \(systemVol.deviceIdentifier) and \(finalDataVol.deviceIdentifier)"
         )
       }
+      let vgid = vg.uuid
 
       let prebootMount = try mountVolumeAndResolveMountPoint(prebootVol.deviceIdentifier)
       let recoveryMount = try mountVolumeAndResolveMountPoint(recoveryVol.deviceIdentifier)
@@ -3966,6 +4278,65 @@
         prebootMountURL: URL(fileURLWithPath: prebootMount, isDirectory: true),
         recoveryMountURL: URL(fileURLWithPath: recoveryMount, isDirectory: true)
       )
+    }
+
+    private func addAPFSVolumeWithReconciliation(
+      containerReference: String,
+      name: String,
+      roleCode: String,
+      expectedRoleName: String,
+      groupWith: String?
+    ) throws {
+      var args = ["apfs", "addVolume", containerReference, "apfs", name, "-role", roleCode]
+      if let groupWith {
+        args.append(contentsOf: ["-groupWith", groupWith])
+      }
+      var needsReconciliation = false
+      var originalError: (any Error)?
+      do {
+        let output = try diskRunner.runDiskutilAction(args)
+        if output.contains("Mounting APFS Volume") {
+          needsReconciliation = true
+        }
+      } catch let error as AppleStubBuilderError {
+        if case .diskutilFailed(_, let detail) = error, detail.contains("Mounting APFS Volume") {
+          needsReconciliation = true
+          originalError = error
+        } else {
+          throw error
+        }
+      }
+      if needsReconciliation {
+        let refreshed = try fetchContainerVolumes(containerReference: containerReference)
+        let hasExpectedRole = refreshed.contains { $0.roles == [expectedRoleName] }
+        guard hasExpectedRole else {
+          if let originalError {
+            throw originalError
+          }
+          throw AppleStubBuilderError.diskutilFailed(
+            command: "diskutil \(args.joined(separator: " "))",
+            detail:
+              "addVolume reported Mounting APFS Volume and \(expectedRoleName) volume was not created"
+          )
+        }
+      }
+    }
+
+    private func fetchVolumeInfoPlist(_ deviceIdentifier: String) throws -> [String: Any] {
+      let infoData = try diskRunner.runDiskutilPlist(["info", "-plist", deviceIdentifier])
+      guard
+        let dict = try PropertyListSerialization.propertyList(
+          from: infoData,
+          options: [],
+          format: nil
+        ) as? [String: Any]
+      else {
+        throw AppleStubBuilderError.diskutilFailed(
+          command: "diskutil info -plist \(deviceIdentifier)",
+          detail: "malformed plist"
+        )
+      }
+      return dict
     }
 
     private func fetchContainerVolumes(
@@ -4270,8 +4641,13 @@
       let prefix = sourcePrefix.hasSuffix("/") ? sourcePrefix : sourcePrefix + "/"
       let allPaths = try archive.listEntryPaths().sorted()
       let matching = allPaths.filter { $0.hasPrefix(prefix) }
-      if matching.isEmpty && optionalIfEmpty {
-        return
+      if matching.isEmpty {
+        if optionalIfEmpty {
+          return
+        }
+        throw AppleStubBuilderError.ipswArchiveError(
+          "mandatory archive tree is missing or empty: \(sourcePrefix)"
+        )
       }
       let destParent = destinationRoot.deletingLastPathComponent()
       let destLeaf = destinationRoot.lastPathComponent
@@ -4280,6 +4656,7 @@
         components: [destLeaf],
         mode: 0o755
       )
+      var extractedFileCount = 0
       for member in matching {
         let subpath = String(member.dropFirst(prefix.count))
         if subpath.isEmpty { continue }
@@ -4357,11 +4734,23 @@
             relativeComponents: components,
             mode: 0o644
           )
+          extractedFileCount += 1
         }
+      }
+      if !optionalIfEmpty && extractedFileCount == 0 {
+        throw AppleStubBuilderError.ipswArchiveError(
+          "mandatory archive tree contains no files: \(sourcePrefix)"
+        )
       }
     }
 
     // MARK: - Static Parsing & Inspection Utilities
+
+    private struct ParsedAPFSVolumeGroup {
+      let uuid: String
+      let systemDeviceIdentifier: String?
+      let dataDeviceIdentifier: String?
+    }
 
     private static func parseContainerVolumes(
       from container: [String: Any]
@@ -4379,6 +4768,7 @@
         let vgUUID = vol["APFSVolumeGroupID"] as? String
         let encrypted = (vol["Encryption"] as? Bool) ?? false
         let fileVault = (vol["FileVault"] as? Bool) ?? false
+        let locked = (vol["Locked"] as? Bool) ?? false
         return APFSContainerVolumeRecord(
           deviceIdentifier: devID,
           uuid: uuid,
@@ -4388,12 +4778,13 @@
           mountPoint: mount,
           volumeGroupUUID: vgUUID,
           isEncrypted: encrypted,
-          isFileVault: fileVault
+          isFileVault: fileVault,
+          isLocked: locked
         )
       }
     }
 
-    private static func parseVolumeGroupUUIDs(from plistData: Data) throws -> [String] {
+    private static func parseVolumeGroups(from plistData: Data) throws -> [ParsedAPFSVolumeGroup] {
       guard
         let dict = try PropertyListSerialization.propertyList(
           from: plistData,
@@ -4404,15 +4795,29 @@
       else {
         return []
       }
-      var result = [String]()
+      var result = [ParsedAPFSVolumeGroup]()
       for container in containers {
         guard let groups = container["VolumeGroups"] as? [[String: Any]] else { continue }
         for group in groups {
-          if let uuid = group["APFSVolumeGroupUUID"] as? String,
-            let canonical = canonicalNonNilUUID(uuid)
-          {
-            result.append(canonical)
+          guard let rawUUID = group["APFSVolumeGroupUUID"] as? String,
+            let canonical = canonicalNonNilUUID(rawUUID)
+          else {
+            continue
           }
+          let members = (group["Volumes"] as? [[String: Any]]) ?? []
+          let systemDevs = members.compactMap { entry -> String? in
+            (entry["Role"] as? String) == "System" ? (entry["DeviceIdentifier"] as? String) : nil
+          }
+          let dataDevs = members.compactMap { entry -> String? in
+            (entry["Role"] as? String) == "Data" ? (entry["DeviceIdentifier"] as? String) : nil
+          }
+          result.append(
+            ParsedAPFSVolumeGroup(
+              uuid: canonical,
+              systemDeviceIdentifier: systemDevs.count == 1 ? systemDevs[0] : nil,
+              dataDeviceIdentifier: dataDevs.count == 1 ? dataDevs[0] : nil
+            )
+          )
         }
       }
       return result
@@ -4692,7 +5097,14 @@
         }
         // Explicitly set directory mode so restrictive helper umask (0077)
         // never produces 0700 directories inside stub System/Preboot/Recovery.
-        _ = fchmod(nextFD, mode)
+        guard fchmod(nextFD, mode) == 0 else {
+          let err = errno
+          closeFD(nextFD)
+          throw AppleStubBuilderError.ioFailed(
+            operation: "fchmod(dir:\(component))",
+            detail: "errno \(err)"
+          )
+        }
         closeFD(currentFD)
         currentFD = nextFD
       }
