@@ -1674,18 +1674,17 @@
     }
 
     /// Re-verifies secondary APFS OS containers immediately after an
-    /// unprivileged Python fallback `inspect` completes. If Python mounted a
-    /// previously unmounted OS volume whose `SystemVersion*.plist` or `/Library`
-    /// is root-only (`EACCES`/`EPERM`), Python's `.28/osenum.py:218-233`
-    /// suppresses `PermissionError` (leaving `version = None` and drifting from
-    /// root execution). Fail closed if any secondary OS volume is now
-    /// `.unreadablePermissionDenied`, or remains `.unmountedUnverified` while
-    /// appearing in `inventory.candidates` or exceeding the resize free floor.
+    /// unprivileged Python fallback `inspect` completes. Fails closed if ANY
+    /// secondary OS volume is now `.unreadablePermissionDenied` OR still
+    /// remains `.unmountedUnverified` (regardless of free space, since a
+    /// low-free-space unmounted non-stub macOS container still affects
+    /// `canResize || hasNonStubOS` and Phase 3's `LiveMacGeometryObserver`
+    /// requires every secondary APFS OS container to be verified-mounted).
     public static func validatePostFallbackTopology(
       _ postFallbackTopology: StorageTopology,
       inventory: ValidatedEngineInventory?
     ) throws {
-      let candidateSources = Set((inventory?.candidates ?? []).map(\.sourceIdentifier))
+      _ = inventory
       for partition in postFallbackTopology.partitions where partition.contentType == "Apple_APFS" {
         guard
           let container = postFallbackTopology.container(forPhysicalStore: partition.identifier)
@@ -1698,14 +1697,9 @@
           )
         }
         if container.osInstallations.contains(where: { $0.isUnmountedUnverified }) {
-          let appearsInInventory = candidateSources.contains(partition.identifier)
-          let couldAffectResizeInventory =
-            container.capacityFreeBytes > Self.nonOSRequiredFreeBytes + Self.resizeFreeHeadroomBytes
-          if appearsInInventory || couldAffectResizeInventory {
-            throw NativePlanningError.unreadableOSContainerPermissionDenied(
-              partitionIdentifier: partition.identifier
-            )
-          }
+          throw NativePlanningError.unreadableOSContainerPermissionDenied(
+            partitionIdentifier: partition.identifier
+          )
         }
       }
     }

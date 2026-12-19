@@ -879,6 +879,8 @@
           )
         case .engineFailed(let notice):
           return engineFailure(notice, technicalDetail: technical)
+        case .typedHelperError(let payload):
+          return typedHelperFailure(payload, technicalDetail: technical)
         case .helperRejected(let domain, let code):
           let replaced = ClosedEngineHelperError.beingReplaced as NSError
           if domain == replaced.domain, code == replaced.code {
@@ -1299,6 +1301,112 @@
         remedy:
           "If installation has started, keep your Mac connected to power and check the verified installation record before trying again."
       )
+    }
+
+    // MARK: Typed helper failures
+
+    private static func typedHelperFailure(
+      _ payload: TypedHelperErrorPayload,
+      technicalDetail: String
+    ) -> FailureDisplay {
+      if payload.category == .engineFailed {
+        return engineFailure(
+          EngineFailureNotice(
+            reason: payload.engineReasonRawValue.flatMap(EngineFailureReason.init(rawValue:))
+              ?? .unclassified,
+            exitStatus: payload.exitStatus ?? -1,
+            diskUnchanged: payload.diskUnchanged,
+            summary: payload.summary
+          ),
+          technicalDetail: technicalDetail
+        )
+      }
+      if payload.diskUnchanged,
+        payload.code == "live_layout_digest_mismatch" || payload.code == "live_extent_mismatch"
+      {
+        return engineFailure(
+          EngineFailureNotice(
+            reason: .diskLayoutChanged,
+            exitStatus: payload.exitStatus ?? 0,
+            diskUnchanged: true,
+            summary: payload.summary
+          ),
+          technicalDetail: technicalDetail
+        )
+      }
+      switch payload.category {
+      case .helperBeingReplaced:
+        return FailureDisplay(
+          headline: helperBeingReplacedHeadline,
+          plainDetail: helperBeingReplacedDetail,
+          technicalDetail: technicalDetail
+        )
+      case .helperRetiring:
+        return FailureDisplay(
+          headline: helperRetiringHeadline,
+          plainDetail: helperRetiringDetail,
+          technicalDetail: technicalDetail
+        )
+      case .helperBusy:
+        return FailureDisplay(
+          headline: "An installation may already be running",
+          plainDetail:
+            "Keep your Mac powered on. An installation may still be running; check its installation record before starting another attempt.",
+          technicalDetail: technicalDetail
+        )
+      case .earlierRemovalBlocked:
+        return earlierRemovalGate(
+          unfinished: payload.code == "earlier_removal_unfinished",
+          technicalDetail: technicalDetail
+        )
+      case .bootSessionUnavailable:
+        return FailureDisplay(
+          headline: "The installation service couldn’t verify this Mac’s boot session",
+          plainDetail:
+            "The service couldn’t record the current boot session before starting. No disk changes were made.",
+          technicalDetail: technicalDetail,
+          remedy: "Restart your Mac, then open this installer and try again."
+        )
+      case .credentialsRejected:
+        return FailureDisplay(
+          headline: authorizeRejected,
+          plainDetail: "This request did not change the disk.",
+          technicalDetail: technicalDetail
+        )
+      case .insufficientDiskSpace:
+        return FailureDisplay(
+          headline: "Not enough free disk space",
+          plainDetail: payload.diskUnchanged
+            ? "Your Mac doesn’t have enough free space to start installation. No disk changes were made."
+            : "Your Mac ran out of free space during installation.",
+          technicalDetail: technicalDetail,
+          remedy: payload.diskUnchanged
+            ? "Free some space on your Mac, then check this Mac again to build a fresh plan."
+            : "Keep your Mac connected to power and check the verified installation record before trying again."
+        )
+      case .catalogAuthentication, .payloadImport, .invalidRequest, .cancelled,
+        .recoveryAuthorizationRequired, .internalFailure, .engineFailed:
+        if payload.diskUnchanged {
+          let detail =
+            payload.summary.isEmpty
+            ? "The installation service refused the request before making any changes. No disk changes were made."
+            : "The installation service refused the request before making any changes (\(payload.summary)). No disk changes were made."
+          return FailureDisplay(
+            headline: "Installation didn’t start",
+            plainDetail: detail,
+            technicalDetail: technicalDetail,
+            remedy: "Check this Mac again to prepare a fresh installation plan."
+          )
+        }
+        return FailureDisplay(
+          headline: "The installation service couldn’t complete the request",
+          plainDetail:
+            "The service returned an error. The app cannot confirm whether disk changes have started.",
+          technicalDetail: technicalDetail,
+          remedy:
+            "Save the error details and check the verified installation record before trying again."
+        )
+      }
     }
 
     // MARK: Formatting

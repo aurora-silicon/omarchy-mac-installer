@@ -533,6 +533,7 @@ those exact bytes must be what gets published under \`\$TAG\`, forever.
 ## 4. Build the app
 
 \`\`\`bash
+OMARCHY_DEVELOPER_BUILD=1 \\
 OMARCHY_APP_VERSION=$app_version \\
 OMARCHY_APP_BUILD_NUMBER=$build_number \\
 OMARCHY_APP_SIGNING_IDENTITY="<Developer ID Application SHA-1 fingerprint>" \\
