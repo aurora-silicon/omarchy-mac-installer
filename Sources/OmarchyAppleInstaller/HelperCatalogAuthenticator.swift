@@ -608,19 +608,55 @@
   ///    geometry, rejecting any discrepancy with the incoming request/identity.
   public struct HelperCatalogAuthenticator: Sendable {
     public static let rootStoreDirectoryName = "accepted-catalogs"
+    public static let catalogTrustRootBase64InfoKey = "OmarchyCatalogTrustRootBase64"
 
-    /// Raw 32-byte Ed25519 production trust root matching
-    /// `Release/trust-root.ed25519.pub`. Its SHA-256 fingerprint is derived at
-    /// runtime so no digest string is duplicated in source.
-    static let compiledProductionPublicKeyBytes: [UInt8] = [
-      0x76, 0xc8, 0xc7, 0xf6, 0xde, 0x3d, 0x64, 0xd4,
-      0xe5, 0x56, 0xbc, 0x0c, 0xb0, 0x97, 0x9c, 0x5a,
-      0x73, 0xef, 0x58, 0xd7, 0xb9, 0xc5, 0x32, 0x44,
-      0xb4, 0x94, 0x2d, 0x9f, 0x22, 0x00, 0x9e, 0xc3,
-    ]
+    /// Raw 32-byte Ed25519 production trust root generated at build time from
+    /// `Release/trust-root.ed25519.pub` via `OmarchyInstallerIdentityPlugin`.
+    /// Its SHA-256 fingerprint is derived at runtime so no digest string is
+    /// duplicated in source and single-file key rotation propagates cleanly.
+    static var compiledProductionPublicKeyBytes: [UInt8] {
+      InstallerBuildConfiguration.productionTrustRootPublicKeyBytes
+    }
 
     public static func compiledProductionTrustRoot() throws -> AppOwnedTrustRoot {
       let rawKey = Data(compiledProductionPublicKeyBytes)
+      let fingerprint = SHA256Digest(hashing: rawKey).rawValue
+      do {
+        return try AppOwnedTrustRoot(
+          rawRepresentation: rawKey,
+          expectedFingerprint: fingerprint
+        )
+      } catch {
+        throw HelperCatalogAuthError.invalidTrustRoot
+      }
+    }
+
+    /// Resolves the helper's catalog Ed25519 trust root from the helper's own
+    /// build profile and signed `__TEXT,__info_plist`:
+    /// - `.standard` builds ALWAYS enforce `Release/trust-root.ed25519.pub`
+    ///   (ignoring any `OmarchyCatalogTrustRootBase64` key).
+    /// - Non-standard private/developer/offline profiles may embed an alternate
+    ///   32-byte release-verified Ed25519 key in `OmarchyCatalogTrustRootBase64`
+    ///   via `Packaging/helper-plists` (failing closed if malformed) and fall
+    ///   back to `Release/trust-root.ed25519.pub` when absent.
+    public static func resolveTrustRoot(
+      profile: HelperBuildProfile,
+      helperInfoDictionary: [String: Any]
+    ) throws -> AppOwnedTrustRoot {
+      guard profile != .standard else {
+        return try compiledProductionTrustRoot()
+      }
+      guard let rawValue = helperInfoDictionary[catalogTrustRootBase64InfoKey] else {
+        return try compiledProductionTrustRoot()
+      }
+      guard let encoded = rawValue as? String,
+        !encoded.isEmpty,
+        encoded.allSatisfy({ $0.isASCII && !$0.isWhitespace }),
+        let rawKey = Data(base64Encoded: encoded),
+        rawKey.count == 32
+      else {
+        throw HelperCatalogAuthError.invalidTrustRoot
+      }
       let fingerprint = SHA256Digest(hashing: rawKey).rawValue
       do {
         return try AppOwnedTrustRoot(
@@ -645,8 +681,12 @@
         executableURL: executableURL,
         clientRequirement: clientRequirement
       )
+      let trustRoot = try resolveTrustRoot(
+        profile: profile,
+        helperInfoDictionary: helperInfoDictionary
+      )
       return HelperCatalogAuthenticator(
-        trustRoot: try compiledProductionTrustRoot(),
+        trustRoot: trustRoot,
         workingDirectory: workingDirectory,
         expectedOwner: geteuid(),
         helperInstallerVersion: InstallerVersion.current(),

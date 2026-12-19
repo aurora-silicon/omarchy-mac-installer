@@ -53,7 +53,7 @@
       self.expectedOwner = expectedOwner
     }
 
-    /// Dedicated root-owned store namespace for sealed catalogs that declare no
+    /// Dedicated store namespace for sealed catalogs that declare no
     /// channel (kept isolated from `stable`, `rc`, and `edge` rollback floors).
     public static func sealed(
       directory: URL,
@@ -64,6 +64,99 @@
         fileName: "accepted-catalog-\(InstallerBuildConfiguration.streamPath)-sealed.json",
         expectedOwner: expectedOwner
       )
+    }
+
+    /// Shared rollback-store routing used by both the unprivileged app and the
+    /// privileged root helper:
+    /// 1. A cryptographically verified `channel` inside the signed catalog
+    ///    always binds to that channel's store.
+    /// 2. A verified channel-less sealed catalog (`verifiedChannel == nil &&
+    ///    isSealedCatalog`) always binds to the isolated `"sealed"` store —
+    ///    keeping offline/developer/private sealed catalogs isolated from live
+    ///    channel floors even when the UI also carries an expected channel.
+    /// 3. Legacy non-sealed channel-less catalogs bind to `expectedChannel`.
+    public static func resolveStore(
+      directory: URL,
+      verifiedChannel: String?,
+      expectedChannel: ReleaseChannel?,
+      isSealedCatalog: Bool,
+      expectedOwner: uid_t = geteuid()
+    ) throws -> (store: AcceptedCatalogIdentityStore, namespace: String) {
+      if let declared = verifiedChannel {
+        guard let channel = ReleaseChannel(rawValue: declared) else {
+          throw AcceptedCatalogIdentityStoreError.unsafeState
+        }
+        if let expectedChannel, expectedChannel != channel {
+          throw AcceptedCatalogIdentityStoreError.unsafeState
+        }
+        return (
+          AcceptedCatalogIdentityStore(
+            directory: directory,
+            channel: channel,
+            expectedOwner: expectedOwner
+          ),
+          channel.rawValue
+        )
+      }
+      if isSealedCatalog {
+        return (
+          AcceptedCatalogIdentityStore.sealed(
+            directory: directory,
+            expectedOwner: expectedOwner
+          ),
+          "sealed"
+        )
+      }
+      guard let expectedChannel else {
+        throw AcceptedCatalogIdentityStoreError.unsafeState
+      }
+      return (
+        AcceptedCatalogIdentityStore(
+          directory: directory,
+          channel: expectedChannel,
+          expectedOwner: expectedOwner
+        ),
+        expectedChannel.rawValue
+      )
+    }
+
+    /// Resolves the app-side rollback store for `configuration` and `channel`.
+    /// For sealed catalogs, verifies the Ed25519 signature and preamble first
+    /// (without touching any store) so signed-channel sealed catalogs route to
+    /// their signed channel's store while channel-less sealed catalogs route to
+    /// the isolated `"sealed"` store — matching `HelperCatalogAuthenticator`.
+    public static func resolveStoreForRelease(
+      directory: URL,
+      configuration: InstallerReleaseConfiguration,
+      channel: ReleaseChannel,
+      validationTime: Date,
+      expectedOwner: uid_t = geteuid()
+    ) throws -> AcceptedCatalogIdentityStore {
+      guard let sealed = configuration.sealedCatalogDocuments else {
+        return AcceptedCatalogIdentityStore(
+          directory: directory,
+          channel: channel,
+          expectedOwner: expectedOwner
+        )
+      }
+      let validated = try AppleInstallerTrustCore().validateSupportCatalog(
+        payload: sealed.payload,
+        signature: sealed.signature,
+        trustRoot: configuration.trustRoot,
+        now: validationTime,
+        expectedChannel: channel.rawValue,
+        previouslyAccepted: nil,
+        isSealedCatalog: true,
+        currentInstallerVersion: nil,
+        installerVersionPolicy: .skipWhenUnknown
+      )
+      return try resolveStore(
+        directory: directory,
+        verifiedChannel: validated.channel,
+        expectedChannel: channel,
+        isSealedCatalog: true,
+        expectedOwner: expectedOwner
+      ).store
     }
 
     /// Each channel of this release stream keeps its own accepted sequence.

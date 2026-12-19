@@ -948,10 +948,58 @@
         firmware: firmware
       )
 
+      let fallbackProbeCalls = Counter()
+      let mountedContainers = topology.containers.map { container in
+        StorageAPFSContainer(
+          containerReference: container.containerReference,
+          containerUUID: container.containerUUID,
+          physicalStoreIdentifier: container.physicalStoreIdentifier,
+          physicalStoreUUID: container.physicalStoreUUID,
+          capacityCeilingBytes: container.capacityCeilingBytes,
+          capacityFreeBytes: container.capacityFreeBytes,
+          volumes: container.volumes,
+          volumeGroups: container.volumeGroups,
+          osInstallations: container.osInstallations.map { os in
+            StorageAPFSOSInstallation(
+              volumeGroupUUID: os.volumeGroupUUID,
+              label: os.label,
+              isStub: os.inspectionState == .unmountedUnverified ? true : os.isStub,
+              version: os.version ?? "13.5",
+              systemVolumeIdentifier: os.systemVolumeIdentifier,
+              dataVolumeIdentifier: os.dataVolumeIdentifier,
+              inspectionState: .verifiedMounted
+            )
+          },
+          resizeLimits: container.resizeLimits
+        )
+      }
+      let mountedPostFallbackTopology = StorageTopology(
+        diskIdentifier: topology.diskIdentifier,
+        diskSizeBytes: topology.diskSizeBytes,
+        isInternal: topology.isInternal,
+        fileVaultEnabled: topology.fileVaultEnabled,
+        macOSContainerIdentifier: topology.macOSContainerIdentifier,
+        macOSContainerUUID: topology.macOSContainerUUID,
+        macOSPhysicalStoreIdentifier: topology.macOSPhysicalStoreIdentifier,
+        macOSPhysicalStoreUUID: topology.macOSPhysicalStoreUUID,
+        macOSContainerSizeBytes: topology.macOSContainerSizeBytes,
+        macOSContainerCeilingBytes: topology.macOSContainerCeilingBytes,
+        macOSContainerFreeBytes: topology.macOSContainerFreeBytes,
+        macOSPhysicalStoreSizeBytes: topology.macOSPhysicalStoreSizeBytes,
+        macOSResizeLimits: topology.macOSResizeLimits,
+        partitions: topology.partitions,
+        containers: mountedContainers
+      )
       let gate = HostInspectionGate.native(
         observeHelperWork: { .idle },
         detectActiveResize: { .none },
-        probeTopology: { topology },
+        probeTopology: {
+          fallbackProbeCalls.increment()
+          // Probe 1 sees the unmounted secondary OS container; after Python
+          // fallback mounts it, probe 2 observes `.verifiedMounted` matching
+          // Phase 3's `LiveMacGeometryObserver`.
+          return fallbackProbeCalls.value == 1 ? topology : mountedPostFallbackTopology
+        },
         inspectHost: { probed in
           AppleSiliconHostInspection(
             identity: AppleMacIdentity(
@@ -1143,7 +1191,8 @@
       XCTAssertNil(postDeniedEngine)
       XCTAssertNotNil(postDeniedFailure)
 
-      // Post-fallback still-unmounted container with >1.5 GB free also fails closed!
+      // Post-fallback still-unmounted container ALWAYS fails closed — even with
+      // low free space (<= 1.5 GB) — matching Phase 3 `LiveMacGeometryObserver`.
       XCTAssertThrowsError(
         try NativeInstallPlanner.validatePostFallbackTopology(
           initiallyUnmountedTopology,
@@ -1154,6 +1203,16 @@
           error as? NativePlanningError,
           .unreadableOSContainerPermissionDenied(partitionIdentifier: "disk0s3")
         )
+      }
+      XCTAssertThrowsError(
+        try NativeInstallPlanner.validatePostFallbackTopology(
+          topology,
+          inventory: cleanFallbackOutput.validated.inventory
+        )
+      ) { error in
+        guard case NativePlanningError.unreadableOSContainerPermissionDenied = error else {
+          return XCTFail("Expected unreadableOSContainerPermissionDenied, got \(error)")
+        }
       }
     }
 

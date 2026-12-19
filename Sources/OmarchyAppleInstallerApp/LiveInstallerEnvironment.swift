@@ -287,13 +287,16 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       return nil
     }
     let channel = ReleaseChannelPreference().resolve(configuration: configuration)
+    let validationTime = Date()
     // Unreadable or unsafe rollback state shows no list rather than skipping
     // the rollback check.
     let previouslyAccepted: AcceptedCatalogIdentity?
     do {
-      previouslyAccepted = try AcceptedCatalogIdentityStore(
+      previouslyAccepted = try AcceptedCatalogIdentityStore.resolveStoreForRelease(
         directory: workspace.state,
-        channel: channel
+        configuration: configuration,
+        channel: channel,
+        validationTime: validationTime
       ).load()
     } catch {
       return nil
@@ -301,7 +304,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     return try? await InstallerReleaseAssetCoordinator().supportedDeviceIdentifiers(
       configuration: configuration,
       channel: channel,
-      validationTime: Date(),
+      validationTime: validationTime,
       previouslyAcceptedCatalog: previouslyAccepted
     )
   }
@@ -396,12 +399,14 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       .loadFromMainBundle()
     let workspace = try installerWorkspace()
     let channel = ReleaseChannelPreference().resolve(configuration: configuration)
-    let catalogStore = AcceptedCatalogIdentityStore(
+    let validationTime = Date()
+    let catalogStore = try AcceptedCatalogIdentityStore.resolveStoreForRelease(
       directory: workspace.state,
-      channel: channel
+      configuration: configuration,
+      channel: channel,
+      validationTime: validationTime
     )
     let previouslyAcceptedCatalog = try catalogStore.load()
-    let validationTime = Date()
 
     let collector = StagingProgressCollector(publish: progress)
     let release = try await InstallerReleaseAssetCoordinator()

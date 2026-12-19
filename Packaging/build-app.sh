@@ -249,19 +249,39 @@ trap 'rm -rf "$assembly_root"' EXIT
 # Info.plist: they cannot install their helper and rely on the package.
 helper_plists="$assembly_root/helper-plists"
 mkdir "$helper_plists"
+helper_non_standard=false
+if [[ ${OMARCHY_PRIVATE_PLAIN_TEST:-0} == "1" \
+  || ${OMARCHY_PRIVATE_LIMINE_TEST:-0} == "1" \
+  || ${OMARCHY_DEVELOPER_BUILD:-0} == "1" \
+  || ${OMARCHY_OFFLINE_BUILD:-0} == "1" ]]; then
+  helper_non_standard=true
+fi
+if [[ $helper_non_standard != "true" ]]; then
+  cmp -s "$trust_root" "$package_directory/Release/trust-root.ed25519.pub" \
+    || fail "standard builds must use Release/trust-root.ed25519.pub so app and helper trust roots match"
+fi
 if [[ $signing_identity == "-" ]]; then
   OMARCHY_PRIVATE_PLAIN_TEST="${OMARCHY_PRIVATE_PLAIN_TEST:-0}" \
   OMARCHY_PRIVATE_LIMINE_TEST="${OMARCHY_PRIVATE_LIMINE_TEST:-0}" \
   OMARCHY_DEVELOPER_BUILD="${OMARCHY_DEVELOPER_BUILD:-0}" \
   OMARCHY_OFFLINE_BUILD="${OMARCHY_OFFLINE_BUILD:-0}" \
+  OMARCHY_HELPER_TRUST_ROOT_FILE="$trust_root" \
   "$script_directory/helper-plists" "$helper_plists" "$build_number" "$marketing_version" >/dev/null
 else
   OMARCHY_PRIVATE_PLAIN_TEST="${OMARCHY_PRIVATE_PLAIN_TEST:-0}" \
   OMARCHY_PRIVATE_LIMINE_TEST="${OMARCHY_PRIVATE_LIMINE_TEST:-0}" \
   OMARCHY_DEVELOPER_BUILD="${OMARCHY_DEVELOPER_BUILD:-0}" \
   OMARCHY_OFFLINE_BUILD="${OMARCHY_OFFLINE_BUILD:-0}" \
+  OMARCHY_HELPER_TRUST_ROOT_FILE="$trust_root" \
   "$script_directory/helper-plists" "$helper_plists" "$build_number" "$marketing_version" \
     "$client_requirement" >/dev/null
+fi
+if [[ $helper_non_standard == "true" ]]; then
+  helper_trust_root_b64="$(/usr/bin/plutil -extract OmarchyCatalogTrustRootBase64 raw -o - "$helper_plists/helper-info.plist")"
+  helper_fingerprint="sha256:$(printf '%s' "$helper_trust_root_b64" | /usr/bin/base64 --decode | /usr/bin/shasum -a 256 | awk '{print $1}')"
+  if [[ $helper_fingerprint != "$actual_fingerprint" ]]; then
+    fail "helper embedded trust root fingerprint does not match app release trust root"
+  fi
 fi
 helper_link_arguments=(
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist

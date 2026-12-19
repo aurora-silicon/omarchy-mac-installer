@@ -1261,6 +1261,124 @@
       )
     }
 
+    func testFreshRecoveryResumeRejectsWritableWrongOwnerEmptyOrOversizedInstallData() throws {
+      let fm = FileManager.default
+      let espUUIDUpper = "180190F8-1111-4222-8333-444444444444"
+      let target = RecoveryAccountTarget(
+        volumeName: "Omarchy",
+        systemUUID: "11111111-1111-4111-8111-111111111111",
+        dataUUID: "22222222-2222-4222-8222-222222222222",
+        groupUUID: "33333333-3333-4333-8333-333333333333",
+        prebootUUID: "44444444-4444-4444-8444-444444444444"
+      )
+
+      enum TamperCase {
+        case groupWritableDir
+        case groupWritableConfig
+        case wrongOwner
+        case emptyConfig
+        case oversizedConfig
+        case oversizedManifest
+      }
+
+      for tamper in [
+        TamperCase.groupWritableDir,
+        .groupWritableConfig,
+        .wrongOwner,
+        .emptyConfig,
+        .oversizedConfig,
+        .oversizedManifest,
+      ] {
+        let root = fm.temporaryDirectory.appendingPathComponent(
+          "omarchy-installdata-tamper-\(UUID().uuidString.lowercased())",
+          isDirectory: true
+        )
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let system = root.appendingPathComponent("System", isDirectory: true)
+        let esp = root.appendingPathComponent("ESP", isDirectory: true)
+        let template = root.appendingPathComponent("Omarchy Installer.app", isDirectory: true)
+        try createMinimalRecoveryTemplate(at: template)
+        try createStubAndESPFixtures(system: system, esp: esp)
+
+        let verifier = makeMockLiveRecoveryVerifier(
+          deviceIdentifier: "apple,j314s",
+          chipID: 0x6000,
+          target: target,
+          espUUID: espUUIDUpper,
+          system: system,
+          esp: esp
+        )
+        let stager = BootAndRecoveryStager(
+          signatureVerifier: AlwaysPassBundleVerifier(),
+          targetVerifier: verifier
+        )
+        // First stage cleanly, then remove the destination app to simulate an
+        // interrupted install where existing `InstallData` is inspected on resume.
+        _ = try stager.stageFreshRecovery(
+          FreshRecoveryStagingRequest(
+            target: target,
+            espUUID: espUUIDUpper,
+            deviceIdentifier: "apple,j314s",
+            bootMode: .raw,
+            systemVolumeURL: system,
+            espMountURL: esp,
+            bootObjectURL: system.appendingPathComponent("boot.bin"),
+            templateAppURL: template,
+            signingRequirement: validPinnedRequirement,
+            bootstrap: validBootstrap,
+            walkOptions: .init(requiredOwner: geteuid())
+          )
+        )
+        try fm.removeItem(
+          at: system.appendingPathComponent(InstallerProductIdentity.recoveryAppBundleName)
+        )
+        let installData = system.appendingPathComponent("Aurora/Recovery/InstallData")
+        let configURL = installData.appendingPathComponent("install-config.json")
+        let manifestURL = installData.appendingPathComponent("AuraPayloads/manifest.json")
+
+        var requiredOwner = geteuid()
+        switch tamper {
+        case .groupWritableDir:
+          XCTAssertEqual(Darwin.chmod(installData.path, 0o775), 0)
+        case .groupWritableConfig:
+          XCTAssertEqual(Darwin.chmod(configURL.path, 0o664), 0)
+        case .wrongOwner:
+          requiredOwner = geteuid() &+ 1
+        case .emptyConfig:
+          try Data().write(to: configURL)
+        case .oversizedConfig:
+          let padded =
+            try Data(contentsOf: configURL) + Data(repeating: 0x20, count: 70_000)
+          try padded.write(to: configURL)
+        case .oversizedManifest:
+          let padded =
+            try Data(contentsOf: manifestURL) + Data(repeating: 0x20, count: 1_100_000)
+          try padded.write(to: manifestURL)
+        }
+
+        XCTAssertThrowsError(
+          try stager.stageFreshRecovery(
+            FreshRecoveryStagingRequest(
+              target: target,
+              espUUID: espUUIDUpper,
+              deviceIdentifier: "apple,j314s",
+              bootMode: .raw,
+              systemVolumeURL: system,
+              espMountURL: esp,
+              bootObjectURL: system.appendingPathComponent("boot.bin"),
+              templateAppURL: template,
+              signingRequirement: validPinnedRequirement,
+              bootstrap: validBootstrap,
+              walkOptions: .init(requiredOwner: requiredOwner)
+            )
+          ),
+          "Tamper case \(tamper) must be rejected on resume"
+        )
+      }
+    }
+
     // MARK: - Synthetic Fixture Builders
 
     private func makeMockLiveRecoveryVerifier(

@@ -1824,7 +1824,8 @@
         at: installDataURL,
         expectedConfigJSON: configJSON,
         expectedManifestJSON: manifestJSON,
-        expectedPayloads: payloadFiles
+        expectedPayloads: payloadFiles,
+        requiredOwner: request.walkOptions.requiredOwner
       )
 
       // Encode journal in Python json.dumps(journal, sort_keys=True) format
@@ -1901,7 +1902,8 @@
             at: stagedDataURL,
             expectedConfigJSON: configJSON,
             expectedManifestJSON: manifestJSON,
-            expectedPayloads: payloadFiles
+            expectedPayloads: payloadFiles,
+            requiredOwner: request.walkOptions.requiredOwner
           )
           try RecoveryFileTransaction.flushTree(stagedDataURL)
         }
@@ -1950,7 +1952,8 @@
           at: try RecoveryInstallData.directory(system: system),
           expectedConfigJSON: configJSON,
           expectedManifestJSON: manifestJSON,
-          expectedPayloads: payloadFiles
+          expectedPayloads: payloadFiles,
+          requiredOwner: request.walkOptions.requiredOwner
         )
         try AtomicProtectedFileWriter.write(relativeLauncher, to: legacyStep2URL, mode: 0o755)
         try AtomicProtectedFileWriter.write(
@@ -2075,7 +2078,8 @@
       at installDataURL: URL,
       expectedConfigJSON: Data,
       expectedManifestJSON: Data,
-      expectedPayloads: [String: Data]
+      expectedPayloads: [String: Data],
+      requiredOwner: uid_t?
     ) throws -> Bool {
       var st = stat()
       if lstat(installDataURL.path, &st) != 0 {
@@ -2093,16 +2097,35 @@
         at: installDataURL,
         expectedConfigJSON: expectedConfigJSON,
         expectedManifestJSON: expectedManifestJSON,
-        expectedPayloads: expectedPayloads
+        expectedPayloads: expectedPayloads,
+        requiredOwner: requiredOwner
       )
       return true
+    }
+
+    /// Maximum file sizes enforced by `RecoveryAccountCore` / `RecoveryActions`
+    /// when reading staged `InstallData` in Recovery OS.
+    private static let maxRecoveryConfigBytes: Int64 = 65_536
+    private static let maxRecoveryManifestBytes: Int64 = 1_048_576
+    private static let maxRecoveryPayloadBytes: Int64 = 256 << 20
+
+    private static func maximumInstallDataBytes(for relativePath: String) -> Int64 {
+      switch relativePath {
+      case "install-config.json":
+        return maxRecoveryConfigBytes
+      case "AuraPayloads/manifest.json":
+        return maxRecoveryManifestBytes
+      default:
+        return maxRecoveryPayloadBytes
+      }
     }
 
     private func verifyInstallDataTree(
       at root: URL,
       expectedConfigJSON: Data,
       expectedManifestJSON: Data,
-      expectedPayloads: [String: Data]
+      expectedPayloads: [String: Data],
+      requiredOwner: uid_t?
     ) throws {
       var expectedFiles: [String: Data] = [
         "install-config.json": expectedConfigJSON,
@@ -2117,15 +2140,22 @@
         throw BootAndRecoveryStagingError.recoveryStagingFailed("cannot open InstallData")
       }
       var rootStat = stat()
-      guard fstat(rootFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+      guard fstat(rootFD, &rootStat) == 0,
+        (rootStat.st_mode & S_IFMT) == S_IFDIR,
+        (rootStat.st_mode & 0o022) == 0,
+        requiredOwner == nil || rootStat.st_uid == requiredOwner
+      else {
         Darwin.close(rootFD)
-        throw BootAndRecoveryStagingError.recoveryStagingFailed("unsafe InstallData root")
+        throw BootAndRecoveryStagingError.recoveryStagingFailed(
+          "unsafe InstallData root ownership or permissions"
+        )
       }
 
       var observedFiles = [String: Data]()
       try collectInstallDataFiles(
         directoryFD: rootFD,
         rootDevice: rootStat.st_dev,
+        requiredOwner: requiredOwner,
         prefix: "",
         into: &observedFiles
       )
@@ -2156,6 +2186,7 @@
     private func collectInstallDataFiles(
       directoryFD: Int32,
       rootDevice: dev_t,
+      requiredOwner: uid_t?,
       prefix: String,
       into files: inout [String: Data]
     ) throws {
@@ -2181,7 +2212,9 @@
         let relative = prefix.isEmpty ? name : "\(prefix)/\(name)"
         var st = stat()
         guard fstatat(dirfd(stream), name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-          st.st_dev == rootDevice
+          st.st_dev == rootDevice,
+          (st.st_mode & 0o022) == 0,
+          requiredOwner == nil || st.st_uid == requiredOwner
         else {
           throw BootAndRecoveryStagingError.recoveryStagingFailed(
             "unsafe Recovery installation data entry"
@@ -2199,9 +2232,22 @@
               "unsafe Recovery installation data subdir"
             )
           }
+          var childStat = stat()
+          guard fstat(childFD, &childStat) == 0,
+            (childStat.st_mode & S_IFMT) == S_IFDIR,
+            childStat.st_dev == rootDevice,
+            (childStat.st_mode & 0o022) == 0,
+            requiredOwner == nil || childStat.st_uid == requiredOwner
+          else {
+            Darwin.close(childFD)
+            throw BootAndRecoveryStagingError.recoveryStagingFailed(
+              "unsafe Recovery installation data subdir ownership or permissions"
+            )
+          }
           try collectInstallDataFiles(
             directoryFD: childFD,
             rootDevice: rootDevice,
+            requiredOwner: requiredOwner,
             prefix: relative,
             into: &files
           )
@@ -2218,11 +2264,15 @@
           }
           defer { Darwin.close(fileFD) }
           var openStat = stat()
+          let maxBytes = Self.maximumInstallDataBytes(for: relative)
           guard fstat(fileFD, &openStat) == 0,
             (openStat.st_mode & S_IFMT) == S_IFREG,
             openStat.st_dev == rootDevice,
-            openStat.st_size >= 0,
-            openStat.st_size <= Int64(256 << 20)
+            openStat.st_nlink == 1,
+            (openStat.st_mode & 0o022) == 0,
+            requiredOwner == nil || openStat.st_uid == requiredOwner,
+            openStat.st_size > 0,
+            openStat.st_size <= maxBytes
           else {
             throw BootAndRecoveryStagingError.recoveryStagingFailed(
               "invalid Recovery installation data file"

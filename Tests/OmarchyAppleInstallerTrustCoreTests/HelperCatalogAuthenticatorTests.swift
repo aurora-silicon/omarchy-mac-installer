@@ -1089,6 +1089,181 @@
       }
     }
 
+    func testHelperTrustRootPropagatesFromReleaseKeyAndHelperPlistsForPrivateBuilds() throws {
+      let repoRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+      let repoTrustRootBytes = try Data(
+        contentsOf: repoRoot.appendingPathComponent("Release/trust-root.ed25519.pub")
+      )
+      XCTAssertEqual(
+        Data(HelperCatalogAuthenticator.compiledProductionPublicKeyBytes),
+        repoTrustRootBytes
+      )
+
+      let altKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+      let altFingerprint = SHA256Digest(hashing: altKey).rawValue
+      let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "omarchy-trust-root-plist-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: tempRoot) }
+      let altKeyFile = tempRoot.appendingPathComponent("trust-root.ed25519.pub")
+      try altKey.write(to: altKeyFile)
+
+      let helperPlists = repoRoot.appendingPathComponent("Packaging/helper-plists").path
+
+      // 1. Non-standard profile embeds `OmarchyCatalogTrustRootBase64` and
+      //    `HelperCatalogAuthenticator.resolveTrustRoot` resolves the exact alternate key.
+      let privateOut = tempRoot.appendingPathComponent("private", isDirectory: true)
+      try FileManager.default.createDirectory(at: privateOut, withIntermediateDirectories: true)
+      let privateProc = Process()
+      privateProc.executableURL = URL(fileURLWithPath: "/bin/bash")
+      privateProc.arguments = [helperPlists, privateOut.path, "1", "2.6.0"]
+      var privateEnv = ProcessInfo.processInfo.environment
+      privateEnv["OMARCHY_PRIVATE_LIMINE_TEST"] = "1"
+      privateEnv["OMARCHY_HELPER_TRUST_ROOT_FILE"] = altKeyFile.path
+      privateProc.environment = privateEnv
+      try privateProc.run()
+      privateProc.waitUntilExit()
+      XCTAssertEqual(privateProc.terminationStatus, 0)
+
+      let plistData = try Data(
+        contentsOf: privateOut.appendingPathComponent("helper-info.plist")
+      )
+      let plist = try XCTUnwrap(
+        try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)
+          as? [String: Any]
+      )
+      let resolvedPrivate = try HelperCatalogAuthenticator.resolveTrustRoot(
+        profile: .privateLimine,
+        helperInfoDictionary: plist
+      )
+      XCTAssertEqual(resolvedPrivate.fingerprint, altFingerprint)
+
+      // 2. `.standard` ALWAYS ignores `OmarchyCatalogTrustRootBase64` and stays
+      //    pinned to `Release/trust-root.ed25519.pub`.
+      let resolvedStandard = try HelperCatalogAuthenticator.resolveTrustRoot(
+        profile: .standard,
+        helperInfoDictionary: plist
+      )
+      XCTAssertEqual(
+        resolvedStandard.fingerprint,
+        SHA256Digest(hashing: repoTrustRootBytes).rawValue
+      )
+
+      // 3. `Packaging/helper-plists` refuses an alternate key on a standard build.
+      let stdOut = tempRoot.appendingPathComponent("standard", isDirectory: true)
+      try FileManager.default.createDirectory(at: stdOut, withIntermediateDirectories: true)
+      let stdProc = Process()
+      stdProc.executableURL = URL(fileURLWithPath: "/bin/bash")
+      stdProc.arguments = [helperPlists, stdOut.path, "1", "2.6.0"]
+      var stdEnv = ProcessInfo.processInfo.environment
+      stdEnv["OMARCHY_PRIVATE_PLAIN_TEST"] = "0"
+      stdEnv["OMARCHY_PRIVATE_LIMINE_TEST"] = "0"
+      stdEnv["OMARCHY_DEVELOPER_BUILD"] = "0"
+      stdEnv["OMARCHY_OFFLINE_BUILD"] = "0"
+      stdEnv["OMARCHY_HELPER_TRUST_ROOT_FILE"] = altKeyFile.path
+      stdProc.environment = stdEnv
+      stdProc.standardError = Pipe()
+      try stdProc.run()
+      stdProc.waitUntilExit()
+      XCTAssertNotEqual(stdProc.terminationStatus, 0)
+
+      // 4. Malformed `OmarchyCatalogTrustRootBase64` on non-standard fails closed.
+      XCTAssertThrowsError(
+        try HelperCatalogAuthenticator.resolveTrustRoot(
+          profile: .offline,
+          helperInfoDictionary: [
+            HelperCatalogAuthenticator.catalogTrustRootBase64InfoKey: "not-32-bytes"
+          ]
+        )
+      ) { error in
+        XCTAssertEqual(error as? HelperCatalogAuthError, .invalidTrustRoot)
+      }
+    }
+
+    func testAppAndHelperRouteChannelLessSealedCatalogsToSameIsolatedSealedStore() throws {
+      let fixture = try makeFixture(sequence: 20, channel: nil)
+      let appStateDir = fixture.root.appendingPathComponent("app-state", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: appStateDir,
+        withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700]
+      )
+      // Pre-populate public `stable` store at sequence 41 (higher than sealed 20).
+      let stableStore = AcceptedCatalogIdentityStore(directory: appStateDir, channel: .stable)
+      try stableStore.store(
+        AcceptedCatalogIdentity(
+          sequence: 41,
+          payloadDigest: "sha256:" + String(repeating: "a", count: 64)
+        )
+      )
+
+      let endpoints = try XCTUnwrap(
+        ReleaseChannelEndpoints(endpoints: [
+          .stable: URL(string: "https://example.invalid/stable/catalog.json")!,
+          .rc: URL(string: "https://example.invalid/rc/catalog.json")!,
+          .edge: URL(string: "https://example.invalid/edge/catalog.json")!,
+        ])
+      )
+      let sealedConfig = InstallerReleaseConfiguration(
+        channels: endpoints,
+        defaultChannel: .stable,
+        trustRoot: fixture.trustRoot,
+        helperMachServiceName: InstallerProductIdentity.helperIdentifier,
+        helperCodeSigningRequirement: "identifier \"test\"",
+        sealedCatalogDocuments: InstallerReleaseCatalogDocuments(
+          payload: fixture.envelope.catalogPayload,
+          signature: fixture.envelope.catalogSignature
+        )
+      )
+
+      // App store resolution isolates channel-less sealed catalog into `"sealed"` store,
+      // matching HelperCatalogAuthenticator 1:1 (does NOT collide with stable sequence 41).
+      let appResolvedStore = try AcceptedCatalogIdentityStore.resolveStoreForRelease(
+        directory: appStateDir,
+        configuration: sealedConfig,
+        channel: .stable,
+        validationTime: fixture.now
+      )
+      XCTAssertNil(try appResolvedStore.load())
+      try appResolvedStore.store(
+        AcceptedCatalogIdentity(
+          sequence: 20,
+          payloadDigest: fixture.identity.catalogPayloadDigest
+        )
+      )
+      XCTAssertEqual(try stableStore.load()?.sequence, 41)
+      XCTAssertEqual(
+        try AcceptedCatalogIdentityStore.sealed(directory: appStateDir).load()?.sequence,
+        20
+      )
+
+      // Signed-channel sealed catalog routes to `stable` store (enforcing sequence 41).
+      let signedStableFixture = try makeFixture(sequence: 20, channel: "stable")
+      let signedStableConfig = InstallerReleaseConfiguration(
+        channels: endpoints,
+        defaultChannel: .stable,
+        trustRoot: signedStableFixture.trustRoot,
+        helperMachServiceName: InstallerProductIdentity.helperIdentifier,
+        helperCodeSigningRequirement: "identifier \"test\"",
+        sealedCatalogDocuments: InstallerReleaseCatalogDocuments(
+          payload: signedStableFixture.envelope.catalogPayload,
+          signature: signedStableFixture.envelope.catalogSignature
+        )
+      )
+      let signedStableResolved = try AcceptedCatalogIdentityStore.resolveStoreForRelease(
+        directory: appStateDir,
+        configuration: signedStableConfig,
+        channel: .stable,
+        validationTime: signedStableFixture.now
+      )
+      XCTAssertEqual(try signedStableResolved.load()?.sequence, 41)
+    }
+
     // MARK: Fixture builder
 
     private struct AuthFixture {
