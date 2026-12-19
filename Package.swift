@@ -43,6 +43,10 @@ let package = Package(
       path: "Sources/OmarchyInstallerSystem",
       publicHeadersPath: "include"
     ),
+    .target(
+      name: "RestoreImageCore",
+      path: "Engine/RestoreImage/Sources/RestoreImageCore"
+    ),
     .executableTarget(
       name: "RecoveryAccountQualification",
       dependencies: ["RecoveryAccountCore"],
@@ -73,7 +77,7 @@ let package = Package(
     ),
     .target(
       name: "OmarchyAppleInstallerTrustCore",
-      dependencies: ["OmarchyInstallerSystem", "RecoveryAccountCore"],
+      dependencies: ["OmarchyInstallerSystem", "RecoveryAccountCore", "RestoreImageCore"],
       path: "Sources/OmarchyAppleInstaller",
       plugins: ["OmarchyInstallerIdentityPlugin", "OmarchyEnginePinPlugin"]
     ),
