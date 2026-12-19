@@ -254,9 +254,7 @@
       disks: any InstallConfESPDiskOperating,
       workingDirectory: URL,
       fileManager: FileManager = .default,
-      contentsOf: @escaping @Sendable (Int32) throws -> Data = {
-        try FileHandle(fileDescriptor: $0, closeOnDealloc: false).read(upToCount: 1024) ?? Data()
-      },
+      contentsOf: @escaping @Sendable (Int32) throws -> Data = Self.defaultContentsOf,
       synchronizeDirectory: @escaping @Sendable (Int32) -> Void = Self.bestEffortDirectorySync
     ) {
       self.disks = disks
@@ -264,6 +262,11 @@
       self.fileManager = fileManager
       self.contentsOf = contentsOf
       self.synchronizeDirectory = synchronizeDirectory
+    }
+
+    static func defaultContentsOf(_ descriptor: Int32) throws -> Data {
+      try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).read(upToCount: 1024)
+        ?? Data()
     }
 
     func write(
@@ -314,7 +317,30 @@
     }
 
     private func writeAndVerify(_ conf: InstallConf, on root: Int32) throws {
-      defer { Darwin.close(root) }
+      try Self.writeAndVerify(
+        conf,
+        onVerifiedMountDescriptor: root,
+        closeDescriptor: true,
+        contentsOf: contentsOf,
+        synchronizeDirectory: synchronizeDirectory
+      )
+    }
+
+    /// Descriptor-relative write, filesystem identity check (`st_dev`), atomic
+    /// rename, directory `fsync`/`F_FULLFSYNC`, and readback + parse verification
+    /// shared by both standalone handoff writes and in-session mounted-ESP writes.
+    static func writeAndVerify(
+      _ conf: InstallConf,
+      onVerifiedMountDescriptor root: Int32,
+      closeDescriptor: Bool = true,
+      contentsOf: @Sendable (Int32) throws -> Data = Self.defaultContentsOf,
+      synchronizeDirectory: @Sendable (Int32) -> Void = Self.bestEffortDirectorySync
+    ) throws {
+      defer {
+        if closeDescriptor {
+          Darwin.close(root)
+        }
+      }
       var rootInfo = stat()
       guard fstat(root, &rootInfo) == 0 else { throw InstallConfESPError.writeFailed }
       let createdDirectory = mkdirat(root, InstallConf.directoryName, 0o755) == 0
@@ -369,10 +395,122 @@
       else { throw InstallConfESPError.readbackMismatch }
     }
 
-    private static func bestEffortDirectorySync(_ descriptor: Int32) {
+    static func bestEffortDirectorySync(_ descriptor: Int32) {
       // Some filesystem implementations do not support directory syncs.
       _ = fsync(descriptor)
       _ = fcntl(descriptor, F_FULLFSYNC)
+    }
+  }
+
+  /// Errors surfaced by `InSessionInstallConfWriter`.
+  public enum InSessionInstallConfError: Error, Equatable, Sendable {
+    case notEligibleForOperation
+    case replayRejected
+    case invalidPartitionIdentifier(String)
+    case espError(InstallConfESPError)
+  }
+
+  /// Writes `omarchy/install.conf` (27-31 bytes) directly into an already-mounted
+  /// ESP during an active install or authorization-retry session, reusing
+  /// `InstallConfESPMountWriter`'s descriptor-relative write, `st_dev` identity
+  /// guard, atomic rename, fsync, readback, replay prevention, and
+  /// saved-but-unconfirmed outcomes without unmounting the active ESP.
+  public final class InSessionInstallConfWriter: @unchecked Sendable {
+    private static let partitionPattern = #"^disk[0-9]+s[0-9]+$"#
+
+    private let lock = NSLock()
+    private var hasCommittedWrite = false
+    private let openMount: @Sendable (String, URL) throws -> Int32
+    private let contentsOf: @Sendable (Int32) throws -> Data
+    private let synchronizeDirectory: @Sendable (Int32) -> Void
+
+    public init(
+      openMount: (@Sendable (String, URL) throws -> Int32)? = nil,
+      contentsOf: (@Sendable (Int32) throws -> Data)? = nil,
+      synchronizeDirectory: (@Sendable (Int32) -> Void)? = nil
+    ) {
+      self.openMount = openMount ?? DiskutilInstallConfESPOperator.openVerifiedMount
+      self.contentsOf = contentsOf ?? InstallConfESPMountWriter.defaultContentsOf
+      self.synchronizeDirectory =
+        synchronizeDirectory ?? InstallConfESPMountWriter.bestEffortDirectorySync
+    }
+
+    public var isConsumed: Bool {
+      lock.withLock { hasCommittedWrite }
+    }
+
+    /// Writes `conf` onto the verified mounted ESP and returns `.recorded` or
+    /// `.unconfirmed(encrypt:)` (when the atomic rename landed but readback
+    /// could not be confirmed). Throws `InSessionInstallConfError` on policy
+    /// refusal, replay, invalid partition identifier, or pre-rename failure.
+    public func write(
+      _ conf: InstallConf,
+      partitionIdentifier: String,
+      mountedAt mountPoint: URL,
+      operation: EngineHandoffOperation = .install,
+      nextAction: InstallerNextAction = .enterRecovery
+    ) throws -> InstallConfHandoff {
+      guard InstallConfRecordPolicy.shouldRecord(operation: operation, nextAction: nextAction)
+      else {
+        throw InSessionInstallConfError.notEligibleForOperation
+      }
+      guard partitionIdentifier.range(of: Self.partitionPattern, options: .regularExpression) != nil
+      else {
+        throw InSessionInstallConfError.invalidPartitionIdentifier(partitionIdentifier)
+      }
+      return try lock.withLock {
+        guard !hasCommittedWrite else {
+          throw InSessionInstallConfError.replayRejected
+        }
+        let descriptor: Int32
+        do {
+          descriptor = try openMount(partitionIdentifier, mountPoint)
+        } catch let error as InstallConfESPError {
+          throw InSessionInstallConfError.espError(error)
+        } catch {
+          throw InSessionInstallConfError.espError(.mountFailed)
+        }
+        do {
+          try InstallConfESPMountWriter.writeAndVerify(
+            conf,
+            onVerifiedMountDescriptor: descriptor,
+            closeDescriptor: true,
+            contentsOf: contentsOf,
+            synchronizeDirectory: synchronizeDirectory
+          )
+          hasCommittedWrite = true
+          return .recorded
+        } catch let error as InstallConfESPError {
+          if error.followedConfirmedWrite {
+            hasCommittedWrite = true
+            return .unconfirmed(encrypt: conf.encrypt)
+          }
+          throw InSessionInstallConfError.espError(error)
+        }
+      }
+    }
+
+    /// Non-throwing handoff helper matching `InstallConfESPWriter.record`:
+    /// converts pre-write failures to `.notRecorded` while preserving
+    /// `.unconfirmed(encrypt:)` and replay protection.
+    public func record(
+      _ conf: InstallConf,
+      partitionIdentifier: String,
+      mountedAt mountPoint: URL,
+      operation: EngineHandoffOperation = .install,
+      nextAction: InstallerNextAction = .enterRecovery
+    ) -> InstallConfHandoff {
+      do {
+        return try write(
+          conf,
+          partitionIdentifier: partitionIdentifier,
+          mountedAt: mountPoint,
+          operation: operation,
+          nextAction: nextAction
+        )
+      } catch {
+        return .notRecorded
+      }
     }
   }
 
