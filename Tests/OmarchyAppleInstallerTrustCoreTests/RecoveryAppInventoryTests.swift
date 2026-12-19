@@ -103,7 +103,9 @@
       return (result.status, result.stdout)
     }
 
-    private func makeValidAppBundle(named name: String = "Omarchy Installer.app") throws -> URL {
+    private func makeValidAppBundle(
+      named name: String = InstallerProductIdentity.recoveryAppBundleName
+    ) throws -> URL {
       let app = temporaryRoot.appendingPathComponent(name, isDirectory: true)
       let fm = FileManager.default
       try fm.createDirectory(
@@ -130,7 +132,9 @@
       try Data([0xCF, 0xFA, 0xED, 0xFE, 0x01, 0x02, 0x03, 0x04]).write(to: executable)
       XCTAssertEqual(chmod(executable.path, 0o755), 0)
 
-      try Data("\"CFBundleDisplayName\" = \"Omarchy Installer\";\n".utf8).write(
+      try Data(
+        "\"CFBundleDisplayName\" = \"\(InstallerBuildConfiguration.recoveryAppName)\";\n".utf8
+      ).write(
         to: app.appendingPathComponent("Contents/Resources/en.lproj/InfoPlist.strings"))
       try Data("nested payload bytes".utf8).write(
         to: app.appendingPathComponent("Contents/Resources/nested/deep/data.bin"))

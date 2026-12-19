@@ -743,7 +743,7 @@
         let system = root.appendingPathComponent("SystemStub", isDirectory: true)
         let esp = root.appendingPathComponent("ESP", isDirectory: true)
         let template = root.appendingPathComponent(
-          "Template/Omarchy Installer.app", isDirectory: true)
+          "Template/\(InstallerProductIdentity.recoveryAppBundleName)", isDirectory: true)
         try createMinimalRecoveryTemplate(at: template)
         try createStubAndESPFixtures(system: system, esp: esp)
 
@@ -831,7 +831,7 @@
         XCTAssertTrue(
           FileManager.default.fileExists(
             atPath: system.appendingPathComponent(
-              "Omarchy Installer.app/Contents/MacOS/OmarchyRecovery"
+              "\(InstallerProductIdentity.recoveryAppBundleName)/Contents/MacOS/OmarchyRecovery"
             ).path
           )
         )
@@ -867,7 +867,7 @@
       let mSystem = mismatchRoot.appendingPathComponent("SystemStub", isDirectory: true)
       let mESP = mismatchRoot.appendingPathComponent("ESP", isDirectory: true)
       let mTemplate = mismatchRoot.appendingPathComponent(
-        "Template/Omarchy Installer.app", isDirectory: true)
+        "Template/\(InstallerProductIdentity.recoveryAppBundleName)", isDirectory: true)
       try createMinimalRecoveryTemplate(at: mTemplate)
       try createStubAndESPFixtures(system: mSystem, esp: mESP)
 
@@ -1008,7 +1008,7 @@
       }
 
       // 3. Interrupted publication journal from a DIFFERENT identity (using exact omarchy_recovery.py
-      //    schema) fails closed AND NEVER deletes pre-existing Omarchy Installer.app!
+      //    schema) fails closed AND NEVER deletes the pre-existing staged recovery app!
       let conflictRoot = FileManager.default.temporaryDirectory
         .appendingPathComponent("fresh-conflict-\(UUID().uuidString)", isDirectory: true)
       try FileManager.default.createDirectory(at: conflictRoot, withIntermediateDirectories: true)
@@ -1016,7 +1016,7 @@
       let cSystem = conflictRoot.appendingPathComponent("SystemStub", isDirectory: true)
       let cESP = conflictRoot.appendingPathComponent("ESP", isDirectory: true)
       let cTemplate = conflictRoot.appendingPathComponent(
-        "Template/Omarchy Installer.app", isDirectory: true)
+        "Template/\(InstallerProductIdentity.recoveryAppBundleName)", isDirectory: true)
       try createMinimalRecoveryTemplate(at: cTemplate)
       try createStubAndESPFixtures(system: cSystem, esp: cESP)
       let existingApp = cSystem.appendingPathComponent(
@@ -1067,7 +1067,7 @@
           )
         )
       )
-      // Pre-existing Omarchy Installer.app MUST remain completely untouched!
+      // Pre-existing staged recovery app MUST remain completely untouched!
       XCTAssertEqual(
         try Data(contentsOf: existingApp.appendingPathComponent("Contents/MacOS/OmarchyRecovery")),
         Data("existing-untouched".utf8)
@@ -1106,7 +1106,7 @@
       let system = root.appendingPathComponent("SystemStub", isDirectory: true)
       let esp = root.appendingPathComponent("ESP", isDirectory: true)
       let template = root.appendingPathComponent(
-        "Template/Omarchy Installer.app", isDirectory: true)
+        "Template/\(InstallerProductIdentity.recoveryAppBundleName)", isDirectory: true)
       try createMinimalRecoveryTemplate(at: template)
       try createStubAndESPFixtures(system: system, esp: esp)
 
@@ -1123,7 +1123,7 @@
       //    using Python's json.dumps(..., sort_keys=True, indent=2)
       // 2. .omarchy-recovery-publication.json using Python's exact identity hash
       //    digest(json.dumps(app_inventory(template), sort_keys=True).encode())
-      // Simulating a crash after Python moved InstallData but before moving Omarchy Installer.app!
+      // Simulating a crash after Python moved InstallData but before moving the recovery app!
       let overlaySrc = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
@@ -1216,7 +1216,7 @@
       )
 
       // Swift BootAndRecoveryStager MUST validate Python's exact identity hash & InstallData
-      // JSON equality, stage only the missing Omarchy Installer.app, switch step2.sh + marker,
+      // JSON equality, stage only the missing recovery app, switch step2.sh + marker,
       // and unlink Python's .omarchy-recovery-publication.json!
       let verifier = makeMockLiveRecoveryVerifier(
         deviceIdentifier: "apple,j314s",
@@ -1298,7 +1298,8 @@
 
         let system = root.appendingPathComponent("System", isDirectory: true)
         let esp = root.appendingPathComponent("ESP", isDirectory: true)
-        let template = root.appendingPathComponent("Omarchy Installer.app", isDirectory: true)
+        let template = root.appendingPathComponent(
+          InstallerProductIdentity.recoveryAppBundleName, isDirectory: true)
         try createMinimalRecoveryTemplate(at: template)
         try createStubAndESPFixtures(system: system, esp: esp)
 

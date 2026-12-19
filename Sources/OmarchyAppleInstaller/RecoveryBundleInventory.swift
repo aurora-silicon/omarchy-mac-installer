@@ -17,7 +17,7 @@
     case incompatibleTarget(String)
   }
 
-  /// Exact byte-level identity of one regular file inside `Omarchy Installer.app`.
+  /// Exact byte-level identity of one regular file inside the staged recovery app bundle.
   public struct RecoveryBundleFileIdentity: Codable, Equatable, Sendable {
     public let sha256: String
     public let bytes: Int
@@ -47,7 +47,7 @@
     }
   }
 
-  /// Exact approved file inventory of `Omarchy Installer.app` (schema 1),
+  /// Exact approved file inventory of the staged recovery app bundle (schema 1),
   /// matching `omarchy_recovery.app_inventory` and `NativeRecoveryTemplate`.
   ///
   /// Fresh Recovery skip decisions ALWAYS compare exact file paths, byte
@@ -681,7 +681,7 @@
     case requiresUpdate(RecoveryStagedBundleMismatchReason)
   }
 
-  /// Evaluates whether a staged `Omarchy Installer.app` on `systemURL` can
+  /// Evaluates whether a staged recovery app bundle on `systemURL` can
   /// safely skip a redundant second copy during `RecoveryAccountHandoff`.
   public enum RecoveryStagedBundleEvaluator {
     public static func evaluate(
