@@ -1144,7 +1144,7 @@
     public let chipID: UInt64
     public let verifiedTarget: RecoveryAccountTarget
     public let verifiedESPUUID: String
-    public let verifiedBootstrap: RecoverySourceBootstrap?
+    public let verifiedBootstrap: RecoverySourceBootstrap
     public let verifiedSigningRequirement: String
     public let expectedJournalOwner: uid_t
 
@@ -1153,7 +1153,7 @@
       chipID: UInt64,
       verifiedTarget: RecoveryAccountTarget,
       verifiedESPUUID: String,
-      verifiedBootstrap: RecoverySourceBootstrap?,
+      verifiedBootstrap: RecoverySourceBootstrap,
       verifiedSigningRequirement: String,
       expectedJournalOwner: uid_t = 0
     ) {
@@ -1284,11 +1284,20 @@
         prebootInfo: prebootInfo
       )
 
-      // 4. Independently derive live source-owner bootstrap and require exact
-      //    agreement with any caller-supplied bootstrap (never trust blindly).
-      let derivedBootstrap: RecoverySourceBootstrap?
+      // 4. Independently derive a mandatory non-nil live source-owner bootstrap
+      //    (fresh stub Recovery has no target volume owner yet, so publishing
+      //    `"bootstrap": null` would strand Recovery with RecoveryOwner.noOwner).
+      //    If the caller also supplied `request.bootstrap`, require exact match.
+      let derivedBootstrap: RecoverySourceBootstrap
       do {
-        derivedBootstrap = try sourceBootstrapDeriver(request.target)
+        guard let resolved = try sourceBootstrapDeriver(request.target),
+          !resolved.ownerUUIDs.isEmpty
+        else {
+          throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+            "fresh Recovery staging requires a verified source volume owner bootstrap"
+          )
+        }
+        derivedBootstrap = resolved
       } catch let error as BootAndRecoveryStagingError {
         throw error
       } catch {
@@ -1296,7 +1305,7 @@
           "unable to verify live source owner bootstrap: \(error)"
         )
       }
-      guard derivedBootstrap == request.bootstrap else {
+      if let requestedBootstrap = request.bootstrap, derivedBootstrap != requestedBootstrap {
         throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
           "source owner bootstrap disagrees with live verified owner"
         )
@@ -1397,7 +1406,9 @@
       guard let username = ProcessInfo.processInfo.environment["OMARCHY_MACHINE_OWNER"],
         !username.isEmpty
       else {
-        return nil
+        throw BootAndRecoveryStagingError.liveTargetVerificationFailed(
+          "authorized bootstrap owner is unavailable"
+        )
       }
       let reader = LiveSourceOwnerBootstrapReader()
       let context = try reader.resolveLiveSourceContext(targetGroupUUID: target.groupUUID)

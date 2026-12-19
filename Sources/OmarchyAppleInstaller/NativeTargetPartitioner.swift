@@ -763,6 +763,22 @@
       var minimumOSBytes: UInt64 = 0
       for spec in plan.osPartitions {
         let aligned = try alignUpTo1MiB(spec.sizeBytes)
+        if let minimumImageBytes = spec.minimumImageBytes {
+          guard minimumImageBytes > 0,
+            minimumImageBytes % NativeRawPartitionWriter.blockAlignmentBytes == 0
+          else {
+            throw TargetPartitioningError.invalidPlan(
+              "\(spec.name) minimumImageBytes must be a positive 4 KiB multiple"
+            )
+          }
+          if !spec.expand {
+            guard minimumImageBytes <= spec.sizeBytes else {
+              throw TargetPartitioningError.invalidPlan(
+                "\(spec.name) minimumImageBytes (\(minimumImageBytes) B) exceeds partition size (\(spec.sizeBytes) B)"
+              )
+            }
+          }
+        }
         let (sum, overflow) = minimumOSBytes.addingReportingOverflow(aligned)
         guard !overflow else {
           throw TargetPartitioningError.invalidPlan("OS partition sizes overflow")
@@ -794,6 +810,11 @@
           let (expanded, overflow) = aligned.addingReportingOverflow(expandBytes)
           guard !overflow else {
             throw TargetPartitioningError.invalidPlan("expanded partition size overflow")
+          }
+          if let minimumImageBytes = spec.minimumImageBytes, minimumImageBytes > expanded {
+            throw TargetPartitioningError.invalidPlan(
+              "\(spec.name) minimumImageBytes (\(minimumImageBytes) B) exceeds expanded capacity (\(expanded) B)"
+            )
           }
           allocated = expanded
         } else {
@@ -1542,6 +1563,15 @@
           name: spec.name,
           reason:
             "created partition size (\(created.sizeBytes) B) drifted from requested (\(allocation.allocatedSizeBytes) B)"
+        )
+      }
+      // Enforce expandable Root NEVER falls below its configured minimum size
+      // even within the +/- 1 MiB GPT alignment tolerance.
+      if spec.expand, created.sizeBytes < spec.sizeBytes {
+        throw TargetPartitioningError.createdPartitionVerificationFailed(
+          name: spec.name,
+          reason:
+            "created expandable partition (\(created.sizeBytes) B) is smaller than configured minimum (\(spec.sizeBytes) B)"
         )
       }
       if let minimumImageBytes = spec.minimumImageBytes, created.sizeBytes < minimumImageBytes {

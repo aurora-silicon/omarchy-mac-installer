@@ -794,6 +794,11 @@
       let capturedTarget = self.target
       let capturedESPUUID = self.espUUID
       let capturedReq = self.validDevIDRequirement
+      let fixtureBootstrap = RecoverySourceBootstrap(
+        sourceSystemUUID: "55555555-5555-4555-8555-555555555555",
+        sourceGroupUUID: "66666666-6666-4666-8666-666666666666",
+        ownerUUIDs: ["77777777-7777-4777-8777-777777777777"]
+      )
       let targetVerifier = HelperLiveRecoveryStagingVerifier(
         hostReader: TestHostFirmwareReader(deviceID: deviceID, chipID: chipID),
         diskInfo: { arg in
@@ -829,7 +834,7 @@
           ]
         },
         expectedSigningRequirementProvider: { capturedReq },
-        sourceBootstrapDeriver: { _ in nil },
+        sourceBootstrapDeriver: { _ in fixtureBootstrap },
         expectedJournalOwner: geteuid()
       )
       let stager = BootAndRecoveryStager(
@@ -847,6 +852,7 @@
           bootObjectURL: system.appendingPathComponent("boot.bin"),
           templateAppURL: template,
           signingRequirement: validDevIDRequirement,
+          bootstrap: fixtureBootstrap,
           walkOptions: .init(requiredOwner: geteuid())
         )
       )

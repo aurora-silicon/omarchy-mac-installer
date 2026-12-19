@@ -431,6 +431,73 @@
         }
       }
 
+      // Created Root falling 1 MiB below spec.sizeBytes (34,359,738,368 - 1,048,576) MUST fail
+      // closed even when minimumImageBytes is nil!
+      let exactMinimumLength: UInt64 =
+        stubSize + 524_288_000 + 2_147_483_648 + 34_359_738_368
+      let minPlan = TargetPartitionPlan(
+        planDigest: planDigest,
+        storeIdentifier: "disk0",
+        candidateKind: .resize(
+          sourceIdentifier: "disk0s2",
+          minimumContainerBytes: 300_000_000_000
+        ),
+        offsetBytes: macOSOffset + macOSSize - exactMinimumLength,
+        lengthBytes: exactMinimumLength,
+        stubSizeBytes: stubSize
+      )
+      let shortfallRunner = makeBaseResizeRunner(
+        ceiling: macOSSize,
+        limits: APFSResizeLimits(minimumPreferredSizeBytes: 250_000_000_000),
+        rootSizeShortfallBytes: 1_048_576
+      )
+      let shortfallPartitioner = NativeTargetPartitioner(runner: shortfallRunner)
+      let shortfallSnap = try shortfallPartitioner.preflight(plan: minPlan)
+      let shortfallStub = try shortfallPartitioner.prepareTarget(
+        plan: minPlan, preflightSnapshot: shortfallSnap)
+      XCTAssertThrowsError(
+        try shortfallPartitioner.createOSPartitionsAndRecordReceipt(
+          plan: minPlan,
+          preparedStub: shortfallStub,
+          removalPartitionsReceiptURL: tempDir.appendingPathComponent("shortfall.receipt")
+        )
+      ) { error in
+        guard
+          case .mutationFailedAfterStart(.addOSPartition("Root", _, _), _, _) = error
+            as? TargetPartitioningError
+        else {
+          return XCTFail("Expected Root minimum-size verification failure, got \(error)")
+        }
+      }
+
+      // Preflight MUST reject fixed-size Boot spec whose minimumImageBytes > sizeBytes!
+      let oversizedBootPlan = TargetPartitionPlan(
+        planDigest: planDigest,
+        storeIdentifier: "disk0",
+        candidateKind: .resize(
+          sourceIdentifier: "disk0s2",
+          minimumContainerBytes: 300_000_000_000
+        ),
+        offsetBytes: targetOffset,
+        lengthBytes: installLength,
+        stubSizeBytes: stubSize,
+        osPartitions: OSPartitionSpec.omarchyDefaultLayout(
+          minimumBootImageBytes: OSPartitionSpec.defaultBootSizeBytes + 4_096
+        )
+      )
+      XCTAssertThrowsError(
+        try NativeTargetPartitioner(
+          runner: makeBaseResizeRunner(
+            ceiling: macOSSize,
+            limits: APFSResizeLimits(minimumPreferredSizeBytes: 250_000_000_000)
+          )
+        ).preflight(plan: oversizedBootPlan)
+      ) { error in
+        guard case .invalidPlan = error as? TargetPartitioningError else {
+          return XCTFail("Expected invalidPlan for oversized boot image, got \(error)")
+        }
+      }
+
       // Live stub UUID drift between prepareTarget and createOSPartitionsAndRecordReceipt refuses!
       let driftRunner = makeBaseResizeRunner(
         ceiling: macOSSize,
@@ -728,7 +795,8 @@
       failOnAddPartitionCall: Int? = nil,
       failOnReadLiveDiskStateCall: Int? = nil,
       stubSizeDeltaBytes: UInt64 = 0,
-      osPartitionGapBytes: UInt64 = 0
+      osPartitionGapBytes: UInt64 = 0,
+      rootSizeShortfallBytes: UInt64 = 0
     ) -> SimulatedDiskRunner {
       SimulatedDiskRunner(
         diskSize: diskSize,
@@ -770,7 +838,8 @@
         failOnAddPartitionCall: failOnAddPartitionCall,
         failOnReadLiveDiskStateCall: failOnReadLiveDiskStateCall,
         stubSizeDeltaBytes: stubSizeDeltaBytes,
-        osPartitionGapBytes: osPartitionGapBytes
+        osPartitionGapBytes: osPartitionGapBytes,
+        rootSizeShortfallBytes: rootSizeShortfallBytes
       )
     }
   }
@@ -788,6 +857,7 @@
     private let failOnReadLiveDiskStateCall: Int?
     private let stubSizeDeltaBytes: UInt64
     private let osPartitionGapBytes: UInt64
+    private let rootSizeShortfallBytes: UInt64
     private var addPartitionCallCount = 0
     private var readLiveDiskStateCallCount = 0
     private var nextSliceNumber = 4
@@ -801,7 +871,8 @@
       failOnAddPartitionCall: Int? = nil,
       failOnReadLiveDiskStateCall: Int? = nil,
       stubSizeDeltaBytes: UInt64 = 0,
-      osPartitionGapBytes: UInt64 = 0
+      osPartitionGapBytes: UInt64 = 0,
+      rootSizeShortfallBytes: UInt64 = 0
     ) {
       self.diskSize = diskSize
       self.partitions = initialPartitions
@@ -811,6 +882,7 @@
       self.failOnReadLiveDiskStateCall = failOnReadLiveDiskStateCall
       self.stubSizeDeltaBytes = stubSizeDeltaBytes
       self.osPartitionGapBytes = osPartitionGapBytes
+      self.rootSizeShortfallBytes = rootSizeShortfallBytes
     }
 
     func recordCustomEvent(_ event: String) {
@@ -925,7 +997,10 @@
         gap = osPartitionGapBytes
       case "%Linux%":
         contentType = "Linux Filesystem"
-        actualSize = sizeBytes
+        actualSize =
+          (addPartitionCallCount == 4 && rootSizeShortfallBytes > 0)
+          ? (sizeBytes - rootSizeShortfallBytes)
+          : sizeBytes
         gap = 0
       default:
         contentType = filesystem

@@ -11,6 +11,11 @@
     private let espUUIDUpper = "180190F8-1111-4222-8333-444444444444"
     private let validPinnedRequirement =
       #"cdhash H"0123456789abcdef0123456789abcdef01234567""#
+    private let validBootstrap = RecoverySourceBootstrap(
+      sourceSystemUUID: "55555555-5555-4555-8555-555555555555",
+      sourceGroupUUID: "66666666-6666-4666-8666-666666666666",
+      ownerUUIDs: ["77777777-7777-4777-8777-777777777777"]
+    )
 
     // MARK: - Path 1: Blank-Config Aurora Stage 1 Fill + Proxy Window & Boundary Checks
 
@@ -800,7 +805,7 @@
           }
         }
 
-        // Valid helper-derived pinned CDHash requirement succeeds
+        // Valid helper-derived pinned CDHash requirement + verified non-nil bootstrap succeeds
         let result = try stager.stageFreshRecovery(
           FreshRecoveryStagingRequest(
             target: target,
@@ -812,10 +817,12 @@
             bootObjectURL: system.appendingPathComponent("boot.bin"),
             templateAppURL: template,
             signingRequirement: validPinnedRequirement,
+            bootstrap: validBootstrap,
             walkOptions: testWalkOptions
           )
         )
         XCTAssertEqual(result.configuration.allowCustomBootArguments, expectedCustomArgs, deviceID)
+        XCTAssertEqual(result.configuration.bootstrap, validBootstrap)
         XCTAssertFalse(
           FileManager.default.fileExists(
             atPath: system.appendingPathComponent(".omarchy-recovery-publication.json").path
@@ -845,6 +852,7 @@
             bootObjectURL: system.appendingPathComponent("boot.bin"),
             templateAppURL: template,
             signingRequirement: validPinnedRequirement,
+            bootstrap: validBootstrap,
             walkOptions: testWalkOptions
           )
         )
@@ -941,9 +949,9 @@
 
       // Caller-supplied bootstrap disagreeing with live verified source owner fails closed!
       let forgedBootstrap = RecoverySourceBootstrap(
-        sourceSystemUUID: "55555555-5555-4555-8555-555555555555",
-        sourceGroupUUID: "66666666-6666-4666-8666-666666666666",
-        ownerUUIDs: ["77777777-7777-4777-8777-777777777777"]
+        sourceSystemUUID: "88888888-8888-4888-8888-888888888888",
+        sourceGroupUUID: "99999999-9999-4999-8999-999999999999",
+        ownerUUIDs: ["AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"]
       )
       XCTAssertThrowsError(
         try m1Stager.stageFreshRecovery(
@@ -962,6 +970,42 @@
           )
         )
       )
+
+      // Missing / nil live source-owner bootstrap (e.g. unset OMARCHY_MACHINE_OWNER) MUST fail
+      // closed and NEVER publish "bootstrap": null!
+      let nilBootstrapVerifier = makeMockLiveRecoveryVerifier(
+        deviceIdentifier: "apple,j314s",
+        chipID: 0x6000,
+        target: target,
+        espUUID: espUUIDUpper,
+        system: mSystem,
+        esp: mESP,
+        derivedBootstrap: .some(nil)
+      )
+      XCTAssertThrowsError(
+        try BootAndRecoveryStager(
+          signatureVerifier: AlwaysPassBundleVerifier(),
+          targetVerifier: nilBootstrapVerifier
+        ).stageFreshRecovery(
+          FreshRecoveryStagingRequest(
+            target: target,
+            espUUID: espUUIDUpper,
+            deviceIdentifier: "apple,j314s",
+            bootMode: .raw,
+            systemVolumeURL: mSystem,
+            espMountURL: mESP,
+            bootObjectURL: mSystem.appendingPathComponent("boot.bin"),
+            templateAppURL: mTemplate,
+            signingRequirement: validPinnedRequirement,
+            bootstrap: nil,
+            walkOptions: .init(requiredOwner: geteuid())
+          )
+        )
+      ) { error in
+        guard case .liveTargetVerificationFailed = error as? BootAndRecoveryStagingError else {
+          return XCTFail("Expected liveTargetVerificationFailed on nil bootstrap, got \(error)")
+        }
+      }
 
       // 3. Interrupted publication journal from a DIFFERENT identity (using exact omarchy_recovery.py
       //    schema) fails closed AND NEVER deletes pre-existing Omarchy Installer.app!
@@ -1104,7 +1148,12 @@
             "espUUID": "180190F8-1111-4222-8333-444444444444",
             "bootMode": "raw",
             "stage2Path": "m1n1/boot.bin",
-            "bootstrap": None,
+            "bootstrap": {
+                "mode": "source-volume-owner",
+                "sourceSystemUUID": "55555555-5555-4555-8555-555555555555",
+                "sourceGroupUUID": "66666666-6666-4666-8666-666666666666",
+                "ownerUUIDs": ["77777777-7777-4777-8777-777777777777"],
+            },
             "allowCustomBootArguments": False,
         }
         stage1 = (system / "boot.bin").read_bytes()
@@ -1192,10 +1241,12 @@
           bootObjectURL: system.appendingPathComponent("boot.bin"),
           templateAppURL: template,
           signingRequirement: validPinnedRequirement,
+          bootstrap: validBootstrap,
           walkOptions: .init(requiredOwner: geteuid())
         )
       )
       XCTAssertEqual(result.configuration.allowCustomBootArguments, false)
+      XCTAssertEqual(result.configuration.bootstrap, validBootstrap)
       XCTAssertFalse(
         FileManager.default.fileExists(
           atPath: system.appendingPathComponent(".omarchy-recovery-publication.json").path
@@ -1221,7 +1272,7 @@
       esp: URL,
       putPrebootInDifferentContainer: Bool = false,
       expectedRequirement: String? = nil,
-      derivedBootstrap: RecoverySourceBootstrap? = nil
+      derivedBootstrap: RecoverySourceBootstrap?? = nil
     ) -> HelperLiveRecoveryStagingVerifier {
       let suffix =
         deviceIdentifier.hasPrefix("apple,")
@@ -1237,6 +1288,13 @@
         )
       )
       let requiredReq = expectedRequirement ?? validPinnedRequirement
+      let resolvedBootstrap: RecoverySourceBootstrap? =
+        switch derivedBootstrap {
+        case .none:
+          validBootstrap
+        case .some(let explicit):
+          explicit
+        }
       return HelperLiveRecoveryStagingVerifier(
         hostReader: hostReader,
         diskInfo: { arg in
@@ -1299,7 +1357,7 @@
           ]
         },
         expectedSigningRequirementProvider: { requiredReq },
-        sourceBootstrapDeriver: { _ in derivedBootstrap },
+        sourceBootstrapDeriver: { _ in resolvedBootstrap },
         expectedJournalOwner: geteuid()
       )
     }
