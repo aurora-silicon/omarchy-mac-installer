@@ -720,9 +720,15 @@
         }
 
         offset += 512
-        let paddedSize = ((size + 511) / 512) * 512
-        guard size <= UInt64(bytes.count - offset), paddedSize <= UInt64(bytes.count - offset)
-        else {
+        let remainingAfterHeader = UInt64(bytes.count - offset)
+        guard size <= remainingAfterHeader else {
+          throw FirmwareOutputContractError.invalidTarArchive(
+            "\(label) entry exceeds archive bounds")
+        }
+        let remainder = size % 512
+        let padding: UInt64 = remainder == 0 ? 0 : (512 - remainder)
+        let (paddedSize, paddedOverflow) = size.addingReportingOverflow(padding)
+        guard !paddedOverflow, paddedSize <= remainingAfterHeader else {
           throw FirmwareOutputContractError.invalidTarArchive(
             "\(label) entry exceeds archive bounds")
         }
@@ -800,19 +806,26 @@
         }
         let permMode = UInt32(mode64 & 0o7777)
 
+        guard entries[normalizedName] == nil else {
+          throw FirmwareOutputContractError.invalidTarArchive(
+            "\(label) contains duplicate entry \(normalizedName)"
+          )
+        }
+
         if typeFlag == 0x35 {  // '5' directory
           guard size == 0 else {
             throw FirmwareOutputContractError.invalidTarArchive(
               "\(label) directory \(normalizedName) has non-zero size"
             )
           }
-          continue
-        }
-
-        guard entries[normalizedName] == nil else {
-          throw FirmwareOutputContractError.invalidTarArchive(
-            "\(label) contains duplicate entry \(normalizedName)"
+          entries[normalizedName] = NormalizedTarEntry(
+            kind: .directory,
+            sha256: nil,
+            linkTarget: nil,
+            sizeBytes: 0,
+            mode: permMode
           )
+          continue
         }
 
         if typeFlag == 0x30 || typeFlag == 0x00 {  // '0' or '\0' regular file
@@ -876,7 +889,7 @@
         guard let lenStr = String(bytes: bytes[cursor..<spaceIdx], encoding: .ascii),
           let recLen = Int(lenStr),
           recLen > (spaceIdx - cursor + 2),
-          cursor + recLen <= bytes.count,
+          recLen <= bytes.count - cursor,
           bytes[cursor + recLen - 1] == 0x0A
         else {
           throw FirmwareOutputContractError.invalidTarArchive("\(label) invalid PAX length")
@@ -993,16 +1006,16 @@
         let filesize = UInt64(fields[6])
         let devmajor = fields[7]
         let devminor = fields[8]
-        let namesize = Int(fields[11])
+        let rawNameSize = UInt64(fields[11])
 
-        guard namesize > 0 else {
+        guard rawNameSize > 0 else {
           throw FirmwareOutputContractError.invalidCPIOArchive("CPIO entry has zero namesize")
         }
         let nameStart = aligned + 110
-        let nameEnd = nameStart + namesize
-        guard nameEnd <= total else {
+        guard rawNameSize <= UInt64(total - nameStart) else {
           throw FirmwareOutputContractError.invalidCPIOArchive("truncated CPIO entry name")
         }
+        let nameEnd = nameStart + Int(rawNameSize)
         guard bytes[nameEnd - 1] == 0 else {
           throw FirmwareOutputContractError.invalidCPIOArchive(
             "missing NUL terminator in CPIO name")
@@ -1053,6 +1066,19 @@
           throw FirmwareOutputContractError.invalidCPIOArchive(
             "unsupported CPIO file type for \(normalized)"
           )
+        }
+        if fmt == UInt32(S_IFDIR) {
+          guard normalized == "vendorfw" || normalized.hasPrefix("vendorfw/") else {
+            throw FirmwareOutputContractError.invalidCPIOArchive(
+              "CPIO directory outside vendorfw/: \(normalized)"
+            )
+          }
+        } else {
+          guard normalized.hasPrefix("vendorfw/") else {
+            throw FirmwareOutputContractError.invalidCPIOArchive(
+              "CPIO regular file outside vendorfw/: \(normalized)"
+            )
+          }
         }
         guard nlink >= 1 else {
           throw FirmwareOutputContractError.cpioHardlinkInvariantViolation(
@@ -1111,6 +1137,29 @@
         )
       }
 
+      // Every nested CPIO entry must have all ancestor directories present as S_IFDIR entries.
+      let cpioDirectories = Set(
+        rawEntries
+          .filter { ($0.mode & UInt32(S_IFMT)) == UInt32(S_IFDIR) }
+          .map(\.name)
+      )
+      for entry in rawEntries {
+        let components = entry.name.split(separator: "/").map(String.init)
+        if components.count > 1 {
+          var prefix = components[0]
+          for idx in 0..<(components.count - 1) {
+            if idx > 0 {
+              prefix += "/\(components[idx])"
+            }
+            guard cpioDirectories.contains(prefix) else {
+              throw FirmwareOutputContractError.invalidCPIOArchive(
+                "CPIO entry \(entry.name) is missing parent directory \(prefix)"
+              )
+            }
+          }
+        }
+      }
+
       // Validate hardlink groups & build normalized output map.
       var normalizedMap: [String: NormalizedCPIOEntry] = [:]
       for (inodeKey, group) in byInode {
@@ -1120,12 +1169,13 @@
             "inconsistent nlink values for inode \(inodeKey.inode)"
           )
         }
-        let fmts = Set(group.map { $0.mode & UInt32(S_IFMT) })
-        guard fmts.count == 1, let fmt = fmts.first else {
+        let fullModes = Set(group.map(\.mode))
+        guard fullModes.count == 1, let sharedMode = fullModes.first else {
           throw FirmwareOutputContractError.cpioHardlinkInvariantViolation(
-            "mixed file types sharing inode \(inodeKey.inode)"
+            "inconsistent modes sharing inode \(inodeKey.inode)"
           )
         }
+        let fmt = sharedMode & UInt32(S_IFMT)
         let canonicalMember = group.map(\.name).sorted().first ?? group[0].name
         if fmt == UInt32(S_IFREG) {
           guard Int(declaredNlink) == group.count else {
@@ -1133,15 +1183,18 @@
               "nlink \(declaredNlink) disagrees with group size \(group.count) for \(canonicalMember)"
             )
           }
-          // Matching upstream asahi_firmware/cpio.py: first entry carries payload,
-          // subsequent hardlink entries carry size == 0.
-          if group.count > 1 && group.dropFirst().contains(where: { $0.size != 0 }) {
+          // Accept both upstream asahi_firmware/cpio.py (data on first link) and
+          // standard SVR4 newc cpio (data on last link), enforcing that at most
+          // one link in any hardlink group carries non-zero payload.
+          let dataBearing = group.filter { $0.size > 0 }
+          guard dataBearing.count <= 1 else {
             throw FirmwareOutputContractError.cpioHardlinkInvariantViolation(
-              "CPIO hardlink entry carries unexpected payload for \(canonicalMember)"
+              "multiple CPIO hardlink entries carry payload for \(canonicalMember)"
             )
           }
-          let canonicalSHA = group[0].sha256
-          let canonicalSize = group[0].size
+          let primary = dataBearing.first ?? group[0]
+          let canonicalSHA = primary.sha256
+          let canonicalSize = primary.size
           for member in group {
             normalizedMap[member.name] = NormalizedCPIOEntry(
               isDirectory: false,
@@ -1250,7 +1303,8 @@
         )
       }
 
-      for (name, manifestEntry) in manifestEntries {
+      var seenFileRootGroups: [String: String] = [:]
+      for (name, manifestEntry) in manifestEntries.sorted(by: { $0.key < $1.key }) {
         guard let cpioEntry = cpioRegularFiles[name] else {
           throw FirmwareOutputContractError.manifestCrossCheckMismatch("missing CPIO entry \(name)")
         }
@@ -1261,6 +1315,12 @@
               "CPIO SHA-256 mismatch for \(name)"
             )
           }
+          if let priorFile = seenFileRootGroups[cpioEntry.hardlinkGroupCanonicalMember] {
+            throw FirmwareOutputContractError.cpioHardlinkInvariantViolation(
+              "distinct manifest FILE entries \(priorFile) and \(name) share a CPIO hardlink group"
+            )
+          }
+          seenFileRootGroups[cpioEntry.hardlinkGroupCanonicalMember] = name
         case .link(let target):
           guard let targetEntry = cpioRegularFiles[target],
             cpioEntry.hardlinkGroupCanonicalMember == targetEntry.hardlinkGroupCanonicalMember
@@ -1481,12 +1541,23 @@
         if part == ".." {
           throw FirmwareOutputContractError.unsafeTarMember("\(label): traversal in \(raw)")
         }
+        guard part.utf8.count <= 255 else {
+          throw FirmwareOutputContractError.unsafeTarMember(
+            "\(label): path component exceeds 255 bytes in \(raw)"
+          )
+        }
         normalizedParts.append(part)
       }
       guard !normalizedParts.isEmpty else {
         throw FirmwareOutputContractError.unsafeTarMember("\(label): empty path \(raw)")
       }
-      return normalizedParts.joined(separator: "/")
+      let joined = normalizedParts.joined(separator: "/")
+      guard joined.utf8.count <= 1_024 else {
+        throw FirmwareOutputContractError.unsafeTarMember(
+          "\(label): normalized path exceeds 1024 bytes"
+        )
+      }
+      return joined
     }
 
     private static func listDirectoryNames(fd: Int32, label: String) throws -> [String] {
@@ -1497,7 +1568,14 @@
       }
       defer { closedir(stream) }
       var names: [String] = []
-      while let ent = readdir(stream) {
+      while true {
+        errno = 0
+        guard let ent = readdir(stream) else {
+          if errno != 0 {
+            throw FirmwareOutputContractError.unsafeOutputDirectory(label)
+          }
+          break
+        }
         let name = withUnsafePointer(to: ent.pointee.d_name) { ptr in
           ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
             String(cString: $0)
@@ -1627,6 +1705,7 @@
     public let timeout: TimeInterval
     public let expectedOwner: uid_t
     public let limits: FirmwareCaptureLimits
+    public let pinned25G83RadioPins: [String: PinnedRadio25G83Pin]
     public let maxStderrBytes: Int
     public let maxResultBytes: UInt64
 
@@ -1636,6 +1715,8 @@
       timeout: TimeInterval = 120,
       expectedOwner: uid_t = geteuid(),
       limits: FirmwareCaptureLimits = .default,
+      pinned25G83RadioPins: [String: PinnedRadio25G83Pin] = FirmwareAcquisitionManifest
+        .authoritative25G83RadioPins,
       maxStderrBytes: Int = 16_384,
       maxResultBytes: UInt64 = 1_048_576
     ) {
@@ -1644,6 +1725,7 @@
       self.timeout = timeout
       self.expectedOwner = expectedOwner
       self.limits = limits
+      self.pinned25G83RadioPins = pinned25G83RadioPins
       self.maxStderrBytes = maxStderrBytes
       self.maxResultBytes = maxResultBytes
     }
@@ -1658,7 +1740,8 @@
         revalidatedBundle = try FirmwareAcquisitionManifest.validateBundle(
           at: bundle.bundleDirectoryURL,
           expectedOwner: expectedOwner,
-          limits: limits
+          limits: limits,
+          pinned25G83RadioPins: pinned25G83RadioPins
         )
       } catch let error as FirmwareAcquisitionManifestError {
         throw OfflineFirmwareParserError.bundleValidationFailed(error)
@@ -1832,15 +1915,15 @@
       guard invocation.exitStatus == 0 else {
         if let parsed = workerResult, !parsed.ok, let err = parsed.error {
           throw OfflineFirmwareParserError.workerFailed(
-            code: err.code,
-            message: err.message,
+            code: Self.sanitizeDiagnosticMessage(err.code, limit: 128),
+            message: Self.sanitizeDiagnosticMessage(err.message, limit: 512),
             exitStatus: invocation.exitStatus
           )
         }
         let fallbackMessage = invocation.stderrLastLine ?? "offline firmware worker failed"
         throw OfflineFirmwareParserError.workerFailed(
           code: "worker_exit_nonzero",
-          message: fallbackMessage,
+          message: Self.sanitizeDiagnosticMessage(fallbackMessage, limit: 512),
           exitStatus: invocation.exitStatus
         )
       }
@@ -1851,10 +1934,12 @@
       guard parsed.schemaVersion == FirmwareAcquisitionManifest.currentSchemaVersion,
         parsed.ok,
         parsed.deviceClass == revalidatedBundle.manifest.host.deviceClass,
-        let reportedOutputs = parsed.outputs
+        let reportedOutputs = parsed.outputs,
+        let reportedManifestEntryCount = parsed.manifestEntryCount,
+        let reportedOptionalASMediaPresent = parsed.optionalASMediaPresent
       else {
         throw OfflineFirmwareParserError.invalidWorkerResult(
-          "worker result JSON failed schema or device_class check"
+          "worker result JSON failed schema, device_class, or required summary field check"
         )
       }
 
@@ -1870,7 +1955,12 @@
         throw OfflineFirmwareParserError.outputContractViolation(error)
       }
 
-      try verifyWorkerReportedOutputs(reportedOutputs, matches: verifiedContract)
+      try verifyWorkerReportedOutputs(
+        reportedOutputs,
+        reportedManifestEntryCount: reportedManifestEntryCount,
+        reportedOptionalASMediaPresent: reportedOptionalASMediaPresent,
+        matches: verifiedContract
+      )
 
       // 8. Enforce required-vs-optional peripheral rules from the host manifest.
       try enforcePeripheralRequirements(
@@ -1902,11 +1992,37 @@
           throw OfflineFirmwareParserError.publishFailed("fsync outputDirectory failed")
         }
       } catch {
+        var rollbackErrors: [String] = []
         for pub in published {
-          FirmwareBundlePOSIX.removeTreeDescriptorRelative(parentFD: outputFD, name: pub)
+          rollbackErrors.append(
+            contentsOf: FirmwareBundlePOSIX.removeTreeDescriptorRelativeCollectingErrors(
+              parentFD: outputFD,
+              name: pub
+            )
+          )
         }
-        _ = fsync(outputFD)
+        if fsync(outputFD) != 0 {
+          rollbackErrors.append("fsync outputDirectory failed (errno=\(errno))")
+        }
+        if !rollbackErrors.isEmpty {
+          let baseMessage: String
+          if case OfflineFirmwareParserError.publishFailed(let msg) = error {
+            baseMessage = msg
+          } else {
+            baseMessage = Self.sanitizeDiagnosticMessage(String(describing: error), limit: 256)
+          }
+          throw OfflineFirmwareParserError.publishFailed(
+            "\(baseMessage); rollback failed: \(rollbackErrors.joined(separator: "; "))"
+          )
+        }
         throw error
+      }
+
+      let sanitizedWarnings = (parsed.warnings ?? []).prefix(32).map { warning in
+        OfflineFirmwareWarning(
+          code: Self.sanitizeDiagnosticMessage(warning.code, limit: 128),
+          message: Self.sanitizeDiagnosticMessage(warning.message, limit: 256)
+        )
       }
 
       return ParsedFirmwareArtifacts(
@@ -1918,7 +2034,7 @@
         optionalASMediaBinary: verifiedContract.optionalASMediaBinary,
         fallbackArchiveTarGz: verifiedContract.fallbackArchiveTarGz,
         manifestEntryCount: verifiedContract.manifestEntryCount,
-        warnings: parsed.warnings ?? [],
+        warnings: sanitizedWarnings,
         paritySnapshot: verifiedContract.paritySnapshot
       )
     }
@@ -1949,7 +2065,7 @@
             missingFiles: missing
           )
         }
-        if required.contains(.radio) {
+        if !required.isDisjoint(with: [.radio, .wifi, .bluetooth]) {
           let requiredRadio = [
             "mediatek/mt7932/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin",
             "mediatek/mt7932/IZUBA_W7932_2.bin",
@@ -1992,6 +2108,15 @@
         }
       }
 
+      if host.deviceClass != "j700ap" && (required.contains(.wifi) || required.contains(.bluetooth))
+      {
+        guard bundle.manifest.ioregSnapshots.wlanPlist != nil else {
+          throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
+            peripheral: required.contains(.wifi) ? "wifi" : "bluetooth",
+            missingFiles: ["ioreg_snapshots/wlan.plist"]
+          )
+        }
+      }
       if required.contains(.wifi) && host.deviceClass != "j700ap" {
         let hasWiFi = names.contains { $0.hasPrefix("brcm/brcmfmac") && $0.hasSuffix(".bin") }
         if !hasWiFi {
@@ -2039,13 +2164,12 @@
         }
       }
       if required.contains(.als) {
-        let hasALS =
-          names.contains("apple/j700-aop-als-cal.bin")
-          || names.contains("apple/aop-als-cal.bin")
-        if !hasALS {
+        let expectedALS =
+          host.deviceClass == "j700ap" ? "apple/j700-aop-als-cal.bin" : "apple/aop-als-cal.bin"
+        if !names.contains(expectedALS) {
           throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
             peripheral: "als",
-            missingFiles: ["apple/aop-als-cal.bin"]
+            missingFiles: [expectedALS]
           )
         }
       }
@@ -2182,22 +2306,51 @@
       process.waitUntilExit()
 
       _ = stdoutCollector.finish()
-      let stderrData = stderrCollector.finish().data
-      let lastLine = String(decoding: stderrData, as: UTF8.self)
+      let stderrFinished = stderrCollector.finish()
+      let redactedStderr = EngineStandardErrorRedactor.redact(
+        stderrFinished.data,
+        truncated: stderrFinished.truncated,
+        secrets: []
+      )
+      let lastLine =
+        redactedStderr
         .split(whereSeparator: \.isNewline)
         .map { $0.trimmingCharacters(in: .whitespaces) }
         .last { !$0.isEmpty }
-        .map { String($0.prefix(300)) }
+        .map { Self.sanitizeDiagnosticMessage($0, limit: 300) }
 
       let exitStatus: Int32 =
         process.terminationReason == .exit ? process.terminationStatus : -1
       return ProcessOutcome(exitStatus: exitStatus, stderrLastLine: lastLine)
     }
 
+    /// Defense-in-depth sanitizer/redactor applied to every worker stderr line,
+    /// error message, and warning before leaving Adapter A.
+    static func sanitizeDiagnosticMessage(_ raw: String, limit: Int) -> String {
+      var text = raw.replacingOccurrences(
+        of: #"(?i)(https?://)[^/\s@]+@"#,
+        with: "$1[redacted]@",
+        options: .regularExpression
+      )
+      text = text.replacingOccurrences(
+        of: #"(?i)(https?://[^\s?#]+)\?[^\s#]*"#,
+        with: "$1?[redacted]",
+        options: .regularExpression
+      )
+      text = EngineStandardErrorRedactor.summary(from: text, secrets: [])
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.count > limit {
+        return String(trimmed.prefix(max(0, limit - 3))) + "..."
+      }
+      return trimmed.isEmpty ? "offline firmware worker diagnostic" : trimmed
+    }
+
     private struct WorkerResultJSON: Decodable {
       let schemaVersion: Int
       let ok: Bool
       let deviceClass: String?
+      let manifestEntryCount: Int?
+      let optionalASMediaPresent: Bool?
       let outputs: [String: WorkerOutputEntry]?
       let warnings: [OfflineFirmwareWarning]?
       let error: WorkerErrorEntry?
@@ -2222,10 +2375,24 @@
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
         ok = try c.decode(Bool.self, forKey: .ok)
-        deviceClass = try c.decodeIfPresent(String.self, forKey: .deviceClass)
-        outputs = try c.decodeIfPresent([String: WorkerOutputEntry].self, forKey: .outputs)
-        warnings = try c.decodeIfPresent([OfflineFirmwareWarning].self, forKey: .warnings)
-        error = try c.decodeIfPresent(WorkerErrorEntry.self, forKey: .error)
+        deviceClass = try StrictJSONKeyValidator.decodeOptionalNoNull(
+          String.self, from: c, forKey: .deviceClass, context: "worker_result"
+        )
+        manifestEntryCount = try StrictJSONKeyValidator.decodeOptionalNoNull(
+          Int.self, from: c, forKey: .manifestEntryCount, context: "worker_result"
+        )
+        optionalASMediaPresent = try StrictJSONKeyValidator.decodeOptionalNoNull(
+          Bool.self, from: c, forKey: .optionalASMediaPresent, context: "worker_result"
+        )
+        outputs = try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [String: WorkerOutputEntry].self, from: c, forKey: .outputs, context: "worker_result"
+        )
+        warnings = try StrictJSONKeyValidator.decodeOptionalNoNull(
+          [OfflineFirmwareWarning].self, from: c, forKey: .warnings, context: "worker_result"
+        )
+        error = try StrictJSONKeyValidator.decodeOptionalNoNull(
+          WorkerErrorEntry.self, from: c, forKey: .error, context: "worker_result"
+        )
       }
     }
 
@@ -2318,16 +2485,30 @@
       do {
         return try JSONDecoder().decode(WorkerResultJSON.self, from: data)
       } catch {
+        let safeDesc = Self.sanitizeDiagnosticMessage(error.localizedDescription, limit: 256)
         throw OfflineFirmwareParserError.invalidWorkerResult(
-          "failed to decode result JSON: \(error.localizedDescription)"
+          "failed to decode result JSON: \(safeDesc)"
         )
       }
     }
 
     private func verifyWorkerReportedOutputs(
       _ reported: [String: WorkerOutputEntry],
+      reportedManifestEntryCount: Int,
+      reportedOptionalASMediaPresent: Bool,
       matches verified: VerifiedFirmwareOutputContract
     ) throws {
+      guard reportedManifestEntryCount == verified.manifestEntryCount else {
+        throw OfflineFirmwareParserError.workerResultMismatch(
+          "reported manifest_entry_count (\(reportedManifestEntryCount)) differs from verified (\(verified.manifestEntryCount))"
+        )
+      }
+      let actualASMediaPresent = verified.optionalASMediaBinary != nil
+      guard reportedOptionalASMediaPresent == actualASMediaPresent else {
+        throw OfflineFirmwareParserError.workerResultMismatch(
+          "reported optional_asmedia_present (\(reportedOptionalASMediaPresent)) differs from verified (\(actualASMediaPresent))"
+        )
+      }
       var expected: [String: VerifiedOutputArtifact] = [
         verified.firmwareTar.relativePath: verified.firmwareTar,
         verified.firmwareCPIO.relativePath: verified.firmwareCPIO,
@@ -2361,7 +2542,16 @@
         throw OfflineFirmwareParserError.invalidOutputDirectory("cannot enumerate outputDirectory")
       }
       defer { closedir(stream) }
-      while let ent = readdir(stream) {
+      while true {
+        errno = 0
+        guard let ent = readdir(stream) else {
+          if errno != 0 {
+            throw OfflineFirmwareParserError.invalidOutputDirectory(
+              "cannot enumerate outputDirectory (errno=\(errno))"
+            )
+          }
+          break
+        }
         let name = withUnsafePointer(to: ent.pointee.d_name) { ptr in
           ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
             String(cString: $0)

@@ -128,6 +128,10 @@
   /// `/dev/disk*`, `ioreg`, `/System/Volumes/Hardware/FactoryData`, mounted
   /// Recovery ramdisks, and `/usr/share/firmware/wifi`.
   public protocol LiveFirmwareInputReading: Sendable {
+    /// Reads the bounded `Apple_APFS_ISC` partition image into helper memory
+    /// ONLY so `PrivilegedFirmwareAcquisition` can carve out the single signed
+    /// `FSCl`/`FSC2` calibration record. The raw partition bytes are NEVER
+    /// staged onto disk or passed across the offline parser seam.
     func readISCPartitionImage(maxBytes: UInt64) throws -> Data?
     func listFactoryDataEntries() throws -> [LiveFactoryEntryDescriptor]
     func readFactoryDataEntry(named name: String, maxBytes: UInt64) throws -> Data
@@ -146,10 +150,10 @@
     public let collectHmCARecords: Bool
     public let requestedIORegSnapshots: [IORegSnapshotKind]
     public let collectInstalledSystemWiFi: Bool
-    /// Optional explicit extra factory record names requested by a caller;
-    /// validated strictly against the allowlist and forbidden-key denylist so
-    /// callers can never request device-private root keys (`MSRk-*`, `root_key`,
-    /// `sep`, `private_key`).
+    /// Optional explicit allowlisted factory record names requested by a caller.
+    /// Every entry is validated strictly against the allowlist and forbidden-key
+    /// denylist (`MSRk-*`, `root_key`, `sep`, `private_key` are rejected) and
+    /// must be present in the live factory cache when requested.
     public let explicitFactoryRecordNames: [String]
 
     public init(
@@ -173,8 +177,9 @@
     }
 
     /// Standard request preset matching the host's `deviceClass` (e.g. `j700ap`
-    /// captures ISC/Mesa/BWC2/exbright/chosen/arm-io-spi2, while M1–M5 capture
-    /// wlan/als/HmCA and installed-system Wi-Fi).
+    /// inspects `arm-io`/`spi2` FIRST and only carves ISC/Mesa when built-in
+    /// SPI2 is present, while M1–M5 capture wlan/als/HmCA and installed-system
+    /// Wi-Fi).
     public static func standard(for host: FirmwareHostMetadata) -> FirmwareAcquisitionRequest {
       if host.deviceClass == "j700ap" {
         return FirmwareAcquisitionRequest(
@@ -183,7 +188,7 @@
           collectMesaFactoryRecords: true,
           collectBWC2Record: true,
           collectHmCARecords: false,
-          requestedIORegSnapshots: [.chosen, .exbrightLSCI, .armIOSPI2],
+          requestedIORegSnapshots: [.armIOSPI2, .chosen, .exbrightLSCI],
           collectInstalledSystemWiFi: false
         )
       }
@@ -205,10 +210,13 @@
     case invalidHostMetadata(String)
     case forbiddenKeyRequested(String)
     case disallowedFactoryRecord(String)
+    case missingExplicitFactoryRecord(String)
     case symlinkInputRejected(String)
     case nonRegularInputRejected(String)
     case unsafeRelativePath(String)
     case disallowedSourceFile(section: String, path: String)
+    case unpinned25G83RadioFile(path: String, detail: String)
+    case invalidMesaCalibration(String)
     case ambiguousFactoryRecord(kind: String, count: Int)
     case trustObjectValidationFailed(String)
     case nonReadOnlySystemWiFiVolume
@@ -223,18 +231,23 @@
 
   /// Helper-side bounded collector that gathers ONLY allowlisted live host
   /// inputs into a fresh private `0700` staging bundle (`0600` regular files +
-  /// `acquisition-manifest.json`), rejecting symlinks, path traversals, and
+  /// `acquisition-manifest.json`), rejecting symlinks, path traversals,
+  /// unpinned 25G83 radio inputs, raw ISC whole-partition dumps, and
   /// device-private root keys (`MSRk-*`, `root_key`, `sep`, `private_key`).
   public struct PrivilegedFirmwareAcquisition: Sendable {
     private let expectedOwner: uid_t
     private let limits: FirmwareCaptureLimits
+    private let pinned25G83RadioPins: [String: PinnedRadio25G83Pin]
 
     public init(
       expectedOwner: uid_t = geteuid(),
-      limits: FirmwareCaptureLimits = .default
+      limits: FirmwareCaptureLimits = .default,
+      pinned25G83RadioPins: [String: PinnedRadio25G83Pin] =
+        FirmwareAcquisitionManifest.authoritative25G83RadioPins
     ) {
       self.expectedOwner = expectedOwner
       self.limits = limits
+      self.pinned25G83RadioPins = pinned25G83RadioPins
     }
 
     /// Returns true if `name` is strictly allowlisted for factory-data capture
@@ -256,11 +269,31 @@
       return false
     }
 
+    /// Parses an `arm-io` IORegistry plist to determine whether built-in `spi2`
+    /// Touch ID hardware is present (matching `omarchy_mesa.has_builtin_sensor`).
+    static func parseHasBuiltinSPI2(from plistData: Data) -> Bool? {
+      guard
+        let roots = try? PropertyListSerialization.propertyList(from: plistData, format: nil)
+          as? [[String: Any]],
+        roots.count == 1,
+        let root = roots.first,
+        (root["IORegistryEntryName"] as? String)?.split(separator: "@").first == "arm-io",
+        let children = root["IORegistryEntryChildren"] as? [[String: Any]],
+        !children.isEmpty
+      else {
+        return nil
+      }
+      return children.contains { child in
+        (child["IORegistryEntryName"] as? String)?.split(separator: "@").first == "spi2"
+      }
+    }
+
     /// Acquires all allowlisted host inputs from `reader` into a newly created
     /// `0700` bundle directory inside `stagingParentDirectory`, writes every
-    /// regular file atomically (`0600` + `fsync`), writes
-    /// `acquisition-manifest.json` atomically (`0600` + `fsync`), validates the
-    /// bundle end-to-end, and deletes the staging directory on any error.
+    /// regular file atomically (`0600` + `fsync`), fsyncs every newly created
+    /// intermediate directory, writes `acquisition-manifest.json` atomically
+    /// (`0600` + `fsync`), validates the bundle end-to-end, and deletes the
+    /// staging directory on any error.
     public func acquire(
       request: FirmwareAcquisitionRequest,
       reader: any LiveFirmwareInputReading,
@@ -274,6 +307,7 @@
 
       // Reject any caller-supplied explicit factory record outside the allowlist
       // (especially MSRk-*, root_key, sep, private_key).
+      var explicitFactoryNames: Set<String> = []
       for explicitName in request.explicitFactoryRecordNames {
         if FirmwareAcquisitionManifest.isForbiddenKeyPath(explicitName) {
           throw PrivilegedFirmwareAcquisitionError.forbiddenKeyRequested(explicitName)
@@ -281,6 +315,7 @@
         guard Self.isAllowlistedFactoryRecordName(explicitName) else {
           throw PrivilegedFirmwareAcquisitionError.disallowedFactoryRecord(explicitName)
         }
+        explicitFactoryNames.insert(explicitName)
       }
 
       let canonicalParent: URL
@@ -339,7 +374,7 @@
       }
       defer { Darwin.close(bundleFD) }
 
-      guard fchmod(bundleFD, 0o700) == 0 else {
+      guard fchmod(bundleFD, 0o700) == 0, fsync(bundleFD) == 0, fsync(parentFD) == 0 else {
         throw PrivilegedFirmwareAcquisitionError.stagingWriteFailed(
           path: bundleName,
           errno: errno
@@ -352,70 +387,50 @@
         limits: limits
       )
 
-      // 1. ISC partition & allowlisted factory records
-      var iscImageFile: FirmwareCapturedFile?
-      if request.collectISCPartition {
-        if let rawISC = try reader.readISCPartitionImage(maxBytes: limits.maxISCFactoryBytes) {
-          guard !rawISC.isEmpty else {
-            throw PrivilegedFirmwareAcquisitionError.emptyInput("isc_factory/isc_partition.img")
-          }
-          iscImageFile = try writer.writeFile(
-            relativePath: "isc_factory/isc_partition.img",
-            data: rawISC,
-            category: .iscFactory
-          )
-        }
-      }
+      let isNeo = request.host.deviceClass == "j700ap"
+      let requiredPeripherals = Set(request.host.requiredPeripherals)
+      let neoTouchIDRequired = requiredPeripherals.contains(.touchID)
+      let neoRadioRequired = !requiredPeripherals.isDisjoint(with: [.radio, .wifi, .bluetooth])
 
-      var sealFile: FirmwareCapturedFile?
-      var trustObjectFile: FirmwareCapturedFile?
-      var trustObjectCurrentFile: FirmwareCapturedFile?
-      var hmcaFiles: [FirmwareCapturedFile] = []
-      var bwc2File: FirmwareCapturedFile?
-
-      let needsFactoryListing =
-        request.collectMesaFactoryRecords || request.collectBWC2Record || request.collectHmCARecords
-      if needsFactoryListing {
-        let entries = try reader.listFactoryDataEntries()
-        try captureFactoryEntries(
-          entries,
-          request: request,
-          reader: reader,
-          writer: &writer,
-          sealFile: &sealFile,
-          trustObjectFile: &trustObjectFile,
-          trustObjectCurrentFile: &trustObjectCurrentFile,
-          hmcaFiles: &hmcaFiles,
-          bwc2File: &bwc2File
-        )
-      }
-
-      let iscSection = ISCFactoryCaptureSection(
-        iscPartitionImage: iscImageFile,
-        sealRecord: sealFile,
-        trustObject: trustObjectFile,
-        trustObjectCurrent: trustObjectCurrentFile,
-        hmcaRecords: hmcaFiles
-      )
-
-      // 2. IORegistry snapshots + BWC2 record
+      // 1. Capture IORegistry snapshots FIRST so `arm-io`/`spi2` gates ISC/Mesa
+      // acquisition on MacBook Neo (B1: never touch ISC/Mesa when SPI2 is absent!).
       var chosenPlist: FirmwareCapturedFile?
       var exbrightLSCIPlist: FirmwareCapturedFile?
       var alsPlist: FirmwareCapturedFile?
       var wlanPlist: FirmwareCapturedFile?
       var armIOSPI2Plist: FirmwareCapturedFile?
+      var rawArmIOSPI2Data: Data?
 
       var seenKinds: Set<IORegSnapshotKind> = []
       for kind in request.requestedIORegSnapshots {
         guard seenKinds.insert(kind).inserted else { continue }
-        if let data = try reader.readIORegSnapshot(
-          kind,
-          maxBytes: limits.maxFactoryMetadataFileBytes
-        ) {
+        let snapshotData: Data?
+        do {
+          snapshotData = try reader.readIORegSnapshot(
+            kind,
+            maxBytes: limits.maxFactoryMetadataFileBytes
+          )
+        } catch {
+          // B7(f): Do not abort acquisition if an optional Neo snapshot fails;
+          // let the offline worker emit the standardized optional warning.
+          if isNeo && kind == .chosen && !neoRadioRequired {
+            continue
+          }
+          if isNeo && kind == .armIOSPI2 && !neoTouchIDRequired {
+            continue
+          }
+          throw error
+        }
+        if let data = snapshotData {
           guard !data.isEmpty else {
+            if isNeo && kind == .chosen && !neoRadioRequired { continue }
+            if isNeo && kind == .armIOSPI2 && !neoTouchIDRequired { continue }
             throw PrivilegedFirmwareAcquisitionError.emptyInput(
               "ioreg_snapshots/\(kind.bundleFileName)"
             )
+          }
+          if kind == .armIOSPI2 {
+            rawArmIOSPI2Data = data
           }
           let captured = try writer.writeFile(
             relativePath: "ioreg_snapshots/\(kind.bundleFileName)",
@@ -432,6 +447,110 @@
           }
         }
       }
+
+      // Determine whether ISC/Mesa acquisition should execute on j700ap.
+      let shouldCollectMesa: Bool
+      if isNeo && (request.collectISCPartition || request.collectMesaFactoryRecords) {
+        if let spi2Bytes = rawArmIOSPI2Data,
+          let hasSPI2 = Self.parseHasBuiltinSPI2(from: spi2Bytes)
+        {
+          shouldCollectMesa = hasSPI2
+        } else {
+          // Missing or unparseable arm_io_spi2: skip ISC/Mesa capture here; the
+          // offline worker will enforce required vs optional Touch ID failure.
+          shouldCollectMesa = false
+        }
+      } else {
+        shouldCollectMesa = request.collectISCPartition || request.collectMesaFactoryRecords
+      }
+
+      // 2. Carve ONLY the bounded FSCl/FSC2 calibration from Apple_APFS_ISC
+      // in memory (NEVER persisting the raw partition image onto disk!).
+      var mesaCalibrationFile: FirmwareCapturedFile?
+      if request.collectISCPartition && shouldCollectMesa {
+        do {
+          if let rawISC = try reader.readISCPartitionImage(
+            maxBytes: limits.maxISCPartitionScanBytes
+          ) {
+            guard !rawISC.isEmpty else {
+              throw PrivilegedFirmwareAcquisitionError.emptyInput(
+                "isc_factory/mesa_calibration.der"
+              )
+            }
+            guard UInt64(rawISC.count) <= limits.maxISCPartitionScanBytes else {
+              throw PrivilegedFirmwareAcquisitionError.byteLimitExceeded(
+                category: .iscFactory,
+                bytes: UInt64(rawISC.count),
+                limit: limits.maxISCPartitionScanBytes
+              )
+            }
+            let carved: Data
+            do {
+              carved = try MesaCalibrationCarver.extractSingleCalibration(from: rawISC)
+            } catch let error as FirmwareAcquisitionManifestError {
+              throw PrivilegedFirmwareAcquisitionError.invalidMesaCalibration(
+                String(describing: error)
+              )
+            }
+            mesaCalibrationFile = try writer.writeFile(
+              relativePath: "isc_factory/mesa_calibration.der",
+              data: carved,
+              category: .iscFactory,
+              perFileLimit: limits.maxFactoryMetadataFileBytes
+            )
+          }
+        } catch let error as PrivilegedFirmwareAcquisitionError {
+          if isNeo && !neoTouchIDRequired && isOptionalAcquisitionRecoverable(error) {
+            mesaCalibrationFile = nil
+          } else {
+            throw error
+          }
+        } catch {
+          if isNeo && !neoTouchIDRequired {
+            mesaCalibrationFile = nil
+          } else {
+            throw error
+          }
+        }
+      }
+
+      var sealFile: FirmwareCapturedFile?
+      var trustObjectFile: FirmwareCapturedFile?
+      var trustObjectCurrentFile: FirmwareCapturedFile?
+      var hmcaFiles: [FirmwareCapturedFile] = []
+      var bwc2File: FirmwareCapturedFile?
+
+      let effectiveCollectMesaFactory = request.collectMesaFactoryRecords && shouldCollectMesa
+      let needsFactoryListing =
+        effectiveCollectMesaFactory || request.collectBWC2Record || request.collectHmCARecords
+        || !explicitFactoryNames.isEmpty
+      if needsFactoryListing {
+        let entries = try reader.listFactoryDataEntries()
+        try captureFactoryEntries(
+          entries,
+          request: request,
+          collectMesaFactory: effectiveCollectMesaFactory,
+          explicitFactoryNames: explicitFactoryNames,
+          isNeo: isNeo,
+          neoTouchIDRequired: neoTouchIDRequired,
+          neoRadioRequired: neoRadioRequired,
+          reader: reader,
+          writer: &writer,
+          sealFile: &sealFile,
+          trustObjectFile: &trustObjectFile,
+          trustObjectCurrentFile: &trustObjectCurrentFile,
+          hmcaFiles: &hmcaFiles,
+          bwc2File: &bwc2File
+        )
+      }
+
+      let iscSection = ISCFactoryCaptureSection(
+        mesaCalibrationRecord: mesaCalibrationFile,
+        sealRecord: sealFile,
+        trustObject: trustObjectFile,
+        trustObjectCurrent: trustObjectCurrentFile,
+        hmcaRecords: hmcaFiles
+      )
 
       let ioregSection = IORegSnapshotsCaptureSection(
         chosenPlist: chosenPlist,
@@ -529,13 +648,9 @@
         )
         kernelcacheFile = capturedList.first
       }
-      let radio25G83Files = try captureSources(
+      let radio25G83Files = try capturePinned25G83Sources(
         liveIPSW.pinnedRadio25G83Files,
-        prefix: "ipsw_inputs/radio_25g83",
-        category: .ipswInput,
-        section: "ipsw_inputs.pinned_radio_25g83_files",
-        writer: &writer,
-        allowPredicate: { FirmwareAcquisitionManifest.isAllowlistedPinned25G83RelativePath($0) }
+        writer: &writer
       )
       let ipswSection = IPSWInputsCaptureSection(
         fudFirmwareFiles: fudFiles,
@@ -584,7 +699,7 @@
         )
       }
       try writer.writeManifestAtomically(manifestData)
-      guard fsync(parentFD) == 0 else {
+      guard fsync(bundleFD) == 0, fsync(parentFD) == 0 else {
         throw PrivilegedFirmwareAcquisitionError.stagingWriteFailed(
           path: canonicalParent.path,
           errno: errno
@@ -597,7 +712,8 @@
         verifiedBundle = try FirmwareAcquisitionManifest.validateBundle(
           at: bundleURL,
           expectedOwner: expectedOwner,
-          limits: limits
+          limits: limits,
+          pinned25G83RadioPins: pinned25G83RadioPins
         )
       } catch let error as FirmwareAcquisitionManifestError {
         throw PrivilegedFirmwareAcquisitionError.postWriteValidationFailed(error)
@@ -606,9 +722,28 @@
       return verifiedBundle
     }
 
+    private func isOptionalAcquisitionRecoverable(
+      _ error: PrivilegedFirmwareAcquisitionError
+    ) -> Bool {
+      switch error {
+      case .invalidMesaCalibration, .ambiguousFactoryRecord, .trustObjectValidationFailed,
+        .emptyInput:
+        return true
+      default:
+        // Security violations (symlinks, forbidden keys, byte caps, unsafe paths)
+        // NEVER downgrade to optional warnings!
+        return false
+      }
+    }
+
     private func captureFactoryEntries(
       _ entries: [LiveFactoryEntryDescriptor],
       request: FirmwareAcquisitionRequest,
+      collectMesaFactory: Bool,
+      explicitFactoryNames: Set<String>,
+      isNeo: Bool,
+      neoTouchIDRequired: Bool,
+      neoRadioRequired: Bool,
       reader: any LiveFirmwareInputReading,
       writer: inout StagingBundleWriter,
       sealFile: inout FirmwareCapturedFile?,
@@ -622,11 +757,31 @@
       var trustCurrentCandidate: LiveFactoryEntryDescriptor?
       var bwc2Candidates: [LiveFactoryEntryDescriptor] = []
       var hmcaCandidates: [LiveFactoryEntryDescriptor] = []
+      var foundExplicit: Set<String> = []
 
       for entry in entries.sorted(by: { $0.name < $1.name }) {
         // Strictly ignore non-allowlisted live factory records (including MSRk-*,
         // root_key, appv-*, fCfg-*, etc.) without ever reading their bytes.
         guard Self.isAllowlistedFactoryRecordName(entry.name) else {
+          continue
+        }
+        let explicitlyRequested = explicitFactoryNames.contains(entry.name)
+        let wantsSeal =
+          (collectMesaFactory || explicitlyRequested)
+          && FirmwareAcquisitionManifest.isAllowlistedSealName(entry.name)
+        let wantsTrustNamed =
+          (collectMesaFactory || explicitlyRequested)
+          && FirmwareAcquisitionManifest.allowlistedTrustObjectDigest(entry.name) != nil
+        let wantsTrustCurrent =
+          (collectMesaFactory || explicitlyRequested) && entry.name == "trustobject-current"
+        let wantsBWC2 =
+          (request.collectBWC2Record || explicitlyRequested)
+          && FirmwareAcquisitionManifest.isAllowlistedBWC2Name(entry.name)
+        let wantsHmCA =
+          (request.collectHmCARecords || explicitlyRequested)
+          && FirmwareAcquisitionManifest.isAllowlistedHmCAName(entry.name)
+
+        guard wantsSeal || wantsTrustNamed || wantsTrustCurrent || wantsBWC2 || wantsHmCA else {
           continue
         }
         if entry.isSymlink {
@@ -635,16 +790,15 @@
         guard entry.isRegularFile else {
           throw PrivilegedFirmwareAcquisitionError.nonRegularInputRejected(entry.name)
         }
+        if explicitlyRequested {
+          foundExplicit.insert(entry.name)
+        }
 
-        if request.collectMesaFactoryRecords
-          && FirmwareAcquisitionManifest.isAllowlistedSealName(entry.name)
-        {
+        if wantsSeal {
           sealCandidates.append(entry)
-        } else if request.collectMesaFactoryRecords
-          && FirmwareAcquisitionManifest.allowlistedTrustObjectDigest(entry.name) != nil
-        {
+        } else if wantsTrustNamed {
           trustNamedCandidates.append(entry)
-        } else if request.collectMesaFactoryRecords && entry.name == "trustobject-current" {
+        } else if wantsTrustCurrent {
           if trustCurrentCandidate != nil {
             throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
               kind: "trustobject-current",
@@ -652,118 +806,137 @@
             )
           }
           trustCurrentCandidate = entry
-        } else if request.collectBWC2Record
-          && FirmwareAcquisitionManifest.isAllowlistedBWC2Name(entry.name)
-        {
+        } else if wantsBWC2 {
           bwc2Candidates.append(entry)
-        } else if request.collectHmCARecords
-          && FirmwareAcquisitionManifest.isAllowlistedHmCAName(entry.name)
-        {
+        } else if wantsHmCA {
           hmcaCandidates.append(entry)
         }
       }
 
-      if request.collectMesaFactoryRecords {
-        if sealCandidates.count > 1 {
-          throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
-            kind: "seal-*",
-            count: sealCandidates.count
-          )
-        }
-        if let seal = sealCandidates.first {
-          let bytes = try readBoundedFactoryEntry(seal, reader: reader)
-          sealFile = try writer.writeFile(
-            relativePath: "isc_factory/factory/\(seal.name)",
-            data: bytes,
-            category: .iscFactory,
-            perFileLimit: limits.maxFactoryMetadataFileBytes
-          )
-        }
+      // N1: Every explicitly requested allowlisted factory record must exist.
+      for missingName in explicitFactoryNames.subtracting(foundExplicit).sorted() {
+        throw PrivilegedFirmwareAcquisitionError.missingExplicitFactoryRecord(missingName)
+      }
 
-        if let current = trustCurrentCandidate {
-          let currentBytes = try readBoundedFactoryEntry(current, reader: reader)
-          let currentDigest = SHA256.hash(data: currentBytes).map { String(format: "%02x", $0) }
-            .joined()
-          let matching = trustNamedCandidates.filter {
-            FirmwareAcquisitionManifest.allowlistedTrustObjectDigest($0.name) == currentDigest
-          }
-          guard let named = matching.first else {
-            throw PrivilegedFirmwareAcquisitionError.trustObjectValidationFailed(
-              "no named trustobject-<sha256> matches trustobject-current"
-            )
-          }
-          let namedBytes = try readBoundedFactoryEntry(named, reader: reader)
-          guard namedBytes == currentBytes else {
-            throw PrivilegedFirmwareAcquisitionError.trustObjectValidationFailed(
-              "trustobject-current bytes differ from named \(named.name)"
-            )
-          }
-          trustObjectFile = try writer.writeFile(
-            relativePath: "isc_factory/factory/\(named.name)",
-            data: namedBytes,
-            category: .iscFactory,
-            perFileLimit: limits.maxFactoryMetadataFileBytes
-          )
-          trustObjectCurrentFile = try writer.writeFile(
-            relativePath: "isc_factory/factory/trustobject-current",
-            data: currentBytes,
-            category: .iscFactory,
-            perFileLimit: limits.maxFactoryMetadataFileBytes
-          )
-        } else if !trustNamedCandidates.isEmpty {
-          guard trustNamedCandidates.count == 1, let sole = trustNamedCandidates.first else {
+      if !sealCandidates.isEmpty || !trustNamedCandidates.isEmpty || trustCurrentCandidate != nil {
+        let mustFailMesa = !isNeo || neoTouchIDRequired || !explicitFactoryNames.isEmpty
+        do {
+          if sealCandidates.count > 1 {
             throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
-              kind: "trustobject-*",
-              count: trustNamedCandidates.count
+              kind: "seal-*",
+              count: sealCandidates.count
             )
           }
-          let namedBytes = try readBoundedFactoryEntry(sole, reader: reader)
-          let actualDigest = SHA256.hash(data: namedBytes).map { String(format: "%02x", $0) }
-            .joined()
-          let expectedDigest = FirmwareAcquisitionManifest.allowlistedTrustObjectDigest(sole.name)
-          guard actualDigest == expectedDigest else {
-            throw PrivilegedFirmwareAcquisitionError.trustObjectValidationFailed(
-              "trustobject digest does not match filename \(sole.name)"
+          if let seal = sealCandidates.first {
+            let bytes = try readBoundedFactoryEntry(seal, reader: reader)
+            sealFile = try writer.writeFile(
+              relativePath: "isc_factory/factory/\(seal.name)",
+              data: bytes,
+              category: .iscFactory,
+              perFileLimit: limits.maxFactoryMetadataFileBytes
             )
           }
-          trustObjectFile = try writer.writeFile(
-            relativePath: "isc_factory/factory/\(sole.name)",
-            data: namedBytes,
-            category: .iscFactory,
-            perFileLimit: limits.maxFactoryMetadataFileBytes
-          )
+
+          if let current = trustCurrentCandidate {
+            let currentBytes = try readBoundedFactoryEntry(current, reader: reader)
+            let currentDigest = SHA256.hash(data: currentBytes).map { String(format: "%02x", $0) }
+              .joined()
+            let matching = trustNamedCandidates.filter {
+              FirmwareAcquisitionManifest.allowlistedTrustObjectDigest($0.name) == currentDigest
+            }
+            guard let named = matching.first else {
+              throw PrivilegedFirmwareAcquisitionError.trustObjectValidationFailed(
+                "no named trustobject-<sha256> matches trustobject-current"
+              )
+            }
+            let namedBytes = try readBoundedFactoryEntry(named, reader: reader)
+            guard namedBytes == currentBytes else {
+              throw PrivilegedFirmwareAcquisitionError.trustObjectValidationFailed(
+                "trustobject-current bytes differ from named \(named.name)"
+              )
+            }
+            trustObjectFile = try writer.writeFile(
+              relativePath: "isc_factory/factory/\(named.name)",
+              data: namedBytes,
+              category: .iscFactory,
+              perFileLimit: limits.maxFactoryMetadataFileBytes
+            )
+            trustObjectCurrentFile = try writer.writeFile(
+              relativePath: "isc_factory/factory/trustobject-current",
+              data: currentBytes,
+              category: .iscFactory,
+              perFileLimit: limits.maxFactoryMetadataFileBytes
+            )
+          } else if !trustNamedCandidates.isEmpty {
+            guard trustNamedCandidates.count == 1, let sole = trustNamedCandidates.first else {
+              throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
+                kind: "trustobject-*",
+                count: trustNamedCandidates.count
+              )
+            }
+            let namedBytes = try readBoundedFactoryEntry(sole, reader: reader)
+            let actualDigest = SHA256.hash(data: namedBytes).map { String(format: "%02x", $0) }
+              .joined()
+            let expectedDigest = FirmwareAcquisitionManifest.allowlistedTrustObjectDigest(sole.name)
+            guard actualDigest == expectedDigest else {
+              throw PrivilegedFirmwareAcquisitionError.trustObjectValidationFailed(
+                "trustobject digest does not match filename \(sole.name)"
+              )
+            }
+            trustObjectFile = try writer.writeFile(
+              relativePath: "isc_factory/factory/\(sole.name)",
+              data: namedBytes,
+              category: .iscFactory,
+              perFileLimit: limits.maxFactoryMetadataFileBytes
+            )
+          }
+        } catch let error as PrivilegedFirmwareAcquisitionError {
+          if !mustFailMesa && isOptionalAcquisitionRecoverable(error) {
+            sealFile = nil
+            trustObjectFile = nil
+            trustObjectCurrentFile = nil
+          } else {
+            throw error
+          }
         }
       }
 
-      if request.collectBWC2Record {
-        if bwc2Candidates.count > 1 {
-          throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
-            kind: "BWC2-*",
-            count: bwc2Candidates.count
-          )
-        }
-        if let bwc2 = bwc2Candidates.first {
-          let bytes = try readBoundedFactoryEntry(bwc2, reader: reader)
-          bwc2File = try writer.writeFile(
-            relativePath: "ioreg_snapshots/\(bwc2.name)",
-            data: bytes,
-            category: .ioregSnapshot,
-            perFileLimit: limits.maxFactoryMetadataFileBytes
-          )
+      if !bwc2Candidates.isEmpty {
+        let mustFailRadio = !isNeo || neoRadioRequired || !explicitFactoryNames.isEmpty
+        do {
+          if bwc2Candidates.count > 1 {
+            throw PrivilegedFirmwareAcquisitionError.ambiguousFactoryRecord(
+              kind: "BWC2-*",
+              count: bwc2Candidates.count
+            )
+          }
+          if let bwc2 = bwc2Candidates.first {
+            let bytes = try readBoundedFactoryEntry(bwc2, reader: reader)
+            bwc2File = try writer.writeFile(
+              relativePath: "ioreg_snapshots/\(bwc2.name)",
+              data: bytes,
+              category: .ioregSnapshot,
+              perFileLimit: limits.maxFactoryMetadataFileBytes
+            )
+          }
+        } catch let error as PrivilegedFirmwareAcquisitionError {
+          if !mustFailRadio && isOptionalAcquisitionRecoverable(error) {
+            bwc2File = nil
+          } else {
+            throw error
+          }
         }
       }
 
-      if request.collectHmCARecords {
-        for hmca in hmcaCandidates {
-          let bytes = try readBoundedFactoryEntry(hmca, reader: reader)
-          let file = try writer.writeFile(
-            relativePath: "isc_factory/hmca/\(hmca.name)",
-            data: bytes,
-            category: .iscFactory,
-            perFileLimit: limits.maxFactoryMetadataFileBytes
-          )
-          hmcaFiles.append(file)
-        }
+      for hmca in hmcaCandidates {
+        let bytes = try readBoundedFactoryEntry(hmca, reader: reader)
+        let file = try writer.writeFile(
+          relativePath: "isc_factory/hmca/\(hmca.name)",
+          data: bytes,
+          category: .iscFactory,
+          perFileLimit: limits.maxFactoryMetadataFileBytes
+        )
+        hmcaFiles.append(file)
       }
     }
 
@@ -796,6 +969,58 @@
         )
       }
       return bytes
+    }
+
+    private func capturePinned25G83Sources(
+      _ sources: [LiveCapturedFileSource],
+      writer: inout StagingBundleWriter
+    ) throws -> [FirmwareCapturedFile] {
+      var captured: [FirmwareCapturedFile] = []
+      for source in sources.sorted(by: { $0.relativePath < $1.relativePath }) {
+        if source.isSymlink {
+          throw PrivilegedFirmwareAcquisitionError.symlinkInputRejected(source.relativePath)
+        }
+        guard source.isRegularFile else {
+          throw PrivilegedFirmwareAcquisitionError.nonRegularInputRejected(source.relativePath)
+        }
+        let cleaned = try sanitizeSourceRelativePath(source.relativePath)
+        let bundleRelPath = "ipsw_inputs/radio_25g83/\(cleaned)"
+        if FirmwareAcquisitionManifest.isForbiddenKeyPath(bundleRelPath) {
+          throw PrivilegedFirmwareAcquisitionError.forbiddenKeyRequested(source.relativePath)
+        }
+        guard FirmwareAcquisitionManifest.isAllowlistedPinned25G83RelativePath(bundleRelPath) else {
+          throw PrivilegedFirmwareAcquisitionError.disallowedSourceFile(
+            section: "ipsw_inputs.pinned_radio_25g83_files",
+            path: source.relativePath
+          )
+        }
+        guard let pin = pinned25G83RadioPins[cleaned] else {
+          throw PrivilegedFirmwareAcquisitionError.unpinned25G83RadioFile(
+            path: bundleRelPath,
+            detail: "not in pinned Apple 25G83 radio inventory"
+          )
+        }
+        guard UInt64(source.data.count) == pin.sizeBytes else {
+          throw PrivilegedFirmwareAcquisitionError.unpinned25G83RadioFile(
+            path: bundleRelPath,
+            detail: "size \(source.data.count) does not match pinned 25G83 size \(pin.sizeBytes)"
+          )
+        }
+        let digest = SHA256.hash(data: source.data).map { String(format: "%02x", $0) }.joined()
+        guard digest == pin.sha256 else {
+          throw PrivilegedFirmwareAcquisitionError.unpinned25G83RadioFile(
+            path: bundleRelPath,
+            detail: "sha256 does not match pinned 25G83 digest"
+          )
+        }
+        let record = try writer.writeFile(
+          relativePath: bundleRelPath,
+          data: source.data,
+          category: .ipswInput
+        )
+        captured.append(record)
+      }
+      return captured
     }
 
     private func captureSources(
@@ -899,7 +1124,7 @@
       guard size > 0 else {
         throw PrivilegedFirmwareAcquisitionError.emptyInput(relativePath)
       }
-      let lower = relativePath.lowercased()
+      let lower = relativePath.lowercased().decomposedStringWithCanonicalMapping
       guard seenLowercasePaths.insert(lower).inserted else {
         throw PrivilegedFirmwareAcquisitionError.duplicatePath(relativePath)
       }
@@ -972,7 +1197,10 @@
         throw PrivilegedFirmwareAcquisitionError.stagingWriteFailed(path: ".", errno: errno)
       }
       for comp in components {
-        if mkdirat(currentFD, comp, 0o700) != 0 && errno != EEXIST {
+        var createdDir = false
+        if mkdirat(currentFD, comp, 0o700) == 0 {
+          createdDir = true
+        } else if errno != EEXIST {
           let err = errno
           Darwin.close(currentFD)
           throw PrivilegedFirmwareAcquisitionError.stagingWriteFailed(path: comp, errno: err)
@@ -997,6 +1225,15 @@
           Darwin.close(nextFD)
           Darwin.close(currentFD)
           throw PrivilegedFirmwareAcquisitionError.stagingWriteFailed(path: comp, errno: err)
+        }
+        // B8(a): fsync every newly created intermediate directory and its parent.
+        if createdDir {
+          if fsync(nextFD) != 0 || fsync(currentFD) != 0 {
+            let err = errno
+            Darwin.close(nextFD)
+            Darwin.close(currentFD)
+            throw PrivilegedFirmwareAcquisitionError.stagingWriteFailed(path: comp, errno: err)
+          }
         }
         Darwin.close(currentFD)
         currentFD = nextFD

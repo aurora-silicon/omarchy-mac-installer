@@ -78,13 +78,33 @@
 
     private func makeSyntheticKernelcache(asmediaPayload: Data? = nil) -> Data {
       let payload = asmediaPayload ?? Data(repeating: 0xAB, count: 0x18000)
-      var data = Data("KERNEL_PREFIX".utf8)
-      data.append(Data("2214A_RCFG".utf8))
-      data.append(Data(repeating: 0, count: 0x2F - 10))
+      var raw = Data("KERNEL_PREFIX".utf8)
+      raw.append(Data("2214A_RCFG".utf8))
+      raw.append(Data(repeating: 0, count: 0x2F - 10))
       var sizeLE = UInt32(payload.count).littleEndian
-      withUnsafeBytes(of: &sizeLE) { data.append(contentsOf: $0) }
-      data.append(payload)
-      return data
+      withUnsafeBytes(of: &sizeLE) { raw.append(contentsOf: $0) }
+      raw.append(payload)
+      return makeIM4P(name: "krnl", payload: raw)
+    }
+
+    private func makeIM4P(name: String, payload: Data, desc: String = "synthetic") -> Data {
+      der(
+        0x30,
+        der(0x16, Data("IM4P".utf8))
+          + der(0x16, Data(name.utf8))
+          + der(0x16, Data(desc.utf8))
+          + der(0x04, payload)
+      )
+    }
+
+    private func makeTrackpadMTFWIM4P(deviceKey: String) -> Data {
+      let xml =
+        "<dict><key>\(deviceKey)</key><array>"
+        + "<dict><key>Type</key><string>Config</string>"
+        + "<key>Config</key><dict><key>Interface Config</key><array>"
+        + "<dict><key>bInterfaceNumber</key><integer>0</integer></dict>"
+        + "</array></dict></dict></array></dict>"
+      return makeIM4P(name: "mtfw", payload: Data(xml.utf8))
     }
 
     private func makeLSCIBlob() -> Data {
@@ -383,8 +403,8 @@
 
         SetFile = namedtuple("SetFile", "sensor magic name size")
         ISP_SETFILES = (
-            SetFile(0x558, 0x19210101, "1921_01XX", 0x100),
-            SetFile(0x558, 0x19220201, "1922_02XX", 0x100),
+            SetFile(0x558, 0x19210106, "1921_01XX", 0xAD40),
+            SetFile(0x558, 0x19220201, "1922_02XX", 0xAD40),
         )
 
         class ISPFWCollection:
@@ -403,11 +423,21 @@
       let mtPy = """
         from pathlib import Path
         import plistlib
+        import omarchy_mesa
         from .core import FWFile
 
         DEVICE_KIND_TRACKPAD = "trackpad"
         DEVICE_KIND_TOUCHBAR = "touchbar"
         DEVICE_KIND_UNKNOWN = "unknown"
+
+        def _extract_im4p(data):
+            tag, start, end = omarchy_mesa._tlv(data, 0)
+            assert tag == 0x30 and end == len(data)
+            parts = list(omarchy_mesa._children(data, start, end))
+            assert len(parts) == 4 and omarchy_mesa._ia5(data, parts[0]) == b"IM4P"
+            name = omarchy_mesa._ia5(data, parts[1]).decode("ascii")
+            assert parts[3][0] == 0x04
+            return name, bytes(data[parts[3][1]:parts[3][2]])
 
         def device_key_to_kind(key):
             if key.startswith("C1FD"):
@@ -428,11 +458,14 @@
                     mtfw = machine / "Multitouch.im4p"
                     if not mtfw.is_file():
                         continue
-                    plist = plistlib.loads(mtfw.read_bytes())
-                    for key, val in sorted(plist.items()):
+                    im4p_name, xml_bytes = _extract_im4p(mtfw.read_bytes())
+                    assert im4p_name == "mtfw"
+                    wrapped = b'<plist version="1.0">' + xml_bytes.rstrip(b"\\x00") + b"</plist>"
+                    plist = plistlib.loads(wrapped)
+                    for key in sorted(plist):
                         if device_key_to_kind(key) == DEVICE_KIND_TRACKPAD:
                             name = f"apple/tpmtfw-{machine.name}.bin"
-                            self.fwfiles.append((name, FWFile(name, bytes(val))))
+                            self.fwfiles.append((name, FWFile(name, b"HIDF" + key.encode("ascii"))))
             def files(self):
                 return self.fwfiles
         """
@@ -445,13 +478,26 @@
       let kernelPy = """
         from pathlib import Path
         import struct
+        import omarchy_mesa
         from .core import FWFile
+
+        def _extract_im4p(data):
+            tag, start, end = omarchy_mesa._tlv(data, 0)
+            assert tag == 0x30 and end == len(data)
+            parts = list(omarchy_mesa._children(data, start, end))
+            assert len(parts) == 4 and omarchy_mesa._ia5(data, parts[0]) == b"IM4P"
+            name = omarchy_mesa._ia5(data, parts[1]).decode("ascii")
+            assert parts[3][0] == 0x04
+            return name, bytes(data[parts[3][1]:parts[3][2]])
 
         class KernelFWCollection:
             def __init__(self, source_path):
-                raw = Path(source_path).read_bytes()
+                im4p_name, raw = _extract_im4p(Path(source_path).read_bytes())
+                assert im4p_name == "krnl"
                 off = raw.index(b"2214A_RCFG")
                 size = struct.unpack("<I", raw[off + 0x2F : off + 0x33])[0]
+                if size != 0x18000:
+                    raise ValueError(f"Unexpected ASMedia size {size:#x}")
                 blob = raw[off + 0x33 : off + 0x33 + size]
                 self.fwfiles = [("asmedia/asm2214a-apple.bin", FWFile("asmedia/asm2214a-apple.bin", blob))]
             def files(self):
@@ -485,6 +531,7 @@
 
     private final class MockLiveFirmwareReader: LiveFirmwareInputReading, @unchecked Sendable {
       var iscImage: Data?
+      var readISCCallCount = 0
       var factoryEntries: [LiveFactoryEntryDescriptor] = []
       var factoryBlobs: [String: Data] = [:]
       var readFactoryNames: [String] = []
@@ -495,7 +542,8 @@
       var errorOnRecovery: Error?
 
       func readISCPartitionImage(maxBytes: UInt64) throws -> Data? {
-        iscImage
+        readISCCallCount += 1
+        return iscImage
       }
 
       func listFactoryDataEntries() throws -> [LiveFactoryEntryDescriptor] {
@@ -586,6 +634,16 @@
       XCTAssertFalse(reader.readFactoryNames.contains("sep-secret"))
       XCTAssertFalse(reader.readFactoryNames.contains("private_key.der"))
       XCTAssertFalse(reader.readFactoryNames.contains("appv-0000"))
+      // Collector carved ONLY the single FSC2 DER record out of the ISC image (NEVER staged raw ISC!).
+      XCTAssertEqual(reader.readISCCallCount, 1)
+      XCTAssertEqual(
+        bundle.manifest.iscFactory.mesaCalibrationRecord?.relativePath,
+        "isc_factory/mesa_calibration.der"
+      )
+      XCTAssertEqual(
+        bundle.manifest.iscFactory.mesaCalibrationRecord?.sha256,
+        sha256Hex(makeSyntheticFSC2IMG4())
+      )
       XCTAssertEqual(
         bundle.manifest.iscFactory.sealRecord?.relativePath, "isc_factory/factory/seal-0000")
       XCTAssertEqual(bundle.manifest.iscFactory.trustObject?.sha256, sha256Hex(trust))
@@ -595,6 +653,23 @@
       let revalidated = try FirmwareAcquisitionManifest.validateBundle(
         at: bundle.bundleDirectoryURL)
       XCTAssertEqual(revalidated, bundle)
+
+      // When arm-io lacks spi2 on j700ap, collector MUST NOT read Apple_APFS_ISC at all (B1)!
+      let noSPI2Reader = MockLiveFirmwareReader()
+      noSPI2Reader.iscImage = Data(repeating: 0, count: 128) + makeSyntheticFSC2IMG4()
+      noSPI2Reader.ioregSnapshots[.armIOSPI2] = try makePlist([
+        [
+          "IORegistryEntryName": "arm-io",
+          "IORegistryEntryChildren": [["IORegistryEntryName": "spi3@7510C000"]],
+        ]
+      ])
+      let noSPI2Bundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: request,
+        reader: noSPI2Reader,
+        stagingParentDirectory: stagingParent
+      )
+      XCTAssertEqual(noSPI2Reader.readISCCallCount, 0)
+      XCTAssertNil(noSPI2Bundle.manifest.iscFactory.mesaCalibrationRecord)
     }
 
     func testAcquisitionRejectsForbiddenKeysSymlinksNonReadOnlyWiFiAndCleansUpOnError() throws {
@@ -812,7 +887,7 @@
         cameraDaemons: [
           LiveCapturedFileSource(
             relativePath: "usr/sbin/appleh13camerad",
-            data: makeISPBlob(magic: 0x1921_0101, size: 0x100, fill: 0x41)
+            data: makeISPBlob(magic: 0x1921_0106, size: 0xAD40, fill: 0x41)
           )
         ]
       )
@@ -820,7 +895,7 @@
         fudFirmwareFiles: [
           LiveCapturedFileSource(
             relativePath: "j314s/Multitouch.im4p",
-            data: try makePlist(["C1FD0,0": Data("trackpad-j314s".utf8)])
+            data: makeTrackpadMTFWIM4P(deviceKey: "C1FD0,0")
           )
         ],
         kernelcache: LiveCapturedFileSource(
@@ -930,8 +1005,8 @@
         cameraDaemons: [
           LiveCapturedFileSource(
             relativePath: "usr/libexec/appleh16camerad",
-            data: makeISPBlob(magic: 0x1921_0101, size: 0x100, fill: 0x21)
-              + makeISPBlob(magic: 0x1922_0201, size: 0x100, fill: 0x22)
+            data: makeISPBlob(magic: 0x1921_0106, size: 0xAD40, fill: 0x21)
+              + makeISPBlob(magic: 0x1922_0201, size: 0xAD40, fill: 0x22)
               + makeISPBlob(magic: 0x1925_0306, size: 0xCBC0, fill: 0x25)
           )
         ]
@@ -940,7 +1015,7 @@
         fudFirmwareFiles: [
           LiveCapturedFileSource(
             relativePath: "j700/Multitouch.im4p",
-            data: try makePlist(["C1FE0,0": Data("neo-trackpad".utf8)])
+            data: makeTrackpadMTFWIM4P(deviceKey: "C1FE0,0")
           )
         ]
       )
@@ -1222,19 +1297,63 @@
           LiveCapturedFileSource(
             relativePath: "usr/libexec/appleh16camerad",
             data: makeISPBlob(magic: 0x2224_0106, size: 0x6FF4, fill: 0x55)
+              + makeISPBlob(magic: 0x2226_0201, size: 0x6FF4, fill: 0x66)
           )
         ]
       )
+      reader.systemWiFi = LiveInstalledSystemWiFiTree(
+        sourceVolumeReadOnly: true,
+        files: [
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/aruba.trx", data: Data("c2-trx".utf8)),
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/aruba.clmb", data: Data("c2-clmb".utf8)),
+          LiveCapturedFileSource(
+            relativePath: "C-4388__s-C2/P-aruba_M-SPPR.txt", data: Data("nvram=1\n".utf8)),
+        ]
+      )
+      reader.ioregSnapshots[.wlan] = try makePlist([
+        [
+          "IORegistryEntryName": "wlan",
+          "compatible": Data("wlan-pcie,bcm4388\0".utf8),
+          "vendor-id": Data([0xE4, 0x14, 0x00, 0x00]),
+          "module-instance": Data("aruba\0".utf8),
+        ]
+      ])
+      reader.ipswInputs = LiveIPSWInputTree(
+        fudFirmwareFiles: [
+          LiveCapturedFileSource(
+            relativePath: "j715/Multitouch.im4p",
+            data: makeTrackpadMTFWIM4P(deviceKey: "C1FD0,0")
+          )
+        ],
+        kernelcache: LiveCapturedFileSource(
+          relativePath: "kernelcache.release.mac16g",
+          data: makeSyntheticKernelcache(asmediaPayload: Data(repeating: 0x5A, count: 0x18000))
+        )
+      )
+      reader.ioregSnapshots[.als] = try makePlist([
+        [
+          "IORegistryEntryName": "als",
+          "IORegistryEntryChildren": [
+            [
+              "IORegistryEntryChildren": [
+                ["IORegistryEntryChildren": [["CalibrationData": Data("REAL_28_ALS".utf8)]]]
+              ]
+            ]
+          ],
+        ]
+      ])
       let host = FirmwareHostMetadata(
         deviceClass: "j715ap",
         deviceIdentifier: "apple,j715",
         chipID: "0x8132",
         macOSVersion: "26.6.2",
         sfrVersion: "26.6.83.0.0,0",
-        requiredPeripherals: [.bluetooth, .camera]
+        requiredPeripherals: [.wifi, .bluetooth, .camera, .multitouch, .asmedia, .als]
       )
       let bundle = try PrivilegedFirmwareAcquisition().acquire(
-        request: FirmwareAcquisitionRequest(host: host, collectInstalledSystemWiFi: false),
+        request: FirmwareAcquisitionRequest.standard(for: host),
         reader: reader,
         stagingParentDirectory: stagingParent
       )
@@ -1251,7 +1370,83 @@
         parsed.paritySnapshot.manifestEntries["brcm/brcmbt4388c2-apple,aruba-u.ptb"],
         .link(target: "brcm/brcmbt4388c2-apple,aruba-u.bin")
       )
+      XCTAssertNotNil(
+        parsed.paritySnapshot.manifestEntries["brcm/brcmfmac4388c2-pcie.apple,aruba.bin"])
       XCTAssertNotNil(parsed.paritySnapshot.manifestEntries["apple/isp_2224_01XX.dat"])
+      XCTAssertNotNil(parsed.paritySnapshot.manifestEntries["apple/isp_2226_02XX.dat"])
+      XCTAssertNotNil(parsed.paritySnapshot.manifestEntries["apple/tpmtfw-j715.bin"])
+      XCTAssertNotNil(parsed.paritySnapshot.manifestEntries["apple/aop-als-cal.bin"])
+      XCTAssertNotNil(parsed.optionalASMediaBinary)
+
+      // Also exercise MacBook Neo (j700ap) through real locked .28 asahi_firmware:
+      // carved Mesa FSC2 + seal/trustobject + 3 ISP sensors + C1FE trackpad + LSCI ALS.
+      let neoReader = MockLiveFirmwareReader()
+      let seal = makeSyntheticSeal()
+      let trust = Data("synthetic-trust-28".utf8)
+      let trustName = "trustobject-\(sha256Hex(trust))"
+      neoReader.iscImage = Data(repeating: 0, count: 256) + makeSyntheticFSC2IMG4()
+      neoReader.factoryEntries = [
+        LiveFactoryEntryDescriptor(name: "MSRk-0000", sizeBytes: 32),
+        LiveFactoryEntryDescriptor(name: "seal-0000", sizeBytes: UInt64(seal.count)),
+        LiveFactoryEntryDescriptor(name: trustName, sizeBytes: UInt64(trust.count)),
+        LiveFactoryEntryDescriptor(name: "trustobject-current", sizeBytes: UInt64(trust.count)),
+      ]
+      neoReader.factoryBlobs = [
+        "MSRk-0000": Data("MUST_NOT_TOUCH".utf8),
+        "seal-0000": seal,
+        trustName: trust,
+        "trustobject-current": trust,
+      ]
+      neoReader.recoveryInputs = LiveRecoveryInputTree(
+        cameraDaemons: [
+          LiveCapturedFileSource(
+            relativePath: "usr/libexec/appleh16camerad",
+            data: makeISPBlob(magic: 0x1921_0106, size: 0xAD40, fill: 0x21)
+              + makeISPBlob(magic: 0x1922_0201, size: 0xAD40, fill: 0x22)
+              + makeISPBlob(magic: 0x1925_0306, size: 0xCBC0, fill: 0x25)
+          )
+        ]
+      )
+      neoReader.ipswInputs = LiveIPSWInputTree(
+        fudFirmwareFiles: [
+          LiveCapturedFileSource(
+            relativePath: "j700/Multitouch.im4p",
+            data: makeTrackpadMTFWIM4P(deviceKey: "C1FE0,0")
+          )
+        ]
+      )
+      neoReader.ioregSnapshots[.exbrightLSCI] = try makePlist([
+        ["IORegistryEntryName": "exbright", "LSCI": makeLSCIBlob()]
+      ])
+      neoReader.ioregSnapshots[.armIOSPI2] = try makePlist([
+        [
+          "IORegistryEntryName": "arm-io",
+          "IORegistryEntryChildren": [["IORegistryEntryName": "spi2@385108000"]],
+        ]
+      ])
+      let neoHost = FirmwareHostMetadata(
+        deviceClass: "j700ap",
+        deviceIdentifier: "apple,j700",
+        chipID: "0x8140",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [.camera, .multitouch, .als, .touchID],
+        optionalPeripherals: [.radio]
+      )
+      let neoBundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: neoHost),
+        reader: neoReader,
+        stagingParentDirectory: stagingParent
+      )
+      let neoOut = try makePrivateDir("real-28-neo-out")
+      let neoParsed = try adapter.parse(bundle: neoBundle, outputDirectory: neoOut)
+      XCTAssertEqual(neoParsed.deviceClass, "j700ap")
+      XCTAssertNotNil(neoParsed.paritySnapshot.manifestEntries["apple/tpmtfw-j700.bin"])
+      XCTAssertNotNil(neoParsed.paritySnapshot.manifestEntries["apple/j700-aop-als-cal.bin"])
+      XCTAssertNotNil(neoParsed.paritySnapshot.manifestEntries["apple/isp_1925_03XX.dat"])
+      XCTAssertNotNil(neoParsed.paritySnapshot.manifestEntries["apple/mesacal-j700.bin"])
+      XCTAssertNil(neoParsed.paritySnapshot.manifestEntries["apple/msrk-j700.bin"])
+      XCTAssertEqual(neoParsed.warnings.map(\.code), ["neo_radio_optional_unavailable"])
     }
 
     func testAdapterAScrubbedEnvironmentTimeoutBundleContinuityAndDisjointChecks() throws {
@@ -1428,6 +1623,560 @@
           return XCTFail("expected gzipDecompressionLimitExceeded, got \(error)")
         }
       }
+    }
+
+    // MARK: - 3. Round 2 Hardening Tests (B1-B9 & N1-N5)
+
+    func testRound2Pinned25G83RawISCRootKeyExplicitNullAndExplicitFactoryNames() throws {
+      let stagingParent = try makePrivateDir("r2-acq")
+      let hostNeo = FirmwareHostMetadata(
+        deviceClass: "j700ap",
+        deviceIdentifier: "apple,j700",
+        chipID: "0x8140",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0",
+        requiredPeripherals: [],
+        optionalPeripherals: [.radio, .touchID]
+      )
+
+      // 1. Fake/unpinned Apple 25G83 radio file rejected by default (B4).
+      let fakeRadioReader = MockLiveFirmwareReader()
+      fakeRadioReader.ipswInputs = LiveIPSWInputTree(
+        pinnedRadio25G83Files: [
+          LiveCapturedFileSource(
+            relativePath: "sunrise/IZUBA_W7932_2.bin",
+            data: Data("FAKE_RADIO_NOT_PINNED".utf8)
+          )
+        ]
+      )
+      XCTAssertThrowsError(
+        try PrivilegedFirmwareAcquisition().acquire(
+          request: FirmwareAcquisitionRequest.standard(for: hostNeo),
+          reader: fakeRadioReader,
+          stagingParentDirectory: stagingParent
+        )
+      ) { error in
+        guard case .unpinned25G83RadioFile = error as? PrivilegedFirmwareAcquisitionError else {
+          return XCTFail("expected unpinned25G83RadioFile, got \(error)")
+        }
+      }
+
+      // Even if a test constructs a bundle with a custom Swift pin override,
+      // the production Python CLI worker still enforces AUTHORITATIVE_25G83_RADIO_PINS (B4).
+      let fakeData = Data("FAKE_RADIO_NOT_PINNED".utf8)
+      let syntheticPins: [String: PinnedRadio25G83Pin] = [
+        "sunrise/IZUBA_W7932_2.bin": PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_W7932_2.bin",
+          sizeBytes: UInt64(fakeData.count),
+          sha256: sha256Hex(fakeData)
+        )
+      ]
+      let syntheticBundle = try PrivilegedFirmwareAcquisition(pinned25G83RadioPins: syntheticPins)
+        .acquire(
+          request: FirmwareAcquisitionRequest.standard(for: hostNeo),
+          reader: fakeRadioReader,
+          stagingParentDirectory: stagingParent
+        )
+      // Default validator rejects synthetic pins:
+      XCTAssertThrowsError(
+        try FirmwareAcquisitionManifest.validateBundle(at: syntheticBundle.bundleDirectoryURL)
+      ) { error in
+        guard case .unpinned25G83RadioFile = error as? FirmwareAcquisitionManifestError else {
+          return XCTFail("expected unpinned25G83RadioFile, got \(error)")
+        }
+      }
+      // Production Python CLI rejects it too even when Swift adapter uses synthetic pins:
+      let overlaySrc = repoRootURL().appendingPathComponent("Engine/overlay/src", isDirectory: true)
+      let cliOut = try makePrivateDir("r2-25g83-cli-out")
+      let adapterWithTestPins = PythonOfflineFirmwareParserAdapter(
+        pythonExecutableURL: findPython3URL(),
+        workerModuleSearchPaths: [overlaySrc],
+        timeout: 20,
+        pinned25G83RadioPins: syntheticPins
+      )
+      XCTAssertThrowsError(
+        try adapterWithTestPins.parse(bundle: syntheticBundle, outputDirectory: cliOut)
+      ) { error in
+        guard case .workerFailed(let code, _, let status) = error as? OfflineFirmwareParserError
+        else {
+          return XCTFail("expected workerFailed invalid_bundle, got \(error)")
+        }
+        XCTAssertEqual(code, "invalid_bundle")
+        XCTAssertEqual(status, 2)
+      }
+
+      // 2. Optional Neo touch-id bad/empty ISC calibration does NOT abort acquisition (B7f).
+      let optBadISCReader = MockLiveFirmwareReader()
+      optBadISCReader.iscImage = Data("NOT_A_MESA_CALIBRATION".utf8)
+      optBadISCReader.ioregSnapshots[.armIOSPI2] = try makePlist([
+        [
+          "IORegistryEntryName": "arm-io",
+          "IORegistryEntryChildren": [["IORegistryEntryName": "spi2@385108000"]],
+        ]
+      ])
+      let optBundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest.standard(for: hostNeo),
+        reader: optBadISCReader,
+        stagingParentDirectory: stagingParent
+      )
+      XCTAssertNil(optBundle.manifest.iscFactory.mesaCalibrationRecord)
+
+      // 3. Explicit JSON `null` rejected in acquisition-manifest.json (N2).
+      let manifestURL = optBundle.bundleDirectoryURL.appendingPathComponent(
+        FirmwareAcquisitionManifest.manifestFileName
+      )
+      var rawJSON = try String(contentsOf: manifestURL, encoding: .utf8)
+      rawJSON = rawJSON.replacingOccurrences(
+        of: "\"ioreg_snapshots\" : {",
+        with: "\"ioreg_snapshots\" : { \"chosen_plist\": null,"
+      )
+      try Data(rawJSON.utf8).write(to: manifestURL)
+      _ = chmod(manifestURL.path, 0o600)
+      XCTAssertThrowsError(
+        try FirmwareAcquisitionManifest.validateBundle(at: optBundle.bundleDirectoryURL)
+      ) { error in
+        guard case .invalidManifestJSON = error as? FirmwareAcquisitionManifestError else {
+          return XCTFail("expected invalidManifestJSON on explicit null, got \(error)")
+        }
+      }
+
+      // 4. Raw whole-partition dump stuffed into mesa_calibration.der rejected by validateBundle (B1).
+      let badMesaDir = try makePrivateDir("r2-bad-mesa-bundle")
+      let iscDir = badMesaDir.appendingPathComponent("isc_factory", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: iscDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+      )
+      _ = chmod(iscDir.path, 0o700)
+      let rawPadded =
+        Data(repeating: 0, count: 64) + makeSyntheticFSC2IMG4() + Data(repeating: 0, count: 64)
+      let calURL = iscDir.appendingPathComponent("mesa_calibration.der")
+      try rawPadded.write(to: calURL)
+      _ = chmod(calURL.path, 0o600)
+      let badManifest = FirmwareAcquisitionManifest(
+        host: hostNeo,
+        iscFactory: ISCFactoryCaptureSection(
+          mesaCalibrationRecord: FirmwareCapturedFile(
+            relativePath: "isc_factory/mesa_calibration.der",
+            sizeBytes: UInt64(rawPadded.count),
+            sha256: sha256Hex(rawPadded),
+            category: .iscFactory
+          )
+        )
+      )
+      let encoded = try JSONEncoder().encode(badManifest)
+      let badManifestURL = badMesaDir.appendingPathComponent(
+        FirmwareAcquisitionManifest.manifestFileName
+      )
+      try encoded.write(to: badManifestURL)
+      _ = chmod(badManifestURL.path, 0o600)
+      XCTAssertThrowsError(try FirmwareAcquisitionManifest.validateBundle(at: badMesaDir)) {
+        error in
+        guard case .invalidMesaCalibrationRecord = error as? FirmwareAcquisitionManifestError else {
+          return XCTFail("expected invalidMesaCalibrationRecord, got \(error)")
+        }
+      }
+
+      // 5. explicitFactoryRecordNames wired & missing record throws (N1).
+      let expReader = MockLiveFirmwareReader()
+      expReader.factoryEntries = [
+        LiveFactoryEntryDescriptor(name: "HmCA0001", sizeBytes: 4)
+      ]
+      expReader.factoryBlobs = ["HmCA0001": Data("HMCA".utf8)]
+      let hostNonNeo = FirmwareHostMetadata(
+        deviceClass: "j314sap",
+        deviceIdentifier: "apple,j314s",
+        chipID: "0x6000",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0"
+      )
+      XCTAssertThrowsError(
+        try PrivilegedFirmwareAcquisition().acquire(
+          request: FirmwareAcquisitionRequest(
+            host: hostNonNeo,
+            collectInstalledSystemWiFi: false,
+            explicitFactoryRecordNames: ["HmCA9999"]
+          ),
+          reader: expReader,
+          stagingParentDirectory: stagingParent
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? PrivilegedFirmwareAcquisitionError,
+          .missingExplicitFactoryRecord("HmCA9999")
+        )
+      }
+
+      // 6. APFS case-alias overlap check (B2).
+      XCTAssertTrue(
+        FirmwareBundlePOSIX.pathsOverlap(
+          tempRoot.appendingPathComponent("Bundle"),
+          tempRoot.appendingPathComponent("bundle")
+        )
+      )
+      XCTAssertTrue(
+        FirmwareBundlePOSIX.pathsOverlap(
+          tempRoot.appendingPathComponent("Output/sub"),
+          tempRoot.appendingPathComponent("output")
+        )
+      )
+    }
+
+    func testRound2ArchiveContractHardeningCPIODataPositionOverflowAndTarDirectories() throws {
+      // Helper to build raw SVR4 newc CPIO bytes.
+      func buildCPIO(_ records: [(String, UInt32, UInt32, UInt32, Data)]) -> Data {
+        var out = Data()
+        for (name, mode, ino, nlink, payload) in records {
+          let pad = (4 - (out.count & 3)) & 3
+          out.append(Data(repeating: 0, count: pad))
+          let hdr = String(
+            format: "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x",
+            ino, mode, 0, 0, nlink, 0, UInt32(payload.count), 0, 0, 0, 0, name.utf8.count + 1, 0
+          )
+          out.append(Data(hdr.utf8))
+          out.append(Data(name.utf8))
+          out.append(0)
+          let pad2 = (4 - (out.count & 3)) & 3
+          out.append(Data(repeating: 0, count: pad2))
+          out.append(payload)
+        }
+        let pad = (4 - (out.count & 3)) & 3
+        out.append(Data(repeating: 0, count: pad))
+        let hdr = String(
+          format: "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x",
+          999, 0o100644, 0, 0, 1, 0, 0, 0, 0, 0, 0, "TRAILER!!!".utf8.count + 1, 0
+        )
+        out.append(Data(hdr.utf8))
+        out.append(Data("TRAILER!!!\0".utf8))
+        let pad2 = (4 - (out.count & 3)) & 3
+        out.append(Data(repeating: 0, count: pad2))
+        return out
+      }
+
+      // 1. Standard SVR4 newc (data on LAST hardlink) accepted & canonicalized identically (B5).
+      let payload = Data("HARDLINK_PAYLOAD".utf8)
+      let sha = sha256Hex(payload)
+      let cpioFirst = buildCPIO([
+        ("vendorfw", 0o040755, 1, 1, Data()),
+        ("vendorfw/a.bin", 0o100644, 2, 2, payload),
+        ("vendorfw/b.bin", 0o100644, 2, 2, Data()),
+        ("vendorfw/.vendorfw.manifest", 0o100644, 3, 1, Data("FILE a.bin SHA256 \(sha)\n".utf8)),
+      ])
+      let cpioLast = buildCPIO([
+        ("vendorfw", 0o040755, 1, 1, Data()),
+        ("vendorfw/a.bin", 0o100644, 2, 2, Data()),
+        ("vendorfw/b.bin", 0o100644, 2, 2, payload),
+        ("vendorfw/.vendorfw.manifest", 0o100644, 3, 1, Data("FILE a.bin SHA256 \(sha)\n".utf8)),
+      ])
+      let (parsedFirst, _) = try FirmwareOutputContractVerifier.parseAndValidateCPIO(cpioFirst)
+      let (parsedLast, _) = try FirmwareOutputContractVerifier.parseAndValidateCPIO(cpioLast)
+      XCTAssertEqual(parsedFirst, parsedLast)
+      XCTAssertEqual(parsedLast["vendorfw/a.bin"]?.sha256, sha)
+      XCTAssertEqual(parsedLast["vendorfw/b.bin"]?.sha256, sha)
+
+      // 2. Two data-bearing links on same inode rejected (B5).
+      let cpioTwoData = buildCPIO([
+        ("vendorfw", 0o040755, 1, 1, Data()),
+        ("vendorfw/a.bin", 0o100644, 2, 2, payload),
+        ("vendorfw/b.bin", 0o100644, 2, 2, payload),
+      ])
+      XCTAssertThrowsError(try FirmwareOutputContractVerifier.parseAndValidateCPIO(cpioTwoData)) {
+        error in
+        guard case .cpioHardlinkInvariantViolation = error as? FirmwareOutputContractError else {
+          return XCTFail("expected cpioHardlinkInvariantViolation, got \(error)")
+        }
+      }
+
+      // 3. Mismatched permission modes on same inode rejected (B6d).
+      let cpioModeMismatch = buildCPIO([
+        ("vendorfw", 0o040755, 1, 1, Data()),
+        ("vendorfw/a.bin", 0o100644, 2, 2, payload),
+        ("vendorfw/b.bin", 0o100755, 2, 2, Data()),
+      ])
+      XCTAssertThrowsError(
+        try FirmwareOutputContractVerifier.parseAndValidateCPIO(cpioModeMismatch)
+      ) { error in
+        guard case .cpioHardlinkInvariantViolation = error as? FirmwareOutputContractError else {
+          return XCTFail("expected cpioHardlinkInvariantViolation, got \(error)")
+        }
+      }
+
+      // 4. CPIO directory outside vendorfw/ & missing parent dir rejected (B6b).
+      let cpioDirOutside = buildCPIO([
+        ("etc", 0o040755, 1, 1, Data()),
+        ("vendorfw", 0o040755, 2, 1, Data()),
+      ])
+      XCTAssertThrowsError(try FirmwareOutputContractVerifier.parseAndValidateCPIO(cpioDirOutside))
+      let cpioMissingParent = buildCPIO([
+        ("vendorfw", 0o040755, 1, 1, Data()),
+        ("vendorfw/sub/a.bin", 0o100644, 2, 1, payload),
+      ])
+      XCTAssertThrowsError(
+        try FirmwareOutputContractVerifier.parseAndValidateCPIO(cpioMissingParent)
+      )
+
+      // 5. Overflow-inducing TAR base-256 size & huge CPIO namesize fail cleanly without trap (B6f).
+      var bigTar = [UInt8](repeating: 0, count: 512)
+      for (i, b) in Array("brcm/a.bin".utf8).enumerated() { bigTar[i] = b }
+      for (i, b) in Array("0000644\0".utf8).enumerated() { bigTar[100 + i] = b }
+      // GNU base-256 UInt64.max (0x80 followed by 0x00,0x00,0x00,0xff..0xff)
+      bigTar[124] = 0x80
+      for i in 128..<136 { bigTar[i] = 0xFF }
+      bigTar[156] = 0x30
+      for i in 148..<156 { bigTar[i] = 0x20 }
+      let sum = bigTar.reduce(UInt64(0)) { $0 + UInt64($1) }
+      for (i, b) in Array(String(format: "%06o\0 ", sum).utf8).enumerated() { bigTar[148 + i] = b }
+      var bigTarData = Data(bigTar)
+      bigTarData.append(Data(repeating: 0, count: 1024))
+      XCTAssertThrowsError(
+        try FirmwareOutputContractVerifier.parseAndValidateTar(
+          bigTarData, label: "big.tar", requireRegularFiles: true
+        )
+      )
+
+      var hugeNameCPIO = Data(
+        "07070100000001000081a4000000000000000000000001000000000000000000000000000000000000000000000000ffffffff00000000"
+          .utf8
+      )
+      hugeNameCPIO.append(Data("a\0".utf8))
+      XCTAssertThrowsError(try FirmwareOutputContractVerifier.parseAndValidateCPIO(hugeNameCPIO))
+
+      // 6. TAR directory recorded in normalized entries & duplicate TAR directory rejected (B6a).
+      let dirTarScript = """
+        import io, sys, tarfile
+        mode = sys.argv[1]
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            d = tarfile.TarInfo("brcm")
+            d.type = tarfile.DIRTYPE
+            d.mode = 0o755
+            tf.addfile(d)
+            if mode == "dup":
+                tf.addfile(d)
+            f = tarfile.TarInfo("brcm/a.bin")
+            f.size = 1
+            tf.addfile(f, io.BytesIO(b"x"))
+        sys.stdout.buffer.write(buf.getvalue())
+        """
+      let singleDirTar = try BoundedProcessRunner.run(
+        executable: findPython3URL().path,
+        arguments: ["-B", "-s", "-c", dirTarScript, "single"],
+        timeout: 15
+      )
+      let parsedDirTar = try FirmwareOutputContractVerifier.parseAndValidateTar(
+        singleDirTar, label: "dir.tar", requireRegularFiles: true
+      )
+      XCTAssertEqual(parsedDirTar["brcm"]?.kind, .directory)
+
+      let dupDirTar = try BoundedProcessRunner.run(
+        executable: findPython3URL().path,
+        arguments: ["-B", "-s", "-c", dirTarScript, "dup"],
+        timeout: 15
+      )
+      XCTAssertThrowsError(
+        try FirmwareOutputContractVerifier.parseAndValidateTar(
+          dupDirTar, label: "dup.tar", requireRegularFiles: true
+        )
+      )
+    }
+
+    func testRound2SwiftSideRedactionAndWorkerSummaryCountCrossCheck() throws {
+      let stagingParent = try makePrivateDir("r2-redact-acq")
+      let reader = MockLiveFirmwareReader()
+      reader.recoveryInputs = LiveRecoveryInputTree(
+        bluetoothFiles: [
+          LiveCapturedFileSource(
+            relativePath: "bcm4387c2_PCIE_j314s_USI.bin",
+            data: Data("bt-payload".utf8)
+          )
+        ]
+      )
+      let host = FirmwareHostMetadata(
+        deviceClass: "j314sap",
+        deviceIdentifier: "apple,j314s",
+        chipID: "0x6000",
+        macOSVersion: "26.6.2",
+        sfrVersion: "26.6.83.0.0,0"
+      )
+      let bundle = try PrivilegedFirmwareAcquisition().acquire(
+        request: FirmwareAcquisitionRequest(host: host, collectInstalledSystemWiFi: false),
+        reader: reader,
+        stagingParentDirectory: stagingParent
+      )
+
+      // 1. Mock worker leaking secrets in stderr (no result JSON) -> redacted by Swift (B9).
+      let leakStderrDir = try makePrivateDir("r2-leak-stderr")
+      let leakStderrWorker = """
+        import sys
+        sys.stderr.write("\\x1b[31mAuthorization: Bearer TopSecretBearer99 https://alice:Hunter2Pass@example.com/p?token=SecretQuery88\\x1b[0m\\n")
+        sys.exit(3)
+        """
+      try leakStderrWorker.write(
+        to: leakStderrDir.appendingPathComponent("omarchy_offline_firmware_worker.py"),
+        atomically: true,
+        encoding: .utf8
+      )
+      let leakAdapter1 = PythonOfflineFirmwareParserAdapter(
+        pythonExecutableURL: findPython3URL(),
+        workerModuleSearchPaths: [leakStderrDir],
+        timeout: 10
+      )
+      XCTAssertThrowsError(
+        try leakAdapter1.parse(bundle: bundle, outputDirectory: try makePrivateDir("r2-leak-out1"))
+      ) { error in
+        guard case .workerFailed(_, let msg, let status) = error as? OfflineFirmwareParserError
+        else {
+          return XCTFail("expected workerFailed, got \(error)")
+        }
+        XCTAssertEqual(status, 3)
+        XCTAssertFalse(msg.contains("TopSecretBearer99"), msg)
+        XCTAssertFalse(msg.contains("Hunter2Pass"), msg)
+        XCTAssertFalse(msg.contains("SecretQuery88"), msg)
+        XCTAssertFalse(msg.contains("\u{1B}"), msg)
+      }
+
+      // 2. Mock worker leaking secrets in error JSON -> redacted by Swift (B9).
+      let leakErrJSONDir = try makePrivateDir("r2-leak-errjson")
+      let leakErrJSONWorker = """
+        import argparse, json, os, sys
+        p = argparse.ArgumentParser()
+        p.add_argument("--bundle"); p.add_argument("--output"); p.add_argument("--result")
+        args = p.parse_args()
+        with open(args.result, "w", encoding="utf-8") as f:
+            json.dump({"schema_version": 1, "ok": False, "error": {"code": "err", "message": "password=RawSecretPassword77"}}, f)
+        os.chmod(args.result, 0o600)
+        sys.exit(1)
+        """
+      try leakErrJSONWorker.write(
+        to: leakErrJSONDir.appendingPathComponent("omarchy_offline_firmware_worker.py"),
+        atomically: true,
+        encoding: .utf8
+      )
+      let leakAdapter2 = PythonOfflineFirmwareParserAdapter(
+        pythonExecutableURL: findPython3URL(),
+        workerModuleSearchPaths: [leakErrJSONDir],
+        timeout: 10
+      )
+      XCTAssertThrowsError(
+        try leakAdapter2.parse(bundle: bundle, outputDirectory: try makePrivateDir("r2-leak-out2"))
+      ) { error in
+        guard case .workerFailed(_, let msg, _) = error as? OfflineFirmwareParserError else {
+          return XCTFail("expected workerFailed, got \(error)")
+        }
+        XCTAssertFalse(msg.contains("RawSecretPassword77"), msg)
+      }
+
+      // 3. Mock worker returning mismatched manifest_entry_count -> rejected with workerResultMismatch (N3),
+      // and secret in warning JSON -> redacted by Swift (B9).
+      let refPkgRoot = try writeMinimalReferenceAsahiFirmwarePackage(
+        at: try makePrivateDir("r2-n3-pkg")
+      )
+      let overlaySrc = repoRootURL().appendingPathComponent("Engine/overlay/src", isDirectory: true)
+      let wrapperDir = try makePrivateDir("r2-n3-wrapper")
+      let badCountWrapper = """
+        import importlib.util, json, os, sys
+        spec = importlib.util.spec_from_file_location("real_w", \(String(reflecting: overlaySrc.appendingPathComponent("omarchy_offline_firmware_worker.py").path)))
+        real_w = importlib.util.module_from_spec(spec)
+        sys.modules["real_w"] = real_w
+        spec.loader.exec_module(real_w)
+        rc = real_w.main(sys.argv[1:])
+        res_path = sys.argv[sys.argv.index("--result") + 1]
+        data = json.loads(open(res_path, encoding="utf-8").read())
+        data["manifest_entry_count"] = 9999
+        with open(res_path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.chmod(res_path, 0o600)
+        sys.exit(rc)
+        """
+      try badCountWrapper.write(
+        to: wrapperDir.appendingPathComponent("omarchy_offline_firmware_worker.py"),
+        atomically: true,
+        encoding: .utf8
+      )
+      let mismatchAdapter = PythonOfflineFirmwareParserAdapter(
+        pythonExecutableURL: findPython3URL(),
+        workerModuleSearchPaths: [wrapperDir, overlaySrc, refPkgRoot],
+        timeout: 20
+      )
+      XCTAssertThrowsError(
+        try mismatchAdapter.parse(
+          bundle: bundle, outputDirectory: try makePrivateDir("r2-n3-out")
+        )
+      ) { error in
+        guard case .workerResultMismatch = error as? OfflineFirmwareParserError else {
+          return XCTFail("expected workerResultMismatch, got \(error)")
+        }
+      }
+
+      // Also verify optional_asmedia_present mismatch rejected (N3).
+      let badAsmWrapperDir = try makePrivateDir("r2-n3-asm-wrapper")
+      let badAsmWrapper = """
+        import importlib.util, json, os, sys
+        spec = importlib.util.spec_from_file_location("real_w", \(String(reflecting: overlaySrc.appendingPathComponent("omarchy_offline_firmware_worker.py").path)))
+        real_w = importlib.util.module_from_spec(spec)
+        sys.modules["real_w"] = real_w
+        spec.loader.exec_module(real_w)
+        rc = real_w.main(sys.argv[1:])
+        res_path = sys.argv[sys.argv.index("--result") + 1]
+        data = json.loads(open(res_path, encoding="utf-8").read())
+        data["optional_asmedia_present"] = True
+        with open(res_path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.chmod(res_path, 0o600)
+        sys.exit(rc)
+        """
+      try badAsmWrapper.write(
+        to: badAsmWrapperDir.appendingPathComponent("omarchy_offline_firmware_worker.py"),
+        atomically: true,
+        encoding: .utf8
+      )
+      let asmMismatchAdapter = PythonOfflineFirmwareParserAdapter(
+        pythonExecutableURL: findPython3URL(),
+        workerModuleSearchPaths: [badAsmWrapperDir, overlaySrc, refPkgRoot],
+        timeout: 20
+      )
+      XCTAssertThrowsError(
+        try asmMismatchAdapter.parse(
+          bundle: bundle, outputDirectory: try makePrivateDir("r2-n3-asm-out")
+        )
+      ) { error in
+        guard case .workerResultMismatch = error as? OfflineFirmwareParserError else {
+          return XCTFail("expected workerResultMismatch, got \(error)")
+        }
+      }
+
+      // Verify warning sanitization on valid worker result (B9).
+      let warnWrapperDir = try makePrivateDir("r2-warn-wrapper")
+      let warnWrapper = """
+        import importlib.util, json, os, sys
+        spec = importlib.util.spec_from_file_location("real_w", \(String(reflecting: overlaySrc.appendingPathComponent("omarchy_offline_firmware_worker.py").path)))
+        real_w = importlib.util.module_from_spec(spec)
+        sys.modules["real_w"] = real_w
+        spec.loader.exec_module(real_w)
+        rc = real_w.main(sys.argv[1:])
+        res_path = sys.argv[sys.argv.index("--result") + 1]
+        data = json.loads(open(res_path, encoding="utf-8").read())
+        data["warnings"] = [{"code": "warn_test", "message": "token=WarnSecretToken42"}]
+        with open(res_path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.chmod(res_path, 0o600)
+        sys.exit(rc)
+        """
+      try warnWrapper.write(
+        to: warnWrapperDir.appendingPathComponent("omarchy_offline_firmware_worker.py"),
+        atomically: true,
+        encoding: .utf8
+      )
+      let warnAdapter = PythonOfflineFirmwareParserAdapter(
+        pythonExecutableURL: findPython3URL(),
+        workerModuleSearchPaths: [warnWrapperDir, overlaySrc, refPkgRoot],
+        timeout: 20
+      )
+      let warnResult = try warnAdapter.parse(
+        bundle: bundle,
+        outputDirectory: try makePrivateDir("r2-warn-out")
+      )
+      XCTAssertEqual(warnResult.warnings.count, 1)
+      XCTAssertFalse(warnResult.warnings[0].message.contains("WarnSecretToken42"))
     }
   }
 #endif

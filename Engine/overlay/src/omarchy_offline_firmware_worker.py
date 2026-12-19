@@ -41,6 +41,7 @@ import secrets
 import stat
 import sys
 import tarfile
+import unicodedata
 from xml.parsers.expat import ExpatError
 
 import omarchy_als
@@ -66,7 +67,7 @@ MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_FILE_COUNT = 4096
 MAX_FACTORY_METADATA_FILE_BYTES = 16 * 1024 * 1024
 CATEGORY_LIMITS = {
-    "isc_factory": 1 << 30,
+    "isc_factory": 64 << 20,
     "ioreg_snapshot": 32 << 20,
     "recovery_input": 512 << 20,
     "ipsw_input": 512 << 20,
@@ -76,6 +77,104 @@ MAX_TOTAL_BUNDLE_BYTES = 1536 << 20
 MAX_ERROR_MESSAGE_CHARS = 512
 MAX_WARNING_MESSAGE_CHARS = 256
 MAX_WARNINGS = 32
+
+# Authoritative pinned Apple 25G83 radio firmware inputs (must match
+# `Engine/overlay/src/omarchy_apple_aea.py`, `j700-25G83-ranges.json`, and
+# `FirmwareAcquisitionManifest.authoritative25G83RadioPins`).
+AUTHORITATIVE_25G83_RADIO_PINS: dict[str, tuple[int, str]] = {
+    "sunrise/IZUBA_W7932_2.bin": (
+        1190788,
+        "aa9ca3443279aa2878ca8275e69829d429fa8856ca74b84da1f65f7c2da989d4",
+    ),
+    "sunrise/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin": (
+        33568,
+        "60e37f53dbc6d757c2a23fb125e53b0b04c0104be5315910885955d0f6b57379",
+    ),
+    "sunrise/IZUBA_PPR_MT7932.bin": (
+        412,
+        "5b3193034aed2b73be88dc8074699992a04c0e450d051d52af44489093b9b1e8",
+    ),
+    "sunrise/IZUBA_wifi.cfg": (
+        1696,
+        "9f1adcb329c47a25421cad3ede473e1fdf41edb36f295f17f021d2689430899d",
+    ),
+    "sunrise/IZUBA_db.dat": (
+        133959,
+        "a61e0b70cbc9a381fc41ff9afa8f036cbd032cadad66209134d4a5adfa18c8b2",
+    ),
+    "sunrise/IZUBA_TxPwrLimit_MT79x1.dat": (
+        20104839,
+        "03ee51df5231d131c1976f1d2ea7f81a1396988e63a132a318a9893e8ef5ec38",
+    ),
+    "sunrise/IZUBA_TxPwrLimit_SAR.dat": (
+        153930,
+        "d8dc9dfff2ad2d1ddf301d892e60c93f476603992f71de9e742194a395ca850d",
+    ),
+    "sunrise/IZUBA_TxPwrLimit_2gCommonPath.dat": (
+        48957,
+        "43185e334cb074b9c89b71aa6440d5d22cc45e9d8dc1fdc66c8a4933f2376b6c",
+    ),
+    "sunrise/IZUBA_TxPwrLimit_SDB.dat": (
+        1119,
+        "042906f4b23f05d82f211549b22f195a57d3437b137009fda0a0e40935abbfd0",
+    ),
+    "bluetooth/MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin": (
+        603360,
+        "01cce2cbcdaf712d0f44472260e4cf1cf129f3abf4be60c035b26a8cf2f7f76e",
+    ),
+    "bluetooth/MT7932B1_OS_TypeB_0.1.133.0_260128190103.bin": (
+        611680,
+        "52d866cdd475875f7290ebea5529fda8dd72c2aec078266860993afe199f98e9",
+    ),
+    "bluetooth/MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx": (
+        198,
+        "2d50c3e4f703f9705c39d050808f33232a5fe3b616e0f3b1444c8b30851656e7",
+    ),
+}
+
+_AUDIT_HOOK_INSTALLED = False
+_BLOCKED_AUDIT_EVENTS = frozenset(
+    {
+        "subprocess.Popen",
+        "os.system",
+        "os.posix_spawn",
+        "os.exec",
+        "os.fork",
+        "os.forkpty",
+        "socket.connect",
+        "socket.bind",
+        "socket.sendmsg",
+        "socket.sendto",
+        "urllib.Request",
+        "http.client.connect",
+    }
+)
+
+
+def _offline_audit_hook(event: str, args: tuple[object, ...]) -> None:
+    """Runtime defense-in-depth audit hook blocking subprocess, network, and `/dev/` access."""
+    if event in _BLOCKED_AUDIT_EVENTS or event.startswith("os.spawn"):
+        raise PermissionError(f"offline firmware worker blocks runtime event: {event}")
+    if event in ("open", "os.open") and args:
+        target = args[0]
+        if isinstance(target, (str, bytes, os.PathLike)):
+            path_str = os.fsdecode(target)
+            normalized = posixpath.normpath(path_str) if path_str.startswith("/") else path_str
+            if (
+                normalized == "/dev"
+                or normalized.startswith("/dev/")
+                or normalized == "/private/dev"
+                or normalized.startswith("/private/dev/")
+            ):
+                raise PermissionError("offline firmware worker blocks /dev/ access")
+
+
+def _install_offline_audit_hook() -> None:
+    global _AUDIT_HOOK_INSTALLED
+    if _AUDIT_HOOK_INSTALLED:
+        return
+    sys.addaudithook(_offline_audit_hook)
+    _AUDIT_HOOK_INSTALLED = True
 
 CATEGORY_DIR_PREFIXES = {
     "isc_factory": "isc_factory",
@@ -154,7 +253,7 @@ _HOST_ALLOWED_KEYS = frozenset(
 _CAPTURED_FILE_KEYS = frozenset({"relative_path", "size_bytes", "sha256", "category"})
 _ISC_FACTORY_KEYS = frozenset(
     {
-        "isc_partition_image",
+        "mesa_calibration_record",
         "seal_record",
         "trust_object",
         "trust_object_current",
@@ -258,7 +357,7 @@ class HostMetadata:
 @dataclass(frozen=True)
 class ParsedManifest:
     host: HostMetadata
-    isc_partition_image: CapturedFileEntry | None
+    mesa_calibration_record: CapturedFileEntry | None
     seal_record: CapturedFileEntry | None
     trust_object: CapturedFileEntry | None
     trust_object_current: CapturedFileEntry | None
@@ -460,10 +559,58 @@ def _reject_symlink_ancestors(path: Path, field_name: str, *, leaf_must_exist: b
                 raise InvalidBundleError(f"{field_name} traverses a symbolic link", result_unsafe=True)
 
 
+def _existing_inode(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _ancestor_inodes(path: Path) -> set[tuple[int, int]]:
+    inodes: set[tuple[int, int]] = set()
+    cur = path
+    for _ in range(512):
+        node = _existing_inode(cur)
+        if node is not None:
+            inodes.add(node)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return inodes
+
+
+def _normalize_apfs_path(path: Path) -> Path:
+    return Path(unicodedata.normalize("NFD", os.path.normcase(str(path)).casefold()))
+
+
 def _paths_overlap(lhs: Path, rhs: Path) -> bool:
+    """Detect path equality or containment across exact, APFS case/NFD, and inode aliases."""
     a = lhs.resolve(strict=False)
     b = rhs.resolve(strict=False)
-    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+    if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+        return True
+    a_cf = _normalize_apfs_path(a)
+    b_cf = _normalize_apfs_path(b)
+    if a_cf == b_cf or a_cf.is_relative_to(b_cf) or b_cf.is_relative_to(a_cf):
+        return True
+    inode_a = _existing_inode(a)
+    inode_b = _existing_inode(b)
+    if inode_a is not None and inode_a in _ancestor_inodes(b):
+        return True
+    if inode_b is not None and inode_b in _ancestor_inodes(a):
+        return True
+    parent_a = _existing_inode(a.parent)
+    parent_b = _existing_inode(b.parent)
+    if (
+        parent_a is not None
+        and parent_a == parent_b
+        and unicodedata.normalize("NFD", a.name.casefold())
+        == unicodedata.normalize("NFD", b.name.casefold())
+    ):
+        return True
+    return False
 
 
 def _open_private_dir_fd(path: Path, field_name: str) -> int:
@@ -624,8 +771,10 @@ def _open_or_create_private_subdir(parent_fd: int, *components: str) -> int:
         for comp in components:
             if comp in ("", ".", "..") or "/" in comp or "\\" in comp:
                 raise OfflineWorkerError("unsafe_path", f"invalid directory component: {comp!r}")
+            created = False
             try:
                 os.mkdir(comp, 0o700, dir_fd=current_fd)
+                created = True
             except FileExistsError:
                 pass
             next_fd = os.open(comp, dir_flags, dir_fd=current_fd)
@@ -638,6 +787,9 @@ def _open_or_create_private_subdir(parent_fd: int, *components: str) -> int:
                     or stat.S_IMODE(info.st_mode) != 0o700
                 ):
                     raise OfflineWorkerError("unsafe_path", f"directory is not private 0700: {comp}")
+                if created:
+                    os.fsync(next_fd)
+                    os.fsync(current_fd)
             except BaseException:
                 os.close(next_fd)
                 raise
@@ -753,9 +905,11 @@ def _parse_optional_file(
     expected_category: str,
     max_file_bytes: int | None = None,
 ) -> CapturedFileEntry | None:
-    val = parent.get(key)
-    if val is None:
+    if key not in parent:
         return None
+    val = parent[key]
+    if val is None:
+        raise InvalidBundleError(f"{key} must be omitted rather than null")
     return _parse_captured_file(
         val,
         expected_category=expected_category,
@@ -783,7 +937,11 @@ def _parse_file_list(
     )
 
 
-def parse_manifest_json(raw: object) -> ParsedManifest:
+def parse_manifest_json(
+    raw: object,
+    *,
+    pinned_25g83_pins: dict[str, tuple[int, str]] | None = AUTHORITATIVE_25G83_RADIO_PINS,
+) -> ParsedManifest:
     if not isinstance(raw, dict):
         raise InvalidBundleError("acquisition manifest must be a JSON object")
     if set(raw.keys()) != _MANIFEST_ALLOWED_KEYS:
@@ -846,9 +1004,14 @@ def parse_manifest_json(raw: object) -> ParsedManifest:
     isc_raw = raw["isc_factory"]
     if not isinstance(isc_raw, dict) or not set(isc_raw.keys()).issubset(_ISC_FACTORY_KEYS) or "hmca_records" not in isc_raw:
         raise InvalidBundleError("invalid isc_factory section")
-    isc_image = _parse_optional_file(isc_raw, "isc_partition_image", expected_category="isc_factory")
-    if isc_image is not None and isc_image.relative_path != "isc_factory/isc_partition.img":
-        raise InvalidBundleError(f"disallowed isc_partition_image: {isc_image.relative_path}")
+    mesa_cal = _parse_optional_file(
+        isc_raw,
+        "mesa_calibration_record",
+        expected_category="isc_factory",
+        max_file_bytes=MAX_FACTORY_METADATA_FILE_BYTES,
+    )
+    if mesa_cal is not None and mesa_cal.relative_path != "isc_factory/mesa_calibration.der":
+        raise InvalidBundleError(f"disallowed mesa_calibration_record: {mesa_cal.relative_path}")
     seal_rec = _parse_optional_file(
         isc_raw, "seal_record", expected_category="isc_factory", max_file_bytes=MAX_FACTORY_METADATA_FILE_BYTES
     )
@@ -963,6 +1126,13 @@ def parse_manifest_json(raw: object) -> ParsedManifest:
     for f in ipsw_radio:
         if not _is_allowlisted_pinned_25g83_path(f.relative_path):
             raise InvalidBundleError(f"disallowed 25G83 radio path: {f.relative_path}")
+        if pinned_25g83_pins is not None:
+            sub_key = f.relative_path[len("ipsw_inputs/radio_25g83/") :]
+            expected_pin = pinned_25g83_pins.get(sub_key)
+            if expected_pin is None or (f.size_bytes, f.sha256) != expected_pin:
+                raise InvalidBundleError(
+                    f"unpinned or digest-mismatched 25G83 radio file: {f.relative_path}"
+                )
 
     sys_wifi_raw = raw["installed_system_wifi"]
     if not isinstance(sys_wifi_raw, dict) or set(sys_wifi_raw.keys()) != _SYS_WIFI_KEYS:
@@ -978,7 +1148,7 @@ def parse_manifest_json(raw: object) -> ParsedManifest:
             raise InvalidBundleError(f"disallowed installed_system_wifi file: {f.relative_path}")
 
     all_entries_list: list[CapturedFileEntry] = []
-    for opt in (isc_image, seal_rec, trust_obj, trust_cur, chosen_plist, exbright_plist, als_plist, wlan_plist, spi2_plist, bwc2_rec, ipsw_kc):
+    for opt in (mesa_cal, seal_rec, trust_obj, trust_cur, chosen_plist, exbright_plist, als_plist, wlan_plist, spi2_plist, bwc2_rec, ipsw_kc):
         if opt is not None:
             all_entries_list.append(opt)
     all_entries_list.extend(hmca_records)
@@ -1001,7 +1171,7 @@ def parse_manifest_json(raw: object) -> ParsedManifest:
     cat_bytes: dict[str, int] = {cat: 0 for cat in CATEGORY_LIMITS}
     total_bytes = 0
     for entry in all_entries_list:
-        low = entry.relative_path.lower()
+        low = unicodedata.normalize("NFD", entry.relative_path.lower())
         if entry.relative_path in all_files or low in seen_lower:
             raise InvalidBundleError(f"duplicate bundle path: {entry.relative_path}")
         all_files[entry.relative_path] = entry
@@ -1015,7 +1185,7 @@ def parse_manifest_json(raw: object) -> ParsedManifest:
 
     return ParsedManifest(
         host=host,
-        isc_partition_image=isc_image,
+        mesa_calibration_record=mesa_cal,
         seal_record=seal_rec,
         trust_object=trust_obj,
         trust_object_current=trust_cur,
@@ -1042,7 +1212,11 @@ def parse_manifest_json(raw: object) -> ParsedManifest:
     )
 
 
-def load_and_verify_bundle(bundle_dir: Path) -> tuple[ParsedManifest, dict[str, bytes]]:
+def load_and_verify_bundle(
+    bundle_dir: Path,
+    *,
+    pinned_25g83_pins: dict[str, tuple[int, str]] | None = AUTHORITATIVE_25G83_RADIO_PINS,
+) -> tuple[ParsedManifest, dict[str, bytes]]:
     """Verify 0700 symlink-free bundle, strict manifest, and SHA-256 of every file."""
     bundle_fd = _open_private_dir_fd(bundle_dir, "--bundle")
     try:
@@ -1068,7 +1242,7 @@ def load_and_verify_bundle(bundle_dir: Path) -> tuple[ParsedManifest, dict[str, 
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise InvalidBundleError(f"invalid manifest JSON: {error}") from error
 
-        manifest = parse_manifest_json(raw_manifest)
+        manifest = parse_manifest_json(raw_manifest, pinned_25g83_pins=pinned_25g83_pins)
 
         verified_bytes: dict[str, bytes] = {}
         seen_inodes: set[tuple[int, int]] = {(manifest_stat.st_dev, manifest_stat.st_ino)}
@@ -1138,6 +1312,18 @@ def load_and_verify_bundle(bundle_dir: Path) -> tuple[ParsedManifest, dict[str, 
         missing = sorted(set(manifest.all_files.keys()) - set(verified_bytes.keys()))
         if missing:
             raise InvalidBundleError(f"missing bundle files: {', '.join(missing[:5])}")
+        if manifest.mesa_calibration_record is not None:
+            cal_bytes = verified_bytes[manifest.mesa_calibration_record.relative_path]
+            try:
+                carved = omarchy_mesa.calibration(cal_bytes)
+            except Exception as error:
+                raise InvalidBundleError(
+                    f"invalid mesa_calibration_record: {error}"
+                ) from error
+            if carved != cal_bytes:
+                raise InvalidBundleError(
+                    "mesa_calibration_record must contain only a single carved FSCl/FSC2 calibration blob"
+                )
         return manifest, verified_bytes
     finally:
         os.close(bundle_fd)
@@ -1271,17 +1457,31 @@ def _build_deterministic_fallback_tar_gz(members: dict[str, bytes]) -> bytes:
     """
     if not members:
         raise OfflineWorkerError("invalid_firmware_output", "fallback archive has no members")
+    normalized_items: list[tuple[str, bytes]] = []
+    seen_names: set[str] = set()
+    needs_pax = False
+    for name in sorted(members):
+        normalized = _normalize_archive_member_path(name, FALLBACK_ARCHIVE_OUTPUT)
+        if is_forbidden_key_path(normalized):
+            raise OfflineWorkerError(
+                "forbidden_key_output",
+                f"refusing forbidden key in fallback archive: {normalized}",
+            )
+        if normalized in seen_names:
+            raise OfflineWorkerError(
+                "invalid_firmware_output",
+                f"duplicate normalized member in fallback archive: {normalized}",
+            )
+        seen_names.add(normalized)
+        if len(normalized.encode("utf-8")) > 100:
+            needs_pax = True
+        normalized_items.append((normalized, members[name]))
+
+    tar_format = tarfile.PAX_FORMAT if needs_pax else tarfile.USTAR_FORMAT
     gz_buf = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, mtime=0) as gz:
-        with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as archive:
-            for name in sorted(members):
-                normalized = _normalize_archive_member_path(name, FALLBACK_ARCHIVE_OUTPUT)
-                if is_forbidden_key_path(normalized):
-                    raise OfflineWorkerError(
-                        "forbidden_key_output",
-                        f"refusing forbidden key in fallback archive: {normalized}",
-                    )
-                payload = members[name]
+        with tarfile.open(fileobj=gz, mode="w", format=tar_format) as archive:
+            for normalized, payload in normalized_items:
                 info = tarfile.TarInfo(name=normalized)
                 info.type = tarfile.REGTYPE
                 info.size = len(payload)
@@ -1299,7 +1499,12 @@ def _build_deterministic_fallback_tar_gz(members: dict[str, bytes]) -> bytes:
 
 
 def _normalize_archive_member_path(raw_name: str, label: str) -> str:
-    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+    if (
+        not raw_name
+        or "\x00" in raw_name
+        or "\\" in raw_name
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name)
+    ):
         raise OfflineWorkerError("invalid_firmware_output", f"invalid member name in {label}")
     if raw_name.startswith("/"):
         raise OfflineWorkerError("invalid_firmware_output", f"absolute path in {label}: {raw_name}")
@@ -1309,6 +1514,15 @@ def _normalize_archive_member_path(raw_name: str, label: str) -> str:
     normalized = posixpath.normpath(raw_name)
     if normalized in (".", "") or normalized.startswith("../") or normalized == "..":
         raise OfflineWorkerError("invalid_firmware_output", f"unsafe member path in {label}: {raw_name}")
+    if len(normalized.encode("utf-8")) > 1024:
+        raise OfflineWorkerError(
+            "invalid_firmware_output", f"member path exceeds 1024 bytes in {label}"
+        )
+    for component in normalized.split("/"):
+        if len(component.encode("utf-8")) > 255:
+            raise OfflineWorkerError(
+                "invalid_firmware_output", f"path component exceeds 255 bytes in {label}"
+            )
     return normalized
 
 
@@ -1316,6 +1530,7 @@ def _verify_firmware_tar_bytes(data: bytes) -> dict[str, tuple[str, str]]:
     if not data:
         raise OfflineWorkerError("invalid_firmware_output", "firmware.tar is empty")
     inventory: dict[str, tuple[str, str]] = {}
+    seen_names: set[str] = set()
     regular_files: set[str] = set()
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
@@ -1326,10 +1541,16 @@ def _verify_firmware_tar_bytes(data: bytes) -> dict[str, tuple[str, str]]:
                 name = _normalize_archive_member_path(member.name, "firmware.tar")
                 if is_forbidden_key_path(name):
                     raise OfflineWorkerError("forbidden_key_output", f"forbidden key in firmware.tar: {name}")
-                if member.isdir():
-                    continue
-                if name in inventory:
+                if name in seen_names:
                     raise OfflineWorkerError("invalid_firmware_output", f"duplicate entry in firmware.tar: {name}")
+                seen_names.add(name)
+                if member.isdir():
+                    if member.size != 0:
+                        raise OfflineWorkerError(
+                            "invalid_firmware_output",
+                            f"firmware.tar directory {name} has non-zero size",
+                        )
+                    continue
                 if member.isfile():
                     stream = archive.extractfile(member)
                     if stream is None:
@@ -1370,14 +1591,26 @@ def _verify_fallback_tar_gz_bytes(data: bytes) -> None:
             members = archive.getmembers()
             if not members:
                 raise OfflineWorkerError("invalid_firmware_output", "all_firmware.tar.gz is empty")
+            seen_names: set[str] = set()
             regular_files: set[str] = set()
             for member in members:
                 name = _normalize_archive_member_path(member.name, FALLBACK_ARCHIVE_OUTPUT)
                 if is_forbidden_key_path(name):
                     raise OfflineWorkerError("forbidden_key_output", f"forbidden key in fallback archive: {name}")
+                if name in seen_names:
+                    raise OfflineWorkerError(
+                        "invalid_firmware_output",
+                        f"duplicate entry in all_firmware.tar.gz: {name}",
+                    )
+                seen_names.add(name)
                 if member.isfile():
                     regular_files.add(name)
                 elif member.isdir():
+                    if member.size != 0:
+                        raise OfflineWorkerError(
+                            "invalid_firmware_output",
+                            f"all_firmware.tar.gz directory {name} has non-zero size",
+                        )
                     continue
                 elif member.islnk():
                     if member.size != 0:
@@ -1452,19 +1685,37 @@ def _parse_cpio_entries(data: bytes) -> tuple[list[dict[str, object]], bytes | N
             offset = data_end
             break
         normalized = _normalize_archive_member_path(name, "firmware.cpio")
+        if is_forbidden_key_path(normalized):
+            raise OfflineWorkerError("forbidden_key_output", f"forbidden key in firmware.cpio: {normalized}")
         if normalized in seen_names:
             raise OfflineWorkerError("invalid_firmware_output", f"duplicate CPIO entry: {normalized}")
         seen_names.add(normalized)
         fmt = stat.S_IFMT(mode)
         if fmt not in (stat.S_IFREG, stat.S_IFDIR):
             raise OfflineWorkerError("invalid_firmware_output", f"unsupported CPIO mode for {normalized}")
+        if fmt == stat.S_IFDIR:
+            if normalized != "vendorfw" and not normalized.startswith("vendorfw/"):
+                raise OfflineWorkerError(
+                    "invalid_firmware_output", f"CPIO directory outside vendorfw/: {normalized}"
+                )
+            if filesize != 0:
+                raise OfflineWorkerError(
+                    "invalid_firmware_output", f"CPIO directory has non-zero payload: {normalized}"
+                )
+        elif not normalized.startswith("vendorfw/"):
+            raise OfflineWorkerError(
+                "invalid_firmware_output", f"CPIO regular file outside vendorfw/: {normalized}"
+            )
         if nlink < 1:
             raise OfflineWorkerError("invalid_firmware_output", f"invalid CPIO nlink for {normalized}")
         payload = data[data_start:data_end]
         digest = hashlib.sha256(payload).hexdigest() if fmt == stat.S_IFREG else None
         if normalized == "vendorfw/.vendorfw.manifest":
-            if fmt != stat.S_IFREG:
-                raise OfflineWorkerError("invalid_firmware_output", "embedded CPIO manifest is not regular")
+            if fmt != stat.S_IFREG or nlink != 1:
+                raise OfflineWorkerError(
+                    "invalid_firmware_output",
+                    "embedded CPIO manifest must be a regular non-hardlinked file",
+                )
             embedded_manifest = payload
         entry = {
             "name": normalized,
@@ -1486,17 +1737,46 @@ def _parse_cpio_entries(data: bytes) -> tuple[list[dict[str, object]], bytes | N
     if len(trailing) >= 512 or any(byte != 0 for byte in trailing):
         raise OfflineWorkerError("invalid_firmware_output", "CPIO archive contains trailing garbage")
 
+    dir_names = {e["name"] for e in entries if stat.S_IFMT(e["mode"]) == stat.S_IFDIR}
+    for entry in entries:
+        parts = entry["name"].split("/")
+        for depth in range(1, len(parts)):
+            parent = "/".join(parts[:depth])
+            if parent not in dir_names:
+                raise OfflineWorkerError(
+                    "invalid_firmware_output",
+                    f"CPIO entry {entry['name']} is missing parent directory {parent}",
+                )
+
     for inode_key, group in by_inode.items():
         nlinks = {e["nlink"] for e in group}
-        fmts = {stat.S_IFMT(e["mode"]) for e in group}
-        if len(nlinks) != 1 or len(fmts) != 1:
+        modes = {e["mode"] for e in group}
+        if len(nlinks) != 1 or len(modes) != 1:
             raise OfflineWorkerError("invalid_firmware_output", f"inconsistent CPIO inode group {inode_key}")
         declared_nlink = next(iter(nlinks))
-        if next(iter(fmts)) == stat.S_IFREG:
+        shared_mode = next(iter(modes))
+        fmt = stat.S_IFMT(shared_mode)
+        if fmt == stat.S_IFREG:
             if declared_nlink != len(group):
                 raise OfflineWorkerError("invalid_firmware_output", f"CPIO nlink mismatch for {inode_key}")
-            if len(group) > 1 and any(e["size"] != 0 for e in group[1:]):
-                raise OfflineWorkerError("invalid_firmware_output", f"CPIO hardlink has unexpected payload for {inode_key}")
+            data_bearing = [e for e in group if e["size"] > 0]
+            if len(data_bearing) > 1:
+                raise OfflineWorkerError(
+                    "invalid_firmware_output",
+                    f"multiple CPIO hardlink entries carry payload for {inode_key}",
+                )
+            primary = data_bearing[0] if data_bearing else group[0]
+            canonical_sha = primary["sha256"]
+            canonical_size = primary["size"]
+            for member in group:
+                member["sha256"] = canonical_sha
+                member["size"] = canonical_size
+        else:
+            if len(group) != 1:
+                raise OfflineWorkerError(
+                    "invalid_firmware_output",
+                    f"multiple CPIO directories share inode {inode_key}",
+                )
     return entries, embedded_manifest
 
 
@@ -1572,14 +1852,22 @@ def _cross_check_firmware_archives(
         cpio_files[name[len("vendorfw/") :]] = entry
     if set(cpio_files) != set(manifest_entries):
         raise OfflineWorkerError("invalid_firmware_output", "firmware.cpio file list differs from manifest.txt")
-    for name, (kind, value) in manifest_entries.items():
+    seen_file_root_groups: dict[tuple[int, int, int], str] = {}
+    for name, (kind, value) in sorted(manifest_entries.items()):
         cpio_entry = cpio_files[name]
+        cpio_key = (cpio_entry["devmajor"], cpio_entry["devminor"], cpio_entry["inode"])
         if kind == "FILE":
             if cpio_entry["sha256"] != value:
                 raise OfflineWorkerError("invalid_firmware_output", f"firmware.cpio digest mismatch for {name}")
+            prior_file = seen_file_root_groups.get(cpio_key)
+            if prior_file is not None:
+                raise OfflineWorkerError(
+                    "invalid_firmware_output",
+                    f"distinct manifest FILE entries {prior_file} and {name} share a CPIO inode group",
+                )
+            seen_file_root_groups[cpio_key] = name
         else:
             target_entry = cpio_files.get(value)
-            cpio_key = (cpio_entry["devmajor"], cpio_entry["devminor"], cpio_entry["inode"])
             target_key = (
                 (target_entry["devmajor"], target_entry["devminor"], target_entry["inode"])
                 if target_entry is not None
@@ -1610,9 +1898,12 @@ def execute_offline_parse(
     output_dir: Path,
     *,
     firmware_modules: FirmwareModules | None = None,
+    pinned_25g83_pins: dict[str, tuple[int, str]] | None = AUTHORITATIVE_25G83_RADIO_PINS,
 ) -> dict[str, object]:
     """Verify bundle, run offline firmware parsers, verify outputs, and publish atomically."""
-    manifest, verified_files = load_and_verify_bundle(bundle_dir)
+    manifest, verified_files = load_and_verify_bundle(
+        bundle_dir, pinned_25g83_pins=pinned_25g83_pins
+    )
     fw = _load_asahi_firmware() if firmware_modules is None else firmware_modules
 
     output_dir_fd = _open_private_dir_fd(output_dir, "--output")
@@ -1683,6 +1974,15 @@ def execute_offline_parse(
                     fallback_members[f"fud_firmware/{sub}"] = data
                 fud_dir = work_path / "fud_firmware"
 
+            recovery_mt_dir: Path | None = None
+            if manifest.recovery_multitouch:
+                for entry in manifest.recovery_multitouch:
+                    sub = entry.relative_path[len("recovery_inputs/multitouch/") :]
+                    data = verified_files[entry.relative_path]
+                    _write_staged_file(work_fd, f"recovery_multitouch/{sub}", data)
+                    fallback_members[f"firmware/multitouch/{sub}"] = data
+                recovery_mt_dir = work_path / "recovery_multitouch"
+
             kernelcache_path: Path | None = None
             if manifest.ipsw_kernelcache is not None:
                 kc_name = manifest.ipsw_kernelcache.relative_path.rsplit("/", 1)[-1]
@@ -1719,6 +2019,11 @@ def execute_offline_parse(
                         )
                     except omarchy_wifi.WiFiError as error:
                         radios.error = omarchy_wifi.WiFiError(f"{machine}: {error}")
+                elif not is_neo and ("wifi" in required_peripherals or "bluetooth" in required_peripherals):
+                    raise OfflineWorkerError(
+                        "wifi_firmware_failed",
+                        "required Broadcom wlan ioreg snapshot (wlan_plist) is missing",
+                    )
 
                 selected_wifi_col = recovery_wifi_col
                 selected_wifi_from_system = False
@@ -1772,13 +2077,26 @@ def execute_offline_parse(
                 if not is_neo and "bluetooth" in required_peripherals and not radios.bluetooth:
                     raise OfflineWorkerError("bluetooth_firmware_failed", "required Bluetooth firmware is missing")
 
-                # 3. Multitouch (with C1FE support for MacBook Neo trackpad)
-                mt_files_collected: list[tuple[str, object]] = []
-                if fud_dir is not None:
-                    with _newer_trackpad_keys(fw.multitouch):
+                # 3. Multitouch (FUD IM4P + Recovery multitouch fallback, with C1FE support for MacBook Neo)
+                mt_by_name: dict[str, object] = {}
+                with _newer_trackpad_keys(fw.multitouch):
+                    if fud_dir is not None:
                         mt_col = fw.multitouch.MultitouchFWCollection(str(fud_dir))
-                        mt_files_collected = sorted(mt_col.files())
-                        pkg.add_files(mt_files_collected)
+                        for name, fw_file in sorted(mt_col.files()):
+                            mt_by_name[name] = fw_file
+                    if recovery_mt_dir is not None:
+                        rec_mt_col = fw.multitouch.MultitouchFWCollection(str(recovery_mt_dir))
+                        for name, fw_file in sorted(rec_mt_col.files()):
+                            mt_by_name.setdefault(name, fw_file)
+                for entry in manifest.recovery_multitouch:
+                    base = entry.relative_path.rsplit("/", 1)[-1]
+                    if (base.startswith("tpmtfw-") or base.startswith("dfrmtfw-")) and base.endswith(".bin"):
+                        fw_name = f"apple/{base}"
+                        if fw_name not in mt_by_name:
+                            mt_by_name[fw_name] = fw.core.FWFile(fw_name, verified_files[entry.relative_path])
+                mt_files_collected = sorted(mt_by_name.items())
+                if mt_files_collected:
+                    pkg.add_files(mt_files_collected)
                 if "multitouch" in required_peripherals and not mt_files_collected:
                     raise OfflineWorkerError(
                         "multitouch_firmware_failed",
@@ -1819,8 +2137,9 @@ def execute_offline_parse(
                         "required ISP camera firmware is missing",
                     )
 
-                # 5. Kernel / ASMedia
+                # 5. Kernel / ASMedia (IPSW/Recovery kernelcache with recovery_asmedia fallback)
                 asmedia_collected = False
+                kernel_error: Exception | None = None
                 if kernelcache_path is not None:
                     try:
                         kern_col = fw.kernel.KernelFWCollection(str(kernelcache_path))
@@ -1830,17 +2149,8 @@ def execute_offline_parse(
                             name == OPTIONAL_ASMEDIA_MANIFEST_KEY for name, _ in kern_files
                         )
                     except Exception as error:
-                        if "kernel" in required_peripherals or "asmedia" in required_peripherals:
-                            raise OfflineWorkerError(
-                                "kernel_firmware_failed",
-                                f"Kernel/ASMedia firmware extraction failed: {error}",
-                            ) from error
-                        _record_warning(
-                            warnings,
-                            "kernel_firmware_optional_unavailable",
-                            f"Kernel/ASMedia extraction unavailable: {error}",
-                        )
-                elif manifest.recovery_asmedia:
+                        kernel_error = error
+                if not asmedia_collected and manifest.recovery_asmedia:
                     for entry in manifest.recovery_asmedia:
                         if entry.relative_path.rsplit("/", 1)[-1] == "asm2214a-apple.bin":
                             blob = verified_files[entry.relative_path]
@@ -1848,8 +2158,22 @@ def execute_offline_parse(
                                 OPTIONAL_ASMEDIA_MANIFEST_KEY,
                                 fw.core.FWFile(OPTIONAL_ASMEDIA_MANIFEST_KEY, blob),
                             )
+                            fallback_members[OPTIONAL_ASMEDIA_MANIFEST_KEY] = blob
                             asmedia_collected = True
                             break
+                if kernel_error is not None:
+                    if not asmedia_collected and (
+                        "kernel" in required_peripherals or "asmedia" in required_peripherals
+                    ):
+                        raise OfflineWorkerError(
+                            "kernel_firmware_failed",
+                            f"Kernel/ASMedia firmware extraction failed: {kernel_error}",
+                        ) from kernel_error
+                    _record_warning(
+                        warnings,
+                        "kernel_firmware_optional_unavailable",
+                        f"Kernel/ASMedia extraction unavailable: {kernel_error}",
+                    )
 
                 if ("kernel" in required_peripherals or "asmedia" in required_peripherals) and not asmedia_collected:
                     raise OfflineWorkerError(
@@ -1857,8 +2181,8 @@ def execute_offline_parse(
                         "required ASMedia firmware is missing",
                     )
 
-                # 6. ALS (Neo exbright LSCI vs non-Neo als plist + allowlisted HmCA*)
-                als_files_collected: list[tuple[str, bytes]] = []
+                # 6. ALS (Neo exbright LSCI vs non-Neo als plist + recovery ALS + allowlisted HmCA*)
+                als_files_collected: dict[str, bytes] = {}
                 if is_neo:
                     if manifest.exbright_lsci_plist is None:
                         raise OfflineWorkerError(
@@ -1879,7 +2203,7 @@ def execute_offline_parse(
                         omarchy_als.FIRMWARE_NAME,
                         fw.core.FWFile(omarchy_als.FIRMWARE_NAME, cal_bytes),
                     )
-                    als_files_collected.append((omarchy_als.FIRMWARE_NAME, cal_bytes))
+                    als_files_collected[omarchy_als.FIRMWARE_NAME] = cal_bytes
                     fallback_members[omarchy_als.FIRMWARE_NAME] = cal_bytes
                     fallback_members["j700-exbright-LSCI.bin"] = raw_lsci
                 else:
@@ -1890,24 +2214,34 @@ def execute_offline_parse(
                         if cal is not None:
                             als_name = "apple/aop-als-cal.bin"
                             pkg.add_file(als_name, fw.core.FWFile(als_name, cal))
-                            als_files_collected.append((als_name, cal))
+                            als_files_collected[als_name] = cal
                             fallback_members[als_name] = cal
+                    for entry in manifest.recovery_als:
+                        base = entry.relative_path.rsplit("/", 1)[-1]
+                        if base == "aop-als-cal.bin" or _is_allowlisted_hmca(base):
+                            fw_name = f"apple/{base}"
+                            if fw_name not in als_files_collected:
+                                blob = verified_files[entry.relative_path]
+                                pkg.add_file(fw_name, fw.core.FWFile(fw_name, blob))
+                                als_files_collected[fw_name] = blob
+                                fallback_members[fw_name] = blob
                     for hmca in manifest.hmca_records:
                         base = hmca.relative_path.rsplit("/", 1)[-1]
-                        hmca_bytes = verified_files[hmca.relative_path]
                         fw_name = f"apple/{base}"
-                        pkg.add_file(fw_name, fw.core.FWFile(fw_name, hmca_bytes))
-                        als_files_collected.append((fw_name, hmca_bytes))
-                        fallback_members[fw_name] = hmca_bytes
-                    if "als" in required_peripherals and not als_files_collected:
+                        if fw_name not in als_files_collected:
+                            hmca_bytes = verified_files[hmca.relative_path]
+                            pkg.add_file(fw_name, fw.core.FWFile(fw_name, hmca_bytes))
+                            als_files_collected[fw_name] = hmca_bytes
+                            fallback_members[fw_name] = hmca_bytes
+                    if "als" in required_peripherals and "apple/aop-als-cal.bin" not in als_files_collected:
                         raise OfflineWorkerError(
                             "als_firmware_failed",
-                            "required ALS calibration firmware is missing",
+                            "required ALS calibration firmware (apple/aop-als-cal.bin) is missing",
                         )
 
                 # 7. Neo MT7932 Radios (strictly offline, symlink-free)
                 if is_neo:
-                    radio_required = "radio" in required_peripherals
+                    radio_required = bool({"radio", "wifi", "bluetooth"} & required_peripherals)
                     _collect_neo_radios_offline(
                         manifest=manifest,
                         verified_files=verified_files,
@@ -2225,11 +2559,15 @@ def _collect_neo_touch_id_offline(
             raise omarchy_mesa.MesaError("arm-io spi2 snapshot is missing from bundle")
         if not _parse_arm_io_has_spi2(verified_files[manifest.arm_io_spi2_plist.relative_path]):
             return
-        if manifest.isc_partition_image is None:
-            raise omarchy_mesa.MesaError("Apple_APFS_ISC bounded image is missing from bundle")
+        if manifest.mesa_calibration_record is None:
+            raise omarchy_mesa.MesaError("carved Mesa FSCl/FSC2 calibration record is missing from bundle")
 
-        isc_bytes = verified_files[manifest.isc_partition_image.relative_path]
-        found = omarchy_mesa.calibration(isc_bytes)
+        cal_bytes = verified_files[manifest.mesa_calibration_record.relative_path]
+        found = omarchy_mesa.calibration(cal_bytes)
+        if found != cal_bytes:
+            raise omarchy_mesa.MesaError(
+                "mesa_calibration.der must contain only a single carved FSCl/FSC2 calibration blob"
+            )
 
         # Stage ONLY allowlisted seal-* and validated trustobject-* records (NEVER MSRk-*).
         mesa_factory_rel = "mesa_factory"
@@ -2339,28 +2677,40 @@ def _rollback_published_outputs(output_dir: Path) -> list[str]:
     return errors
 
 
-def _rollback_published_result(result_dir_fd: int | None, result_name: str | None) -> list[str]:
+def _rollback_published_result(
+    result_dir_fd: int | None, result_name: str | None
+) -> tuple[bool, list[str]]:
+    """Unlink published result JSON before rolling back outputs.
+
+    Returns `(result_removed, errors)`. Whenever `os.unlink` succeeds (or the
+    file is already absent), `result_removed` is `True` even if the subsequent
+    `os.fsync(result_dir_fd)` fails, so callers still roll back firmware outputs
+    while surfacing the fsync error.
+    """
     if result_dir_fd is None or result_name is None:
-        return []
+        return True, []
     errors: list[str] = []
     try:
         os.unlink(result_name, dir_fd=result_dir_fd)
     except FileNotFoundError:
-        return []
+        return True, []
     except OSError as error:
-        errors.append(f"unlink result: {sanitize_message(error)}")
+        return False, [f"unlink result: {sanitize_message(error)}"]
     try:
         os.fsync(result_dir_fd)
     except OSError as error:
         errors.append(f"fsync result dir: {sanitize_message(error)}")
-    return errors
+    return True, errors
 
 
 def main(
     argv: list[str] | None = None,
     *,
     firmware_modules: FirmwareModules | None = None,
+    install_audit_hook: bool = True,
 ) -> int:
+    if install_audit_hook:
+        _install_offline_audit_hook()
     parser = _SanitizedArgumentParser(
         prog="omarchy_offline_firmware_worker",
         description="Minimal offline-only firmware parsing worker.",
@@ -2411,9 +2761,11 @@ def main(
             # happened before os.replace, leave any pre-existing result untouched while
             # rolling back published firmware outputs.
             if write_error.result_replaced:
-                result_cleanup_errors = _rollback_published_result(result_dir_fd, result_name)
+                result_removed, result_cleanup_errors = _rollback_published_result(
+                    result_dir_fd, result_name
+                )
                 rollback_errors.extend(result_cleanup_errors)
-                if not result_cleanup_errors:
+                if result_removed:
                     rollback_errors.extend(_rollback_published_outputs(output_canonical))
             else:
                 rollback_errors.extend(_rollback_published_outputs(output_canonical))

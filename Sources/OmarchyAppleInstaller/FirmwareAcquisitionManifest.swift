@@ -46,10 +46,30 @@
     case touchID = "touch-id"
   }
 
+  /// Exact path, byte-size, and SHA-256 pin for one Apple 25G83 Neo MT7932
+  /// radio input (authoritative values from `j700-25G83-ranges.json` /
+  /// `omarchy_apple_aea.py`).
+  public struct PinnedRadio25G83Pin: Codable, Equatable, Hashable, Sendable {
+    public let relativeSubpath: String
+    public let sizeBytes: UInt64
+    public let sha256: String
+
+    public init(relativeSubpath: String, sizeBytes: UInt64, sha256: String) {
+      self.relativeSubpath = relativeSubpath
+      self.sizeBytes = sizeBytes
+      self.sha256 = sha256
+    }
+  }
+
   /// Byte and file-count bounds enforced during acquisition and bundle validation.
   public struct FirmwareCaptureLimits: Codable, Equatable, Sendable {
     public let maxManifestBytes: UInt64
     public let maxFileCount: Int
+    /// Upper bound on the privileged helper's in-memory read of `Apple_APFS_ISC`
+    /// while carving out ONLY the bounded `FSCl`/`FSC2` calibration record
+    /// (`omarchy_mesa.CONTAINER_MAXIMUM = 1 GiB`). The raw partition image NEVER
+    /// crosses the acquisition seam onto disk.
+    public let maxISCPartitionScanBytes: UInt64
     public let maxISCFactoryBytes: UInt64
     public let maxFactoryMetadataFileBytes: UInt64
     public let maxIORegSnapshotsBytes: UInt64
@@ -58,33 +78,35 @@
     public let maxInstalledSystemWiFiBytes: UInt64
     public let maxTotalBundleBytes: UInt64
 
-    /// Default production bounds matching `omarchy_mesa.CONTAINER_MAXIMUM` (1 GiB)
-    /// and bounded firmware capture budgets across M1–M5 and Neo Macs.
+    /// Default production bounds across M1–M5 and Neo Macs.
     public static let `default` = FirmwareCaptureLimits(
       maxManifestBytes: 4 * 1_024 * 1_024,
       maxFileCount: 4_096,
-      maxISCFactoryBytes: 1_073_741_824,
+      maxISCPartitionScanBytes: 1_073_741_824,
+      maxISCFactoryBytes: 64 * 1_024 * 1_024,
       maxFactoryMetadataFileBytes: 16 * 1_024 * 1_024,
       maxIORegSnapshotsBytes: 32 * 1_024 * 1_024,
       maxRecoveryInputsBytes: 512 * 1_024 * 1_024,
       maxIPSWInputsBytes: 512 * 1_024 * 1_024,
       maxInstalledSystemWiFiBytes: 256 * 1_024 * 1_024,
-      maxTotalBundleBytes: 1_610_612_736
+      maxTotalBundleBytes: 1_073_741_824
     )
 
     public init(
       maxManifestBytes: UInt64 = 4 * 1_024 * 1_024,
       maxFileCount: Int = 4_096,
-      maxISCFactoryBytes: UInt64 = 1_073_741_824,
+      maxISCPartitionScanBytes: UInt64 = 1_073_741_824,
+      maxISCFactoryBytes: UInt64 = 64 * 1_024 * 1_024,
       maxFactoryMetadataFileBytes: UInt64 = 16 * 1_024 * 1_024,
       maxIORegSnapshotsBytes: UInt64 = 32 * 1_024 * 1_024,
       maxRecoveryInputsBytes: UInt64 = 512 * 1_024 * 1_024,
       maxIPSWInputsBytes: UInt64 = 512 * 1_024 * 1_024,
       maxInstalledSystemWiFiBytes: UInt64 = 256 * 1_024 * 1_024,
-      maxTotalBundleBytes: UInt64 = 1_610_612_736
+      maxTotalBundleBytes: UInt64 = 1_073_741_824
     ) {
       self.maxManifestBytes = maxManifestBytes
       self.maxFileCount = maxFileCount
+      self.maxISCPartitionScanBytes = maxISCPartitionScanBytes
       self.maxISCFactoryBytes = maxISCFactoryBytes
       self.maxFactoryMetadataFileBytes = maxFactoryMetadataFileBytes
       self.maxIORegSnapshotsBytes = maxIORegSnapshotsBytes
@@ -212,22 +234,26 @@
     }
   }
 
-  /// Allowlisted `Apple_APFS_ISC` and Mesa/ALS factory-cache captures.
+  /// Allowlisted `Apple_APFS_ISC` carved calibration and Mesa/ALS factory-cache
+  /// captures.
   ///
-  /// Explicitly excludes device-private root keys (`MSRk-*`, `apple/msrk-j700.bin`;
-  /// see `omarchy_asahi.py` `COLLECT_NEO_ROOT_KEY = False` and `architecture_review_plan.md`
-  /// §3.1.7). Only bounded `Apple_APFS_ISC` partition reads, `seal-*` (excluding
-  /// `*-current`), SHA-256-matched `trustobject-<sha256>` (plus optional matching
+  /// Explicitly excludes raw whole-partition `Apple_APFS_ISC` dumps (which could
+  /// contain the Hardware volume's `MSRk-*` private keys) and device-private root
+  /// keys (`MSRk-*`, `apple/msrk-j700.bin`; see `omarchy_asahi.py`
+  /// `COLLECT_NEO_ROOT_KEY = False` and `architecture_review_plan.md` §3.1.7).
+  /// Only the single carved `FSCl`/`FSC2` calibration record
+  /// (`isc_factory/mesa_calibration.der`), `seal-*` (excluding `*-current`),
+  /// SHA-256-matched `trustobject-<sha256>` (plus optional matching
   /// `trustobject-current`), and non-Neo `HmCA*` ALS records are admitted.
   public struct ISCFactoryCaptureSection: Codable, Equatable, Sendable {
-    public let iscPartitionImage: FirmwareCapturedFile?
+    public let mesaCalibrationRecord: FirmwareCapturedFile?
     public let sealRecord: FirmwareCapturedFile?
     public let trustObject: FirmwareCapturedFile?
     public let trustObjectCurrent: FirmwareCapturedFile?
     public let hmcaRecords: [FirmwareCapturedFile]
 
     enum CodingKeys: String, CaseIterable, CodingKey {
-      case iscPartitionImage = "isc_partition_image"
+      case mesaCalibrationRecord = "mesa_calibration_record"
       case sealRecord = "seal_record"
       case trustObject = "trust_object"
       case trustObjectCurrent = "trust_object_current"
@@ -235,13 +261,13 @@
     }
 
     public init(
-      iscPartitionImage: FirmwareCapturedFile? = nil,
+      mesaCalibrationRecord: FirmwareCapturedFile? = nil,
       sealRecord: FirmwareCapturedFile? = nil,
       trustObject: FirmwareCapturedFile? = nil,
       trustObjectCurrent: FirmwareCapturedFile? = nil,
       hmcaRecords: [FirmwareCapturedFile] = []
     ) {
-      self.iscPartitionImage = iscPartitionImage
+      self.mesaCalibrationRecord = mesaCalibrationRecord
       self.sealRecord = sealRecord
       self.trustObject = trustObject
       self.trustObjectCurrent = trustObjectCurrent
@@ -255,22 +281,36 @@
         context: "isc_factory"
       )
       let container = try decoder.container(keyedBy: CodingKeys.self)
-      iscPartitionImage = try container.decodeIfPresent(
+      mesaCalibrationRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
         FirmwareCapturedFile.self,
-        forKey: .iscPartitionImage
+        from: container,
+        forKey: .mesaCalibrationRecord,
+        context: "isc_factory"
       )
-      sealRecord = try container.decodeIfPresent(FirmwareCapturedFile.self, forKey: .sealRecord)
-      trustObject = try container.decodeIfPresent(FirmwareCapturedFile.self, forKey: .trustObject)
-      trustObjectCurrent = try container.decodeIfPresent(
+      sealRecord = try StrictJSONKeyValidator.decodeOptionalNoNull(
         FirmwareCapturedFile.self,
-        forKey: .trustObjectCurrent
+        from: container,
+        forKey: .sealRecord,
+        context: "isc_factory"
+      )
+      trustObject = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .trustObject,
+        context: "isc_factory"
+      )
+      trustObjectCurrent = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .trustObjectCurrent,
+        context: "isc_factory"
       )
       hmcaRecords = try container.decode([FirmwareCapturedFile].self, forKey: .hmcaRecords)
     }
 
     public var allFiles: [FirmwareCapturedFile] {
       var list: [FirmwareCapturedFile] = []
-      if let iscPartitionImage { list.append(iscPartitionImage) }
+      if let mesaCalibrationRecord { list.append(mesaCalibrationRecord) }
       if let sealRecord { list.append(sealRecord) }
       if let trustObject { list.append(trustObject) }
       if let trustObjectCurrent { list.append(trustObjectCurrent) }
@@ -321,18 +361,42 @@
         context: "ioreg_snapshots"
       )
       let container = try decoder.container(keyedBy: CodingKeys.self)
-      chosenPlist = try container.decodeIfPresent(FirmwareCapturedFile.self, forKey: .chosenPlist)
-      exbrightLSCIPlist = try container.decodeIfPresent(
+      chosenPlist = try StrictJSONKeyValidator.decodeOptionalNoNull(
         FirmwareCapturedFile.self,
-        forKey: .exbrightLSCIPlist
+        from: container,
+        forKey: .chosenPlist,
+        context: "ioreg_snapshots"
       )
-      alsPlist = try container.decodeIfPresent(FirmwareCapturedFile.self, forKey: .alsPlist)
-      wlanPlist = try container.decodeIfPresent(FirmwareCapturedFile.self, forKey: .wlanPlist)
-      armIOSPI2Plist = try container.decodeIfPresent(
+      exbrightLSCIPlist = try StrictJSONKeyValidator.decodeOptionalNoNull(
         FirmwareCapturedFile.self,
-        forKey: .armIOSPI2Plist
+        from: container,
+        forKey: .exbrightLSCIPlist,
+        context: "ioreg_snapshots"
       )
-      bwc2Record = try container.decodeIfPresent(FirmwareCapturedFile.self, forKey: .bwc2Record)
+      alsPlist = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .alsPlist,
+        context: "ioreg_snapshots"
+      )
+      wlanPlist = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .wlanPlist,
+        context: "ioreg_snapshots"
+      )
+      armIOSPI2Plist = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .armIOSPI2Plist,
+        context: "ioreg_snapshots"
+      )
+      bwc2Record = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .bwc2Record,
+        context: "ioreg_snapshots"
+      )
     }
 
     public var allFiles: [FirmwareCapturedFile] {
@@ -413,12 +477,14 @@
   /// live factory-cache directory — including device-private `MSRk-*` root keys
   /// alongside `HmCA*` ALS files. This contract explicitly breaks with that
   /// behavior: neither `ipswInputs` nor `iscFactory` ever captures or archives
-  /// the raw `com.apple.factorydata` directory or any device-private root key.
-  /// Only explicitly allowlisted `HmCA*` (for non-Neo ALS), `seal-*` + validated
-  /// `trustobject-*` (for Mesa FSC2 resealing), and `BWC2-*` (for MT7932) enter
-  /// the bundle as regular `0600` files, and FUD `.im4p` entries are materialized
-  /// as regular `0600` files (eliminating `.28/stub.py:443` symlinks and
-  /// `omarchy_apple_aea.py:687` live factory-data symlinks).
+  /// the raw `com.apple.factorydata` directory, whole raw `Apple_APFS_ISC`
+  /// partitions, or any device-private root key. Only explicitly allowlisted
+  /// `HmCA*` (for non-Neo ALS), carved `FSCl`/`FSC2` calibration records,
+  /// `seal-*` + validated `trustobject-*` (for Mesa FSC2 resealing), and
+  /// `BWC2-*` (for MT7932) enter the bundle as regular `0600` files, and FUD
+  /// `.im4p` entries are materialized as regular `0600` files (eliminating
+  /// `.28/stub.py:443` symlinks and `omarchy_apple_aea.py:687` live
+  /// factory-data symlinks).
   public struct IPSWInputsCaptureSection: Codable, Equatable, Sendable {
     public let fudFirmwareFiles: [FirmwareCapturedFile]
     public let kernelcache: FirmwareCapturedFile?
@@ -451,7 +517,12 @@
         [FirmwareCapturedFile].self,
         forKey: .fudFirmwareFiles
       )
-      kernelcache = try container.decodeIfPresent(FirmwareCapturedFile.self, forKey: .kernelcache)
+      kernelcache = try StrictJSONKeyValidator.decodeOptionalNoNull(
+        FirmwareCapturedFile.self,
+        from: container,
+        forKey: .kernelcache,
+        context: "ipsw_inputs"
+      )
       pinnedRadio25G83Files = try container.decode(
         [FirmwareCapturedFile].self,
         forKey: .pinnedRadio25G83Files
@@ -515,8 +586,13 @@
     case invalidCapturedFilePath(String)
     case forbiddenKeyFile(String)
     case disallowedFileInSection(section: String, path: String)
+    case invalidMesaCalibrationRecord(String)
+    case unpinned25G83RadioFile(path: String, detail: String)
     case categoryMismatch(
-      path: String, expected: FirmwareCaptureCategory, actual: FirmwareCaptureCategory)
+      path: String,
+      expected: FirmwareCaptureCategory,
+      actual: FirmwareCaptureCategory
+    )
     case duplicateCapturedPath(String)
     case invalidSHA256Format(String)
     case emptyCapturedFile(String)
@@ -563,6 +639,75 @@
   public struct FirmwareAcquisitionManifest: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
     public static let manifestFileName = "acquisition-manifest.json"
+
+    /// Authoritative Apple 25G83 Neo MT7932 radio file pins derived from
+    /// `Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/j700-25G83-ranges.json`
+    /// and `Engine/overlay/src/omarchy_apple_aea.py`.
+    public static let authoritative25G83RadioPins: [String: PinnedRadio25G83Pin] = {
+      let entries: [PinnedRadio25G83Pin] = [
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_W7932_2.bin",
+          sizeBytes: 1_190_788,
+          sha256: "aa9ca3443279aa2878ca8275e69829d429fa8856ca74b84da1f65f7c2da989d4"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin",
+          sizeBytes: 33_568,
+          sha256: "60e37f53dbc6d757c2a23fb125e53b0b04c0104be5315910885955d0f6b57379"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_PPR_MT7932.bin",
+          sizeBytes: 412,
+          sha256: "5b3193034aed2b73be88dc8074699992a04c0e450d051d52af44489093b9b1e8"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_wifi.cfg",
+          sizeBytes: 1_696,
+          sha256: "9f1adcb329c47a25421cad3ede473e1fdf41edb36f295f17f021d2689430899d"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_db.dat",
+          sizeBytes: 133_959,
+          sha256: "a61e0b70cbc9a381fc41ff9afa8f036cbd032cadad66209134d4a5adfa18c8b2"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_MT79x1.dat",
+          sizeBytes: 20_104_839,
+          sha256: "03ee51df5231d131c1976f1d2ea7f81a1396988e63a132a318a9893e8ef5ec38"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_SAR.dat",
+          sizeBytes: 153_930,
+          sha256: "d8dc9dfff2ad2d1ddf301d892e60c93f476603992f71de9e742194a395ca850d"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_2gCommonPath.dat",
+          sizeBytes: 48_957,
+          sha256: "43185e334cb074b9c89b71aa6440d5d22cc45e9d8dc1fdc66c8a4933f2376b6c"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "sunrise/IZUBA_TxPwrLimit_SDB.dat",
+          sizeBytes: 1_119,
+          sha256: "042906f4b23f05d82f211549b22f195a57d3437b137009fda0a0e40935abbfd0"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "bluetooth/MT7932B0_OS_TypeB_0.1.44.0_241001003711.bin",
+          sizeBytes: 603_360,
+          sha256: "01cce2cbcdaf712d0f44472260e4cf1cf129f3abf4be60c035b26a8cf2f7f76e"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "bluetooth/MT7932B1_OS_TypeB_0.1.133.0_260128190103.bin",
+          sizeBytes: 611_680,
+          sha256: "52d866cdd475875f7290ebea5529fda8dd72c2aec078266860993afe199f98e9"
+        ),
+        PinnedRadio25G83Pin(
+          relativeSubpath: "bluetooth/MT7932_PTB_IzubaA_0.1.0.0_20251021141303.ptx",
+          sizeBytes: 198,
+          sha256: "2d50c3e4f703f9705c39d050808f33232a5fe3b616e0f3b1444c8b30851656e7"
+        ),
+      ]
+      return Dictionary(uniqueKeysWithValues: entries.map { ($0.relativeSubpath, $0) })
+    }()
 
     public let schemaVersion: Int
     public let host: FirmwareHostMetadata
@@ -641,9 +786,14 @@
       return data
     }
 
-    /// Validates manifest schema, allowlists, forbidden key rules, trust object
-    /// invariants, and byte/file caps without touching the filesystem.
-    public func validateStructure(limits: FirmwareCaptureLimits = .default) throws {
+    /// Validates manifest schema, allowlists, forbidden key rules, authoritative
+    /// 25G83 pins, trust object invariants, and byte/file caps without touching
+    /// the filesystem.
+    public func validateStructure(
+      limits: FirmwareCaptureLimits = .default,
+      pinned25G83RadioPins: [String: PinnedRadio25G83Pin] =
+        FirmwareAcquisitionManifest.authoritative25G83RadioPins
+    ) throws {
       guard schemaVersion == Self.currentSchemaVersion else {
         throw FirmwareAcquisitionManifestError.unsupportedSchemaVersion(schemaVersion)
       }
@@ -684,7 +834,7 @@
         guard Self.isLowercaseSHA256Hex(file.sha256) else {
           throw FirmwareAcquisitionManifestError.invalidSHA256Format(file.relativePath)
         }
-        let lower = file.relativePath.lowercased()
+        let lower = file.relativePath.lowercased().decomposedStringWithCanonicalMapping
         if !seenExactPaths.insert(file.relativePath).inserted
           || !seenLowercasePaths.insert(lower).inserted
         {
@@ -727,15 +877,19 @@
         totalBytes = newTotal
       }
 
-      // 1. iscFactory strict allowlist
-      if let isc = iscFactory.iscPartitionImage {
-        guard isc.relativePath == "isc_factory/isc_partition.img" else {
+      // 1. iscFactory strict allowlist (carved calibration record only; NEVER raw ISC dumps)
+      if let mesaCal = iscFactory.mesaCalibrationRecord {
+        guard mesaCal.relativePath == "isc_factory/mesa_calibration.der" else {
           throw FirmwareAcquisitionManifestError.disallowedFileInSection(
-            section: "isc_factory.isc_partition_image",
-            path: isc.relativePath
+            section: "isc_factory.mesa_calibration_record",
+            path: mesaCal.relativePath
           )
         }
-        try record(isc, expectedCategory: .iscFactory)
+        try record(
+          mesaCal,
+          expectedCategory: .iscFactory,
+          maxFileBytes: limits.maxFactoryMetadataFileBytes
+        )
       }
       if let seal = iscFactory.sealRecord {
         let base = Self.basename(of: seal.relativePath)
@@ -953,6 +1107,25 @@
             path: file.relativePath
           )
         }
+        let subpath = String(file.relativePath.dropFirst("ipsw_inputs/radio_25g83/".count))
+        guard let pin = pinned25G83RadioPins[subpath] else {
+          throw FirmwareAcquisitionManifestError.unpinned25G83RadioFile(
+            path: file.relativePath,
+            detail: "not in pinned Apple 25G83 radio inventory"
+          )
+        }
+        guard file.sizeBytes == pin.sizeBytes else {
+          throw FirmwareAcquisitionManifestError.unpinned25G83RadioFile(
+            path: file.relativePath,
+            detail: "size \(file.sizeBytes) does not match pinned 25G83 size \(pin.sizeBytes)"
+          )
+        }
+        guard file.sha256 == pin.sha256 else {
+          throw FirmwareAcquisitionManifestError.unpinned25G83RadioFile(
+            path: file.relativePath,
+            detail: "sha256 does not match pinned 25G83 digest"
+          )
+        }
         try record(file, expectedCategory: .ipswInput)
       }
 
@@ -972,11 +1145,15 @@
     /// using descriptor-relative `O_NOFOLLOW | O_NONBLOCK`, `S_IFREG`,
     /// `st_nlink == 1`, `st_dev` containment, `0700` dir / `0600` file modes,
     /// per-category and total byte caps, exact SHA-256 verification of every
-    /// listed file, and rejection of unlisted/extra entries or forbidden keys.
+    /// listed file, strict carved Mesa calibration envelope validation,
+    /// authoritative 25G83 pin verification, and rejection of unlisted/extra
+    /// entries or forbidden keys.
     public static func validateBundle(
       at bundleURL: URL,
       expectedOwner: uid_t = geteuid(),
-      limits: FirmwareCaptureLimits = .default
+      limits: FirmwareCaptureLimits = .default,
+      pinned25G83RadioPins: [String: PinnedRadio25G83Pin] =
+        FirmwareAcquisitionManifest.authoritative25G83RadioPins
     ) throws -> AcquiredFirmwareBundle {
       let canonicalBundleURL = try FirmwareBundlePOSIX.validateNoSymlinkAncestors(
         for: bundleURL,
@@ -1047,12 +1224,13 @@
         throw FirmwareAcquisitionManifestError.invalidManifestJSON(error.localizedDescription)
       }
 
-      try manifest.validateStructure(limits: limits)
+      try manifest.validateStructure(limits: limits, pinned25G83RadioPins: pinned25G83RadioPins)
 
       var expectedByPath: [String: FirmwareCapturedFile] = [:]
       for file in manifest.allCapturedFiles {
         expectedByPath[file.relativePath] = file
       }
+      let mesaCalibrationPath = manifest.iscFactory.mesaCalibrationRecord?.relativePath
 
       var visitedPaths: Set<String> = []
       var seenInodes: Set<FirmwareBundlePOSIX.FileIdentity> = [
@@ -1207,11 +1385,24 @@
               )
             }
 
-            let (actualBytes, actualSHA) = try FirmwareBundlePOSIX.streamHashBoundedFile(
-              fd: fileFD,
-              relativePath: relPath,
-              maxBytes: expected.sizeBytes
-            )
+            let actualBytes: UInt64
+            let actualSHA: String
+            if relPath == mesaCalibrationPath {
+              let (calData, digest) = try FirmwareBundlePOSIX.readBoundedFileAndHash(
+                fd: fileFD,
+                relativePath: relPath,
+                maxBytes: expected.sizeBytes
+              )
+              actualBytes = UInt64(calData.count)
+              actualSHA = digest
+              try MesaCalibrationCarver.validateCalibrationBlob(calData)
+            } else {
+              (actualBytes, actualSHA) = try FirmwareBundlePOSIX.streamHashBoundedFile(
+                fd: fileFD,
+                relativePath: relPath,
+                maxBytes: expected.sizeBytes
+              )
+            }
             guard actualBytes == expected.sizeBytes else {
               throw FirmwareAcquisitionManifestError.sizeMismatch(
                 path: relPath,
@@ -1467,6 +1658,7 @@
       }
       for part in parts {
         guard !part.isEmpty,
+          part.utf8.count <= 255,
           part != ".",
           part != "..",
           !part.hasPrefix(".")
@@ -1493,7 +1685,264 @@
     }
   }
 
-  // MARK: - Strict JSON Duplicate & Unknown Key Validator
+  // MARK: - Pure-Swift Mesa Calibration Carver & Envelope Verifier (B1)
+
+  /// Extracts and validates ONLY signed `FSC2` (`IMG4`) or `FSCl` (`comb`)
+  /// Mesa calibration records from an in-memory `Apple_APFS_ISC` scan so raw
+  /// ISC partition dumps and device-private `MSRk-*` root keys NEVER cross the
+  /// acquisition seam onto disk.
+  public enum MesaCalibrationCarver {
+    public static let maxCalibrationBytes = 16 * 1_024 * 1_024
+
+    private struct DERElement {
+      let tag: UInt8
+      let contentStart: Int
+      let end: Int
+    }
+
+    /// Carves the single distinct signed `FSC2` `IMG4` or `FSCl` `comb`
+    /// calibration record from `container` (matching `omarchy_mesa.py:236-326`).
+    public static func extractSingleCalibration(from container: Data) throws -> Data {
+      let bytes = [UInt8](container)
+      var found: Set<Data> = []
+      found.formUnion(findFSC2IMG4(in: bytes))
+      found.formUnion(findFSClComb(in: bytes))
+      guard found.count == 1, let sole = found.first else {
+        throw FirmwareAcquisitionManifestError.invalidMesaCalibrationRecord(
+          "expected one signed FSCl/FSC2 calibration, found \(found.count)"
+        )
+      }
+      try validateCalibrationBlob(sole)
+      return sole
+    }
+
+    /// Validates that `data` is EXACTLY one complete `FSC2` `IMG4` or `FSCl`
+    /// `comb` calibration record with zero leading/trailing bytes and NOT an
+    /// `MSRk` or whole-partition payload.
+    public static func validateCalibrationBlob(_ data: Data) throws {
+      guard !data.isEmpty, data.count <= maxCalibrationBytes else {
+        throw FirmwareAcquisitionManifestError.invalidMesaCalibrationRecord(
+          "calibration size out of bounds"
+        )
+      }
+      let bytes = [UInt8](data)
+      guard let outer = parseTLV(bytes, at: 0), outer.tag == 0x30, outer.end == bytes.count else {
+        throw FirmwareAcquisitionManifestError.invalidMesaCalibrationRecord(
+          "mesa_calibration.der is not a single complete DER SEQUENCE"
+        )
+      }
+      if isStandaloneFSC2IMG4(bytes, start: 0, outer: outer) {
+        return
+      }
+      if isCompleteFSClComb(bytes, start: 0, outer: outer) {
+        return
+      }
+      throw FirmwareAcquisitionManifestError.invalidMesaCalibrationRecord(
+        "mesa_calibration.der is neither a signed FSC2 IMG4 nor a signed FSCl comb record"
+      )
+    }
+
+    private static func parseTLV(_ bytes: [UInt8], at start: Int) -> DERElement? {
+      guard start >= 0, start + 2 <= bytes.count else { return nil }
+      let tag = bytes[start]
+      let lenByte = bytes[start + 1]
+      let length: Int
+      let headerLen: Int
+      if lenByte < 0x80 {
+        length = Int(lenByte)
+        headerLen = 2
+      } else {
+        let count = Int(lenByte & 0x7F)
+        guard (1...4).contains(count), start + 2 + count <= bytes.count else { return nil }
+        guard bytes[start + 2] != 0 else { return nil }
+        var acc = 0
+        for i in 0..<count {
+          acc = (acc << 8) | Int(bytes[start + 2 + i])
+        }
+        guard acc >= 0x80 else { return nil }
+        length = acc
+        headerLen = 2 + count
+      }
+      guard length <= bytes.count - (start + headerLen) else { return nil }
+      return DERElement(
+        tag: tag,
+        contentStart: start + headerLen,
+        end: start + headerLen + length
+      )
+    }
+
+    private static func parseChildren(_ bytes: [UInt8], start: Int, end: Int) -> [DERElement]? {
+      var cursor = start
+      var result: [DERElement] = []
+      while cursor < end {
+        guard result.count < 1_024, let child = parseTLV(bytes, at: cursor), child.end <= end else {
+          return nil
+        }
+        result.append(child)
+        cursor = child.end
+      }
+      return result
+    }
+
+    private static func ia5Equals(_ bytes: [UInt8], _ el: DERElement, _ ascii: String) -> Bool {
+      guard el.tag == 0x16 else { return false }
+      let expected = Array(ascii.utf8)
+      guard el.end - el.contentStart == expected.count else { return false }
+      return bytes[el.contentStart..<el.end].elementsEqual(expected)
+    }
+
+    private static func containsSubsequence(
+      _ bytes: [UInt8],
+      range: Range<Int>,
+      needle: [UInt8]
+    ) -> Bool {
+      guard !needle.isEmpty, range.count >= needle.count else { return false }
+      let lastStart = range.upperBound - needle.count
+      for idx in range.lowerBound...lastStart {
+        if bytes[idx..<(idx + needle.count)].elementsEqual(needle) {
+          return true
+        }
+      }
+      return false
+    }
+
+    private static func isStandaloneFSC2IMG4(
+      _ bytes: [UInt8],
+      start: Int,
+      outer: DERElement
+    ) -> Bool {
+      guard let parts = parseChildren(bytes, start: outer.contentStart, end: outer.end),
+        parts.count >= 3,
+        ia5Equals(bytes, parts[0], "IMG4"),
+        parts[1].tag == 0x30,
+        parts[2].tag == 0xA0,
+        let im4p = parseChildren(bytes, start: parts[1].contentStart, end: parts[1].end),
+        im4p.count == 4,
+        ia5Equals(bytes, im4p[0], "IM4P"),
+        ia5Equals(bytes, im4p[1], "FSC2"),
+        im4p[2].tag == 0x16,
+        im4p[2].end > im4p[2].contentStart,
+        im4p[3].tag == 0x04,
+        im4p[3].end > im4p[3].contentStart
+      else {
+        return false
+      }
+      let calbEnd = min(im4p[3].end, im4p[3].contentStart + 256)
+      guard
+        containsSubsequence(
+          bytes, range: im4p[3].contentStart..<calbEnd, needle: Array("CALB".utf8)),
+        containsSubsequence(
+          bytes, range: parts[2].contentStart..<parts[2].end, needle: Array("IM4M".utf8))
+      else {
+        return false
+      }
+      return true
+    }
+
+    private static func isCompleteFSClComb(
+      _ bytes: [UInt8],
+      start: Int,
+      outer: DERElement
+    ) -> Bool {
+      guard let fields = parseChildren(bytes, start: outer.contentStart, end: outer.end),
+        fields.count == 3,
+        ia5Equals(bytes, fields[0], "comb"),
+        fields[1].tag == 0x30,
+        fields[2].tag == 0x30,
+        let fdrd = parseChildren(bytes, start: fields[1].contentStart, end: fields[1].end),
+        let secb = parseChildren(bytes, start: fields[2].contentStart, end: fields[2].end),
+        fdrd.count == 2,
+        ia5Equals(bytes, fdrd[0], "fdrd"),
+        fdrd[1].tag == 0x04,
+        !secb.isEmpty,
+        ia5Equals(bytes, secb[0], "secb"),
+        let image = parseTLV(bytes, at: fdrd[1].contentStart),
+        image.tag == 0x30,
+        image.end == fdrd[1].end,
+        let parts = parseChildren(bytes, start: image.contentStart, end: image.end),
+        parts.count >= 2,
+        ia5Equals(bytes, parts[0], "IMG4"),
+        parts[1].tag == 0x30,
+        let im4p = parseChildren(bytes, start: parts[1].contentStart, end: parts[1].end),
+        im4p.count >= 4,
+        ia5Equals(bytes, im4p[0], "IM4P"),
+        ia5Equals(bytes, im4p[1], "FSCl"),
+        im4p[2].tag == 0x16,
+        im4p[3].tag == 0x04
+      else {
+        return false
+      }
+      let calbEnd = min(im4p[3].end, im4p[3].contentStart + 64)
+      guard
+        containsSubsequence(
+          bytes, range: im4p[3].contentStart..<calbEnd, needle: Array("CALB".utf8)),
+        containsSubsequence(bytes, range: parts[1].end..<image.end, needle: Array("IM4M".utf8)),
+        containsSubsequence(bytes, range: parts[1].end..<image.end, needle: Array("FSCl".utf8))
+      else {
+        return false
+      }
+      return true
+    }
+
+    private static func findMarkerIndices(in bytes: [UInt8], marker: [UInt8]) -> [Int] {
+      guard !marker.isEmpty, bytes.count >= marker.count else { return [] }
+      var matches: [Int] = []
+      let first = marker[0]
+      let limit = bytes.count - marker.count
+      var idx = 0
+      while idx <= limit {
+        if bytes[idx] == first && bytes[idx..<(idx + marker.count)].elementsEqual(marker) {
+          matches.append(idx)
+        }
+        idx += 1
+      }
+      return matches
+    }
+
+    private static func findFSC2IMG4(in bytes: [UInt8]) -> Set<Data> {
+      let marker: [UInt8] = [0x16, 0x04, 0x49, 0x4D, 0x47, 0x34]  // \x16\x04IMG4
+      var found: Set<Data> = []
+      for at in findMarkerIndices(in: bytes, marker: marker) {
+        for header in 2...6 {
+          let start = at - header
+          guard start >= 0, bytes[start] == 0x30,
+            let outer = parseTLV(bytes, at: start),
+            outer.contentStart == at,
+            outer.end - start <= maxCalibrationBytes
+          else {
+            continue
+          }
+          if isStandaloneFSC2IMG4(bytes, start: start, outer: outer) {
+            found.insert(Data(bytes[start..<outer.end]))
+          }
+        }
+      }
+      return found
+    }
+
+    private static func findFSClComb(in bytes: [UInt8]) -> Set<Data> {
+      let marker: [UInt8] = [0x16, 0x04, 0x63, 0x6F, 0x6D, 0x62]  // \x16\x04comb
+      var found: Set<Data> = []
+      for at in findMarkerIndices(in: bytes, marker: marker) {
+        for header in 2...6 {
+          let start = at - header
+          guard start >= 0, bytes[start] == 0x30,
+            let outer = parseTLV(bytes, at: start),
+            outer.contentStart == at,
+            outer.end - start <= maxCalibrationBytes
+          else {
+            continue
+          }
+          if isCompleteFSClComb(bytes, start: start, outer: outer) {
+            found.insert(Data(bytes[start..<outer.end]))
+          }
+        }
+      }
+      return found
+    }
+  }
+
+  // MARK: - Strict JSON Duplicate, Unknown Key, and Explicit Null Validator
 
   enum StrictJSONKeyValidator {
     static func rejectUnknownKeys(
@@ -1508,6 +1957,25 @@
           "unknown key \(context).\(key.stringValue)"
         )
       }
+    }
+
+    /// Decodes an optional typed property while rejecting explicit JSON `null`
+    /// consistently across Swift and Python (absent key -> `nil`; explicit `null` -> error).
+    static func decodeOptionalNoNull<T: Decodable, Key: CodingKey>(
+      _ type: T.Type,
+      from container: KeyedDecodingContainer<Key>,
+      forKey key: Key,
+      context: String
+    ) throws -> T? {
+      guard container.contains(key) else {
+        return nil
+      }
+      if try container.decodeNil(forKey: key) {
+        throw FirmwareAcquisitionManifestError.invalidManifestJSON(
+          "explicit null is forbidden for \(context).\(key.stringValue)"
+        )
+      }
+      return try container.decode(type, forKey: key)
     }
 
     /// Recursively scans raw UTF-8 JSON bytes and rejects duplicate object keys
@@ -1954,29 +2422,105 @@
       return String(decoding: utf8Bytes, as: UTF8.self)
     }
 
+    private static func existingIdentity(at path: String) -> FileIdentity? {
+      var st = stat()
+      guard lstat(path, &st) == 0 else { return nil }
+      return FileIdentity(dev: st.st_dev, ino: st.st_ino)
+    }
+
+    private static func ancestorIdentities(for url: URL) -> Set<FileIdentity> {
+      var result: Set<FileIdentity> = []
+      var cur = url.standardizedFileURL
+      for _ in 0..<512 {
+        if let id = existingIdentity(at: cur.path) {
+          result.insert(id)
+        }
+        let parent = cur.deletingLastPathComponent()
+        if parent.path == cur.path { break }
+        cur = parent
+      }
+      return result
+    }
+
+    /// Detects path equality or containment across exact, case-folded / Unicode
+    /// normalized, and `(st_dev, st_ino)` ancestor aliases (APFS safe, matching
+    /// `omarchy_stub_worker.py:1472-1490`).
     static func pathsOverlap(_ lhs: URL, _ rhs: URL) -> Bool {
-      let a = (realpathString(at: lhs.path) ?? lhs.standardizedFileURL.path)
-        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-      let b = (realpathString(at: rhs.path) ?? rhs.standardizedFileURL.path)
-        .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-      if a == b { return true }
-      if a.isEmpty || b.isEmpty { return true }
-      return a.hasPrefix(b + "/") || b.hasPrefix(a + "/")
+      let aPath = realpathString(at: lhs.path) ?? lhs.standardizedFileURL.path
+      let bPath = realpathString(at: rhs.path) ?? rhs.standardizedFileURL.path
+
+      func trimmed(_ p: String) -> String {
+        p.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+      }
+      let aExact = trimmed(aPath)
+      let bExact = trimmed(bPath)
+      if aExact == bExact || aExact.isEmpty || bExact.isEmpty { return true }
+      if aExact.hasPrefix(bExact + "/") || bExact.hasPrefix(aExact + "/") { return true }
+
+      // APFS case-insensitive & Unicode-normalized containment check.
+      let aNorm = aExact.lowercased().decomposedStringWithCanonicalMapping
+      let bNorm = bExact.lowercased().decomposedStringWithCanonicalMapping
+      if aNorm == bNorm || aNorm.hasPrefix(bNorm + "/") || bNorm.hasPrefix(aNorm + "/") {
+        return true
+      }
+
+      // Physical (st_dev, st_ino) ancestor containment check.
+      let aURL = URL(fileURLWithPath: aPath)
+      let bURL = URL(fileURLWithPath: bPath)
+      if let idA = existingIdentity(at: aPath), ancestorIdentities(for: bURL).contains(idA) {
+        return true
+      }
+      if let idB = existingIdentity(at: bPath), ancestorIdentities(for: aURL).contains(idB) {
+        return true
+      }
+      let parentA = existingIdentity(at: aURL.deletingLastPathComponent().path)
+      let parentB = existingIdentity(at: bURL.deletingLastPathComponent().path)
+      if let parentA, parentA == parentB {
+        let leafA = aURL.lastPathComponent.lowercased().decomposedStringWithCanonicalMapping
+        let leafB = bURL.lastPathComponent.lowercased().decomposedStringWithCanonicalMapping
+        if leafA == leafB {
+          return true
+        }
+      }
+      return false
     }
 
     static func removeTreeDescriptorRelative(parentFD: Int32, name: String) {
+      _ = removeTreeDescriptorRelativeCollectingErrors(parentFD: parentFD, name: name)
+    }
+
+    static func removeTreeDescriptorRelativeCollectingErrors(
+      parentFD: Int32,
+      name: String
+    ) -> [String] {
       var st = stat()
-      guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+      if fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+        if errno == ENOENT { return [] }
+        return ["fstatat(\(name)): errno=\(errno)"]
+      }
       if (st.st_mode & S_IFMT) != S_IFDIR {
-        _ = unlinkat(parentFD, name, 0)
-        return
+        if unlinkat(parentFD, name, 0) != 0 && errno != ENOENT {
+          return ["unlinkat(\(name)): errno=\(errno)"]
+        }
+        return []
       }
       let dirFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-      guard dirFD >= 0 else { return }
+      guard dirFD >= 0 else {
+        if errno == ENOENT { return [] }
+        return ["openat(\(name)): errno=\(errno)"]
+      }
+      var errors: [String] = []
       let dupFD = dup(dirFD)
       if dupFD >= 0, let stream = fdopendir(dupFD) {
         var children: [String] = []
-        while let ent = readdir(stream) {
+        while true {
+          errno = 0
+          guard let ent = readdir(stream) else {
+            if errno != 0 {
+              errors.append("readdir(\(name)): errno=\(errno)")
+            }
+            break
+          }
           let child = withUnsafePointer(to: ent.pointee.d_name) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
               String(cString: $0)
@@ -1988,13 +2532,23 @@
         }
         closedir(stream)
         for child in children {
-          removeTreeDescriptorRelative(parentFD: dirFD, name: child)
+          errors.append(
+            contentsOf: removeTreeDescriptorRelativeCollectingErrors(
+              parentFD: dirFD,
+              name: child
+            )
+          )
         }
-      } else if dupFD >= 0 {
-        Darwin.close(dupFD)
+      } else {
+        let err = errno
+        if dupFD >= 0 { Darwin.close(dupFD) }
+        errors.append("fdopendir(\(name)): errno=\(err)")
       }
       Darwin.close(dirFD)
-      _ = unlinkat(parentFD, name, AT_REMOVEDIR)
+      if unlinkat(parentFD, name, AT_REMOVEDIR) != 0 && errno != ENOENT {
+        errors.append("rmdir(\(name)): errno=\(errno)")
+      }
+      return errors
     }
   }
 #endif
