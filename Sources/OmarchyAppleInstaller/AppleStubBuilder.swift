@@ -3439,9 +3439,11 @@
       )
       var wroteVolumeIcon = false
       if let assetsDir = request.assetsDirectory {
-        let logoBytes = try StubFilesystemGuard.readBoundedRegularFile(
-          at: assetsDir.appendingPathComponent("logo.icns", isDirectory: false),
-          maximumBytes: 16 * 1_024 * 1_024
+        let logoBytes = try StubFilesystemGuard.readRelativeRegularFile(
+          under: assetsDir,
+          components: ["logo.icns"],
+          maximumBytes: 16 * 1_024 * 1_024,
+          requireTrustedAsset: true
         )
         try StubFilesystemGuard.atomicWriteFile(logoBytes, to: volumeIconURL, mode: 0o644)
         wroteVolumeIcon = true
@@ -3779,12 +3781,11 @@
       )
       let iaPhysicalMediaData: Data
       if let assetsDir = request.assetsDirectory {
-        iaPhysicalMediaData = try StubFilesystemGuard.readBoundedRegularFile(
-          at:
-            assetsDir
-            .appendingPathComponent("step2", isDirectory: true)
-            .appendingPathComponent("IAPhysicalMedia.plist", isDirectory: false),
-          maximumBytes: 1_048_576
+        iaPhysicalMediaData = try StubFilesystemGuard.readRelativeRegularFile(
+          under: assetsDir,
+          components: ["step2", "IAPhysicalMedia.plist"],
+          maximumBytes: 1_048_576,
+          requireTrustedAsset: true
         )
       } else {
         iaPhysicalMediaData = Self.defaultIAPhysicalMediaPlist
@@ -4692,39 +4693,25 @@
       defer { StubFilesystemGuard.closeFD(rootFD) }
       try StubFilesystemGuard.validateAssetStat(fd: rootFD, label: "assetsDirectory")
 
-      let requiredFiles = [
-        ["logo.icns"],
-        ["step2", "IAPhysicalMedia.plist"],
-        ["step2", "Finish Installation.app", "Contents", "Info.plist"],
-        ["step2", "Finish Installation.app", "Contents", "MacOS", "step2_launcher.sh"],
+      let requiredFiles: [(components: [String], requireExecutable: Bool)] = [
+        (["logo.icns"], false),
+        (["step2", "IAPhysicalMedia.plist"], false),
+        (["step2", "Finish Installation.app", "Contents", "Info.plist"], false),
+        (["step2", "Finish Installation.app", "Contents", "MacOS", "step2_launcher.sh"], true),
       ]
-      for components in requiredFiles {
+      for item in requiredFiles {
         let data = try StubFilesystemGuard.readRelativeRegularFile(
           under: assetsDir,
-          components: components,
-          maximumBytes: 32 * 1_024 * 1_024
+          components: item.components,
+          maximumBytes: 32 * 1_024 * 1_024,
+          requireTrustedAsset: true,
+          requireOwnerExecutable: item.requireExecutable
         )
         guard !data.isEmpty else {
           throw AppleStubBuilderError.unsafeFilesystemPath(
-            "required asset is empty: \(components.joined(separator: "/"))"
+            "required asset is empty: \(item.components.joined(separator: "/"))"
           )
         }
-      }
-      let launcherURL =
-        assetsDir
-        .appendingPathComponent("step2", isDirectory: true)
-        .appendingPathComponent("Finish Installation.app", isDirectory: true)
-        .appendingPathComponent("Contents", isDirectory: true)
-        .appendingPathComponent("MacOS", isDirectory: true)
-        .appendingPathComponent("step2_launcher.sh", isDirectory: false)
-      var st = stat()
-      guard lstat(launcherURL.path, &st) == 0,
-        (st.st_mode & S_IFMT) == S_IFREG,
-        (st.st_mode & S_IXUSR) != 0
-      else {
-        throw AppleStubBuilderError.unsafeFilesystemPath(
-          "step2_launcher.sh must be an owner-executable regular file"
-        )
       }
     }
 
@@ -4750,14 +4737,17 @@
         infoPlistData = try StubFilesystemGuard.readRelativeRegularFile(
           under: assetsDir,
           components: ["step2", "Finish Installation.app", "Contents", "Info.plist"],
-          maximumBytes: 1_048_576
+          maximumBytes: 1_048_576,
+          requireTrustedAsset: true
         )
         launcherData = try StubFilesystemGuard.readRelativeRegularFile(
           under: assetsDir,
           components: [
             "step2", "Finish Installation.app", "Contents", "MacOS", "step2_launcher.sh",
           ],
-          maximumBytes: 1_048_576
+          maximumBytes: 1_048_576,
+          requireTrustedAsset: true,
+          requireOwnerExecutable: true
         )
       } else {
         infoPlistData = Self.defaultFinishInstallationInfoPlist
@@ -5559,13 +5549,18 @@
     static func readRelativeRegularFile(
       under root: URL,
       components: [String],
-      maximumBytes: Int
+      maximumBytes: Int,
+      requireTrustedAsset: Bool = false,
+      requireOwnerExecutable: Bool = false
     ) throws -> Data {
       guard let fileName = components.last else {
         throw AppleStubBuilderError.unsafeFilesystemPath("empty relative path")
       }
       var dirFD = try openDirectoryFD(at: root, requirePrivate0700: false)
       defer { closeFD(dirFD) }
+      if requireTrustedAsset {
+        try validateAssetStat(fd: dirFD, label: root.lastPathComponent)
+      }
 
       for component in components.dropLast() {
         let nextFD = openat(
@@ -5578,12 +5573,34 @@
             "cannot open subdirectory \(component) safely"
           )
         }
+        if requireTrustedAsset {
+          do {
+            try validateAssetStat(fd: nextFD, label: component)
+          } catch {
+            closeFD(nextFD)
+            throw error
+          }
+        }
         closeFD(dirFD)
         dirFD = nextFD
       }
 
       let fileFD = try openRegularReadOnlyAt(parentFD: dirFD, name: fileName)
       defer { closeFD(fileFD) }
+      if requireTrustedAsset {
+        try validateAssetStat(fd: fileFD, label: components.joined(separator: "/"))
+      }
+      if requireOwnerExecutable {
+        var st = stat()
+        guard fstat(fileFD, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFREG,
+          (st.st_mode & S_IXUSR) != 0
+        else {
+          throw AppleStubBuilderError.unsafeFilesystemPath(
+            "\(fileName) must be an owner-executable regular file"
+          )
+        }
+      }
       return try readBoundedFD(fileFD, maximumBytes: maximumBytes)
     }
 

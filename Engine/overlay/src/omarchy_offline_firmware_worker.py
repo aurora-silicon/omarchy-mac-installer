@@ -2117,7 +2117,7 @@ def execute_offline_parse(
                         )
                     except omarchy_wifi.WiFiError as error:
                         radios.error = omarchy_wifi.WiFiError(f"{machine}: {error}")
-                elif not is_neo and ("wifi" in required_peripherals or "bluetooth" in required_peripherals):
+                elif not is_neo:
                     raise OfflineWorkerError(
                         "wifi_firmware_failed",
                         "required Broadcom wlan ioreg snapshot (wlan_plist) is missing",

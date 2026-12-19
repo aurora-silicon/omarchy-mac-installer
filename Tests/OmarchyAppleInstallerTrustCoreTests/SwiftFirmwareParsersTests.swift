@@ -302,6 +302,20 @@
       XCTAssertEqual(
         try ASN1DERDecoder.decodeBitString(in: seq, element: kids[10]), Data([0x0A]))
 
+      // Multi-byte DER BIT STRING with non-4 unusedBits verifies complementary (8 - unusedBits) carry shift.
+      let multiBits3 = Data([0x03, 0x03, 0x03, 0xAB, 0xC0])
+      let multiBits3El = try ASN1DERDecoder.decodeElement(in: multiBits3, at: 0)
+      XCTAssertEqual(
+        try ASN1DERDecoder.decodeBitString(in: multiBits3, element: multiBits3El),
+        Data([0x15, 0x78])
+      )
+      let multiBits1 = Data([0x03, 0x03, 0x01, 0x81, 0xFE])
+      let multiBits1El = try ASN1DERDecoder.decodeElement(in: multiBits1, at: 0)
+      XCTAssertEqual(
+        try ASN1DERDecoder.decodeBitString(in: multiBits1, element: multiBits1El),
+        Data([0x40, 0xFF])
+      )
+
       // P2: Numeric base-128 high-tag DER encoder round-trip across boundary tag numbers (including 10-septet UInt64!)
       for tagNum: UInt64 in [0, 30, 31, 127, 128, 0x3FFF, 0x1234_5678, UInt64(1) << 63, UInt64.max]
       {

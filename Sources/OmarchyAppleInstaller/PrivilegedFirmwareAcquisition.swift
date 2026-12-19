@@ -422,7 +422,23 @@
           }
           throw error
         }
+        let effectiveData: Data?
         if let data = snapshotData {
+          effectiveData = data
+        } else if !isNeo && kind == .wlan {
+          // Record a successful empty WLAN IORegistry query explicitly so offline
+          // parsers can distinguish "no Broadcom radio present" from "missing snapshot".
+          effectiveData = Data(
+            """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0"><array/></plist>
+            """.utf8
+          )
+        } else {
+          effectiveData = nil
+        }
+        if let data = effectiveData {
           guard !data.isEmpty else {
             if isNeo && kind == .chosen && !neoRadioRequired { continue }
             if isNeo && kind == .armIOSPI2 && !neoTouchIDRequired { continue }

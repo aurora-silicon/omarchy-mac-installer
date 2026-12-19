@@ -140,9 +140,18 @@ jobs:
           DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer bash Engine/RestoreImage/build.sh "$RUNNER_TEMP/installer-ci/restore-image-bin" 2>&1 | tee "$RUNNER_TEMP/installer-ci/restore-image-reproduce.log"
           cmp "$RUNNER_TEMP/installer-ci/restore-image-bin/omarchy-restore-image" Engine/RestoreImage/bin/omarchy-restore-image
           python3 Engine/verify-restore-image.py
+      - name: Reproduce the pinned installer engine
+        run: |
+          python3 Engine/prepare-engine.py --output Engine/artifacts
+          # Notarization refuses native code the app's signing cannot reach.
+          python3 Engine/verify-engine-macho.py --signatures Engine/artifacts/*.tar.gz
       - name: Run debug Swift tests
+        env:
+          OMARCHY_REQUIRE_ENGINE_28: '1'
         run: xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug 2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-debug.log"
       - name: Run release Swift tests
+        env:
+          OMARCHY_REQUIRE_ENGINE_28: '1'
         run: xcodebuildmcp swift-package test --package-path "$PWD" --configuration release 2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-release.log"
       - name: Build Recovery enrollment app and run its standalone fixtures
         run: bash Recovery/build-app.sh recovery "$RUNNER_TEMP/installer-ci/recovery-enrollment" 2>&1 | tee "$RUNNER_TEMP/installer-ci/recovery-enrollment.log"
@@ -158,11 +167,6 @@ jobs:
           retention-days: 7
       - name: Build Recovery preview
         run: OMARCHY_RECOVERY_BUILD=preview xcodebuildmcp swift-package build --package-path "$PWD/Recovery" --configuration release 2>&1 | tee "$RUNNER_TEMP/installer-ci/recovery-preview.log"
-      - name: Reproduce the pinned installer engine
-        run: |
-          python3 Engine/prepare-engine.py --output Engine/artifacts
-          # Notarization refuses native code the app's signing cannot reach.
-          python3 Engine/verify-engine-macho.py --signatures Engine/artifacts/*.tar.gz
       - name: Assemble and inspect the app bundle
         run: |
           source Packaging/identity.conf

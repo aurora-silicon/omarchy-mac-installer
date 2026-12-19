@@ -428,7 +428,7 @@
       var removedBits: UInt8 = 0
       for index in remaining.indices {
         let byte = remaining[index]
-        remaining[index] = (byte >> unusedBits) | (removedBits << unusedBits)
+        remaining[index] = (byte >> unusedBits) | (removedBits << (8 - unusedBits))
         removedBits = byte & bitmask
       }
       return Data(remaining)

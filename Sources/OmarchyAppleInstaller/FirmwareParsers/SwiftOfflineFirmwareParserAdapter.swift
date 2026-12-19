@@ -338,7 +338,7 @@
         } catch {
           wlanBoardError = "\(machine): \(error)"
         }
-      } else if !isNeo && (required.contains(.wifi) || required.contains(.bluetooth)) {
+      } else if !isNeo {
         throw parserFailure(
           code: "wifi_firmware_failed",
           message: "required Broadcom wlan ioreg snapshot (wlan_plist) is missing"

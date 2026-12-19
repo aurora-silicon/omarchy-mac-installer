@@ -2009,11 +2009,11 @@
         }
       }
 
-      if host.deviceClass != "j700ap" && (required.contains(.wifi) || required.contains(.bluetooth))
-      {
+      if host.deviceClass != "j700ap" {
         guard bundle.manifest.ioregSnapshots.wlanPlist != nil else {
           throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
-            peripheral: required.contains(.wifi) ? "wifi" : "bluetooth",
+            peripheral: required.contains(.bluetooth) && !required.contains(.wifi)
+              ? "bluetooth" : "wifi",
             missingFiles: ["ioreg_snapshots/wlan.plist"]
           )
         }
@@ -2046,13 +2046,18 @@
         }
       }
       if required.contains(.multitouch) {
-        let hasMT = names.contains {
-          ($0.hasPrefix("apple/tpmtfw-") || $0.hasPrefix("apple/dfrmtfw-")) && $0.hasSuffix(".bin")
+        let machine =
+          host.deviceClass.hasSuffix("ap")
+          ? String(host.deviceClass.dropLast(2)) : host.deviceClass
+        var expectedMT = ["apple/tpmtfw-\(machine).bin"]
+        if machine == "j293" || machine == "j493" {
+          expectedMT.append("apple/dfrmtfw-\(machine).bin")
         }
-        if !hasMT {
+        let missingMT = expectedMT.filter { !names.contains($0) }
+        if !missingMT.isEmpty {
           throw OfflineFirmwareParserError.missingRequiredPeripheralFirmware(
             peripheral: "multitouch",
-            missingFiles: ["apple/tpmtfw-*.bin"]
+            missingFiles: missingMT
           )
         }
       }

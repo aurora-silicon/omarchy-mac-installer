@@ -674,6 +674,9 @@ class BundleValidationSecurityTests(unittest.TestCase):
 
     def _populate_minimal_valid_bundle(self):
         m = _base_manifest()
+        m["ioreg_snapshots"]["wlan_plist"] = _write_bundle_file(
+            self.bundle, "ioreg_snapshots/wlan.plist", plistlib.dumps([]), "ioreg_snapshot"
+        )
         m["recovery_inputs"]["bluetooth_files"].append(
             _write_bundle_file(
                 self.bundle,
@@ -1212,6 +1215,9 @@ class BoardFamilyAndPeripheralRulesTests(unittest.TestCase):
         m = _base_manifest(
             required_peripherals=["multitouch", "als", "asmedia"],
         )
+        m["ioreg_snapshots"]["wlan_plist"] = _write_bundle_file(
+            bundle, "ioreg_snapshots/wlan.plist", plistlib.dumps([]), "ioreg_snapshot"
+        )
         m["recovery_inputs"]["multitouch_files"] = [
             _write_bundle_file(
                 bundle,
@@ -1240,7 +1246,7 @@ class BoardFamilyAndPeripheralRulesTests(unittest.TestCase):
         self.assertIn("asmedia/asm2214a-apple.bin", manifest_text)
         self.assertIn("kernel_firmware_optional_unavailable", {w["code"] for w in payload["warnings"]})
 
-        # 2. Non-Neo required wifi with missing wlan_plist fails closed (B7b)
+        # 2. Non-Neo missing wlan_plist fails closed (both with required wifi and with empty required_peripherals)
         b2, o2, r2 = self._new_dirs("no-wlan-plist")
         m2 = _base_manifest(required_peripherals=["wifi"])
         m2["recovery_inputs"]["wifi_files"] = [
@@ -1251,9 +1257,19 @@ class BoardFamilyAndPeripheralRulesTests(unittest.TestCase):
         self.assertEqual(rc2, 1)
         self.assertEqual(payload2["error"]["code"], "wifi_firmware_failed")
 
+        b2b, o2b, r2b = self._new_dirs("no-wlan-plist-empty-req")
+        m2b = _base_manifest(required_peripherals=[])
+        _write_manifest(b2b, m2b)
+        rc2b, payload2b = self._run_with_subprocess_banned(b2b, o2b, r2b)
+        self.assertEqual(rc2b, 1)
+        self.assertEqual(payload2b["error"]["code"], "wifi_firmware_failed")
+
         # 3. Non-Neo required als with HmCA alone (missing aop-als-cal.bin) fails closed (B7c)
         b3, o3, r3 = self._new_dirs("hmca-only-als")
         m3 = _base_manifest(required_peripherals=["als"])
+        m3["ioreg_snapshots"]["wlan_plist"] = _write_bundle_file(
+            b3, "ioreg_snapshots/wlan.plist", plistlib.dumps([]), "ioreg_snapshot"
+        )
         m3["isc_factory"]["hmca_records"] = [
             _write_bundle_file(b3, "isc_factory/hmca/HmCA0001", b"HMCA_ONLY", "isc_factory")
         ]
@@ -1407,6 +1423,9 @@ class AtomicResultRollbackTests(unittest.TestCase):
         self.result_file = self.result_dir / "result.json"
 
         m = _base_manifest()
+        m["ioreg_snapshots"]["wlan_plist"] = _write_bundle_file(
+            self.bundle, "ioreg_snapshots/wlan.plist", plistlib.dumps([]), "ioreg_snapshot"
+        )
         m["recovery_inputs"]["bluetooth_files"].append(
             _write_bundle_file(
                 self.bundle,
@@ -2025,6 +2044,9 @@ class TestCloseFailureAndCeilingAlignment(unittest.TestCase):
                 os.chmod(d, 0o700)
 
             m = _base_manifest()
+            m["ioreg_snapshots"]["wlan_plist"] = _write_bundle_file(
+                bundle, "ioreg_snapshots/wlan.plist", plistlib.dumps([]), "ioreg_snapshot"
+            )
             m["recovery_inputs"]["bluetooth_files"] = [
                 _write_bundle_file(
                     bundle,
@@ -2147,6 +2169,9 @@ class TestCloseFailureAndCeilingAlignment(unittest.TestCase):
                 os.chmod(d, 0o700)
 
             m = _base_manifest()
+            m["ioreg_snapshots"]["wlan_plist"] = _write_bundle_file(
+                bundle, "ioreg_snapshots/wlan.plist", plistlib.dumps([]), "ioreg_snapshot"
+            )
             m["recovery_inputs"]["bluetooth_files"] = [
                 _write_bundle_file(
                     bundle,

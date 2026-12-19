@@ -2506,5 +2506,167 @@
         }
       }
     }
+
+    func testMissingWLANEvidenceAndCrossHostMultitouchAreRejectedFailClosed() throws {
+      let tmp = try makePrivateDir("wlan-mt-checks")
+      defer { try? FileManager.default.removeItem(at: tmp) }
+
+      // 1. Missing wlan_plist on a non-Neo Mac fails closed even when requiredPeripherals is empty.
+      let noWlanDir = tmp.appendingPathComponent("no-wlan-bundle", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: noWlanDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let noWlanManifest = FirmwareAcquisitionManifest(
+        host: FirmwareHostMetadata(
+          deviceClass: "j314sap",
+          deviceIdentifier: "apple,j314s",
+          chipID: "0x6000",
+          macOSVersion: "26.6.2",
+          sfrVersion: "26.6.83.0.0,0",
+          requiredPeripherals: [],
+          optionalPeripherals: []
+        ),
+        iscFactory: .init(),
+        ioregSnapshots: .init(),
+        recoveryInputs: .init(),
+        ipswInputs: .init(),
+        installedSystemWiFi: .init(sourceVolumeReadOnly: false, files: [])
+      )
+      let manifestPath = noWlanDir.appendingPathComponent(
+        FirmwareAcquisitionManifest.manifestFileName)
+      let manifestBytes = try JSONEncoder().encode(noWlanManifest)
+      try manifestBytes.write(to: manifestPath)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600],
+        ofItemAtPath: manifestPath.path)
+      let noWlanBundle = AcquiredFirmwareBundle(
+        bundleDirectoryURL: noWlanDir,
+        manifest: noWlanManifest,
+        manifestSHA256: SHA256.hash(data: manifestBytes).map { String(format: "%02x", $0) }
+          .joined(),
+        totalBytes: UInt64(manifestBytes.count)
+      )
+      let emptyOut = tmp.appendingPathComponent("empty-out", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: emptyOut, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let adapterB = SwiftOfflineFirmwareParserAdapter(expectedOwner: geteuid())
+      XCTAssertThrowsError(try adapterB.parse(bundle: noWlanBundle, outputDirectory: emptyOut))
+
+      // 2. Host-specific multitouch verification rejects another Mac's firmware (e.g. j493 on j314s)
+      //    and rejects Touch-Bar-only or trackpad-only mismatches on Touch Bar Macs (j493).
+      let wlanFile = FirmwareCapturedFile(
+        relativePath: "ioreg_snapshots/wlan.plist",
+        sizeBytes: 10,
+        sha256: String(repeating: "a", count: 64),
+        category: .ioregSnapshot
+      )
+      let j314sBundle = AcquiredFirmwareBundle(
+        bundleDirectoryURL: noWlanDir,
+        manifest: FirmwareAcquisitionManifest(
+          host: FirmwareHostMetadata(
+            deviceClass: "j314sap",
+            deviceIdentifier: "apple,j314s",
+            chipID: "0x6000",
+            macOSVersion: "26.6.2",
+            sfrVersion: "26.6.83.0.0,0",
+            requiredPeripherals: [.multitouch],
+            optionalPeripherals: []
+          ),
+          iscFactory: .init(),
+          ioregSnapshots: .init(wlanPlist: wlanFile),
+          recoveryInputs: .init(),
+          ipswInputs: .init(),
+          installedSystemWiFi: .init(sourceVolumeReadOnly: false, files: [])
+        ),
+        manifestSHA256: noWlanBundle.manifestSHA256,
+        totalBytes: UInt64(manifestBytes.count)
+      )
+      let wrongMacSnapshot = FirmwareOutputParitySnapshot(
+        manifestEntries: [
+          "apple/tpmtfw-j493.bin": .file(sha256: String(repeating: "b", count: 64))
+        ],
+        tarEntries: [:],
+        cpioEntries: [:],
+        asmediaSHA256: nil,
+        fallbackArchiveEntries: [:]
+      )
+      let rootFD = Darwin.open(noWlanDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      XCTAssertGreaterThanOrEqual(rootFD, 0)
+      defer { Darwin.close(rootFD) }
+      XCTAssertThrowsError(
+        try OfflineFirmwareAdapterSupport.enforcePeripheralRequirements(
+          bundle: j314sBundle,
+          snapshot: wrongMacSnapshot,
+          pinnedBundleRootFD: rootFD,
+          expectedOwner: geteuid(),
+          limits: .default
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? OfflineFirmwareParserError,
+          .missingRequiredPeripheralFirmware(
+            peripheral: "multitouch",
+            missingFiles: ["apple/tpmtfw-j314s.bin"]
+          )
+        )
+      }
+
+      let j493Bundle = AcquiredFirmwareBundle(
+        bundleDirectoryURL: noWlanDir,
+        manifest: FirmwareAcquisitionManifest(
+          host: FirmwareHostMetadata(
+            deviceClass: "j493ap",
+            deviceIdentifier: "apple,j493",
+            chipID: "0x8112",
+            macOSVersion: "26.6.2",
+            sfrVersion: "26.6.83.0.0,0",
+            requiredPeripherals: [.multitouch],
+            optionalPeripherals: []
+          ),
+          iscFactory: .init(),
+          ioregSnapshots: .init(wlanPlist: wlanFile),
+          recoveryInputs: .init(),
+          ipswInputs: .init(),
+          installedSystemWiFi: .init(sourceVolumeReadOnly: false, files: [])
+        ),
+        manifestSHA256: noWlanBundle.manifestSHA256,
+        totalBytes: UInt64(manifestBytes.count)
+      )
+      XCTAssertThrowsError(
+        try OfflineFirmwareAdapterSupport.enforcePeripheralRequirements(
+          bundle: j493Bundle,
+          snapshot: wrongMacSnapshot,
+          pinnedBundleRootFD: rootFD,
+          expectedOwner: geteuid(),
+          limits: .default
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? OfflineFirmwareParserError,
+          .missingRequiredPeripheralFirmware(
+            peripheral: "multitouch",
+            missingFiles: ["apple/dfrmtfw-j493.bin"]
+          )
+        )
+      }
+      let completeJ493Snapshot = FirmwareOutputParitySnapshot(
+        manifestEntries: [
+          "apple/tpmtfw-j493.bin": .file(sha256: String(repeating: "b", count: 64)),
+          "apple/dfrmtfw-j493.bin": .file(sha256: String(repeating: "c", count: 64)),
+        ],
+        tarEntries: [:],
+        cpioEntries: [:],
+        asmediaSHA256: nil,
+        fallbackArchiveEntries: [:]
+      )
+      XCTAssertNoThrow(
+        try OfflineFirmwareAdapterSupport.enforcePeripheralRequirements(
+          bundle: j493Bundle,
+          snapshot: completeJ493Snapshot,
+          pinnedBundleRootFD: rootFD,
+          expectedOwner: geteuid(),
+          limits: .default
+        )
+      )
+    }
   }
 #endif

@@ -2566,6 +2566,62 @@
 
     // MARK: - Test Fixtures & Mocks
 
+    func testChildAssetPermissionsAndDirectoryTrustAreEnforced() throws {
+      let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("omarchy-asset-trust-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+      defer { try? FileManager.default.removeItem(at: root) }
+
+      let step2 = root.appendingPathComponent("step2", isDirectory: true)
+      let macosDir =
+        step2
+        .appendingPathComponent("Finish Installation.app/Contents/MacOS", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: macosDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+      let launcher = macosDir.appendingPathComponent("step2_launcher.sh", isDirectory: false)
+      try Data("#!/bin/sh\nexit 0\n".utf8).write(to: launcher)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
+
+      let components = [
+        "step2", "Finish Installation.app", "Contents", "MacOS", "step2_launcher.sh",
+      ]
+      XCTAssertFalse(
+        try StubFilesystemGuard.readRelativeRegularFile(
+          under: root,
+          components: components,
+          maximumBytes: 1_048_576,
+          requireTrustedAsset: true,
+          requireOwnerExecutable: true
+        ).isEmpty
+      )
+
+      // Group-writable child launcher must fail closed even when top assetsDir is 0755.
+      try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: launcher.path)
+      XCTAssertThrowsError(
+        try StubFilesystemGuard.readRelativeRegularFile(
+          under: root,
+          components: components,
+          maximumBytes: 1_048_576,
+          requireTrustedAsset: true,
+          requireOwnerExecutable: true
+        )
+      )
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
+
+      // Group-writable intermediate directory must also fail closed.
+      try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: step2.path)
+      XCTAssertThrowsError(
+        try StubFilesystemGuard.readRelativeRegularFile(
+          under: root,
+          components: components,
+          maximumBytes: 1_048_576,
+          requireTrustedAsset: true,
+          requireOwnerExecutable: true
+        )
+      )
+    }
+
     private struct StubTestFixture {
       let builder: AppleStubBuilder
       let request: StubBuildRequest
