@@ -1,6 +1,7 @@
 #if os(macOS)
   import Darwin
   import Foundation
+  @testable import OmarchyAppleInstallerTrustCore
   @testable import RecoveryAccountCore
   import XCTest
 
