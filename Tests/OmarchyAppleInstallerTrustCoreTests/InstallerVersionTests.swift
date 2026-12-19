@@ -64,7 +64,7 @@ final class InstallerVersionTests: XCTestCase {
   }
 
   func testVersionPolicyFailsClosedOnStandardAppBundlesAndSuffixedVersions() {
-    let appURL = URL(fileURLWithPath: "/Applications/Omarchy Installer.app")
+    let appURL = URL(fileURLWithPath: "/Applications/Fixture Installer.app")
     let cliURL = URL(fileURLWithPath: "/usr/local/bin/omarchy-tool")
 
     // Standard .app with valid version, suffixed version, or missing version: always failClosed.
