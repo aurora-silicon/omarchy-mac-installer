@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "purpose": "Standalone non-Python bootloader, Recovery native layout, and restore-image decoder provenance",
+  "m1n1": {
+    "upstream_repository": "https://github.com/AsahiLinux/m1n1.git",
+    "upstream_commit": "06a4601a351ebfd1abb6abba9a44c34e40d94776",
+    "artwork_submodules": {
+      "m1n1/artwork": {
+        "repository": "https://github.com/AsahiLinux/artwork.git",
+        "commit": "80d14f8b6f485b310e305a84b4b806361518ddd1"
+      },
+      "artwork": {
+        "repository": "https://github.com/AsahiLinux/artwork.git",
+        "commit": "634948f40aea08fafde8f5fe8f4221c248a7df46"
+      }
+    },
+    "branding_overlay": [
+      {
+        "path": "Engine/overlay/m1n1/data/bootlogo_48.bin",
+        "destination": "m1n1/data/bootlogo_48.bin",
+        "size_bytes": 9216,
+        "sha256": "6668050653645711ad7523fe2abeb4cbe85a92c875f3eec754b6db23cea2191c"
+      },
+      {
+        "path": "Engine/overlay/m1n1/data/bootlogo_128.bin",
+        "destination": "m1n1/data/bootlogo_128.bin",
+        "size_bytes": 65536,
+        "sha256": "b19cb017645c7a9068ea0be9b6bb394131d7ca11b28093cf6caa1ffca74b0a4e"
+      },
+      {
+        "path": "Engine/overlay/m1n1/data/bootlogo_256.bin",
+        "destination": "m1n1/data/bootlogo_256.bin",
+        "size_bytes": 262144,
+        "sha256": "9c659b392aacfa31c62c638003d2257abfdbe17919b5c90cde4c4e62f87addab"
+      }
+    ],
+    "uefi_source": {
+      "filename": "uefi-only-20260810-asahi-7.1.6-1.zip",
+      "url": "https://cdn.asahilinux.org/os/uefi-only-20260810-asahi-7.1.6-1.zip",
+      "size_bytes": 1005310,
+      "sha256": "80e3826665ba92380c32fbab3a0f8e4b5e738941d4baecb7a3d91b1894e4f699",
+      "contents": [
+        "esp/m1n1/boot.bin"
+      ],
+      "firmware_copy_is_installer_managed": true
+    }
+  },
+  "aura_stage1": {
+    "upstream_reference": {
+      "repository": "https://github.com/aurora-silicon/aurora-installer",
+      "commit_prefix": "7be5339",
+      "license": "MIT"
+    },
+    "config_magic": "AURORA-S1-CFG01",
+    "stage1_payloads": {
+      "raw": "raw/aura-raw.bin",
+      "macho": "macho/aura-boot.macho"
+    },
+    "stage2_paths": {
+      "standard": "m1n1/boot.bin",
+      "confined": "m1n1/boot-ctxr.bin"
+    },
+    "execute_window_spec": {
+      "path": "scripts/stage1-execute-window.json",
+      "size_bytes": 864,
+      "sha256": "a38e28f1c270c7b5da483c9c714fba2ab02d415ffae746349794f819b988a583",
+      "chip_id_ranges": [
+        {
+          "family": "T81xx",
+          "first": "0x8130",
+          "last": "0x8fff"
+        },
+        {
+          "family": "T6xxx",
+          "first": "0x6040",
+          "last": "0x6fff"
+        }
+      ]
+    },
+    "swift_implementation": {
+      "path": "Recovery/Sources/Account/AuraStage1.swift",
+      "size_bytes": 30017,
+      "sha256": "ee10a629d2fc44a46ef750df683f4e9d32291e5dc815ba1435c0a3618512d03c"
+    }
+  },
+  "recovery_native_layout": {
+    "minimum_macos": "13.0",
+    "package_manifest": {
+      "path": "Recovery/Package.swift",
+      "size_bytes": 915,
+      "sha256": "a5d9e57fbe44e33a0aad95b151e036b19bfd88eca8fbdd0a15e29fb0486eb97d"
+    },
+    "build_script": {
+      "path": "Recovery/build-app.sh",
+      "size_bytes": 6867,
+      "sha256": "defbd58eedcbfcfb02add1a91d9a95698e0e3fb27804814a503894615a058fb4"
+    },
+    "install_data_inventory": {
+      "path": "Recovery/Sources/Account/RecoveryInstallData.swift",
+      "size_bytes": 29391,
+      "sha256": "256d9d3a527362efc5f4b40e4c0f5abe4bbdc8f5ea5d497433273f30d71aa472"
+    },
+    "native_authorization_dir": "Recovery/Native",
+    "forbidden_account_core_imports": [
+      "SwiftUI",
+      "Combine",
+      "CryptoKit",
+      "CryptoTokenKit"
+    ],
+    "bundle_layout": {
+      "app_name": "Omarchy Installer.app",
+      "required_relative_files": [
+        "Contents/Info.plist",
+        "Contents/MacOS/OmarchyRecovery",
+        "Contents/Resources/en.lproj/InfoPlist.strings"
+      ]
+    }
+  },
+  "restore_image_decoder": {
+    "source": {
+      "repository": "https://github.com/aurora-silicon/omarchy-mac",
+      "commit": "711594174a95c79deb8a720857d98aea7fc05a6c",
+      "path": "Engine/RestoreImage",
+      "build_record": "RestoreImage/build-record.json"
+    },
+    "reference_repository": "https://github.com/erykwieliczko/macos-firmware-extract",
+    "reference_commit": "71b413af680edec1808a709cb7addfbde5c21cfc",
+    "target": "arm64-apple-macosx14.0",
+    "binary": {
+      "path": "Engine/RestoreImage/bin/omarchy-restore-image",
+      "size_bytes": 470648,
+      "sha256": "f443d4c4477b9d80800390d2398655c64406022754d4ab34cea577a8ffa0b64c"
+    },
+    "range_recipe_fixture": {
+      "path": "Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/j700-25G83-ranges.json",
+      "size_bytes": 40549,
+      "sha256": "595d5acf3c4bca51c5749fc45691a7873f9216e2527436be9101757aae472834"
+    }
+  }
+}

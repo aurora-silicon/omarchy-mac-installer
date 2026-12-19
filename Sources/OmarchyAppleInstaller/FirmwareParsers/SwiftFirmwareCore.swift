@@ -1,0 +1,2135 @@
+#if os(macOS)
+  import Compression
+  import CryptoKit
+  import Darwin
+  import Foundation
+  import zlib
+
+  /// Errors thrown by the pure-Swift offline firmware core primitives
+  /// (ASN.1 DER, IMG4/IM4P/LZSS/LZFSE, TAR, CPIO, GZIP, and archive builders).
+  public enum SwiftFirmwareCoreError: Error, Equatable, Sendable {
+    case truncatedInput(String)
+    case invalidASN1(String)
+    case asn1DepthLimitExceeded(Int)
+    case invalidIMG4(String)
+    case invalidLZSS(String)
+    case invalidLZFSE(String)
+    case outputLimitExceeded(Int)
+    case invalidArchivePath(String)
+    case duplicateArchiveEntry(String)
+    case missingHardlinkTarget(name: String, target: String)
+    case invalidSymlinkTarget(name: String, target: String)
+    case emptyArchive(String)
+    case gzipFailed(String)
+    case ioFailed(String)
+  }
+
+  // MARK: - ASN.1 DER Decoder & Encoder (port of asahi_firmware/asn1.py + strict DER bounds)
+
+  public enum ASN1TagClass: UInt8, Equatable, Hashable, Sendable {
+    case universal = 0x00
+    case application = 0x40
+    case contextSpecific = 0x80
+    case `private` = 0xC0
+  }
+
+  public enum ASN1UniversalTag: UInt64, Equatable, Hashable, Sendable {
+    case boolean = 0x01
+    case integer = 0x02
+    case bitString = 0x03
+    case octetString = 0x04
+    case null = 0x05
+    case objectIdentifier = 0x06
+    case enumerated = 0x0A
+    case utf8String = 0x0C
+    case sequence = 0x10
+    case set = 0x11
+    case printableString = 0x13
+    case ia5String = 0x16
+    case utcTime = 0x17
+    case unicodeString = 0x1E
+  }
+
+  public struct ASN1Tag: Equatable, Hashable, Sendable {
+    public let number: UInt64
+    public let isConstructed: Bool
+    public let tagClass: ASN1TagClass
+    public let firstByte: UInt8
+
+    public init(
+      number: UInt64,
+      isConstructed: Bool,
+      tagClass: ASN1TagClass,
+      firstByte: UInt8? = nil
+    ) {
+      self.number = number
+      self.isConstructed = isConstructed
+      self.tagClass = tagClass
+      if let firstByte {
+        self.firstByte = firstByte
+      } else {
+        let lowBits: UInt8 = number < 31 ? UInt8(number) : 0x1F
+        self.firstByte = tagClass.rawValue | (isConstructed ? 0x20 : 0x00) | lowBits
+      }
+    }
+
+    public func isUniversal(_ tag: ASN1UniversalTag, constructed: Bool) -> Bool {
+      tagClass == .universal && isConstructed == constructed && number == tag.rawValue
+    }
+
+    public func isContextSpecific(_ tagNumber: UInt64, constructed: Bool) -> Bool {
+      tagClass == .contextSpecific && isConstructed == constructed && number == tagNumber
+    }
+  }
+
+  public struct ASN1Element: Equatable, Sendable {
+    public let tag: ASN1Tag
+    public let headerStart: Int
+    public let contentStart: Int
+    public let end: Int
+
+    public var contentLength: Int {
+      end - contentStart
+    }
+
+    public var totalLength: Int {
+      end - headerStart
+    }
+
+    public func contentSlice(in data: Data) -> Data {
+      let base = data.startIndex
+      return data.subdata(in: (base + contentStart)..<(base + end))
+    }
+
+    public func rawSlice(in data: Data) -> Data {
+      let base = data.startIndex
+      return data.subdata(in: (base + headerStart)..<(base + end))
+    }
+  }
+
+  /// Strict, bounded ASN.1 DER decoder immune to OOM and stack-overflow inputs.
+  public enum ASN1DERDecoder {
+    public static let defaultMaxDepth = 64
+    public static let defaultMaxChildren = 4096
+
+    /// Decodes a single DER TLV starting at `offset` within `0..<limit`.
+    public static func decodeElement(
+      in data: Data,
+      at offset: Int,
+      limit: Int? = nil,
+      allowHighTagNumbers: Bool = true,
+      strictDERLength: Bool = true
+    ) throws -> ASN1Element {
+      let endLimit = limit ?? data.count
+      guard offset >= 0, endLimit <= data.count, offset < endLimit else {
+        throw SwiftFirmwareCoreError.truncatedInput("truncated DER header")
+      }
+      let base = data.startIndex
+      var cursor = offset
+      let firstByte = data[base + cursor]
+      cursor += 1
+
+      let clsRaw = firstByte & 0xC0
+      guard let tagClass = ASN1TagClass(rawValue: clsRaw) else {
+        throw SwiftFirmwareCoreError.invalidASN1("invalid DER tag class")
+      }
+      let isConstructed = (firstByte & 0x20) != 0
+      var tagNumber = UInt64(firstByte & 0x1F)
+
+      if tagNumber == 0x1F {
+        guard allowHighTagNumbers else {
+          throw SwiftFirmwareCoreError.invalidASN1("high-tag-number form not allowed")
+        }
+        tagNumber = 0
+        var octetsRead = 0
+        while true {
+          guard cursor < endLimit else {
+            throw SwiftFirmwareCoreError.truncatedInput("truncated high-tag-number DER tag")
+          }
+          let nextByte = data[base + cursor]
+          cursor += 1
+          octetsRead += 1
+          if octetsRead == 1 && strictDERLength && nextByte == 0x80 {
+            throw SwiftFirmwareCoreError.invalidASN1("non-minimal high-tag-number DER tag")
+          }
+          if octetsRead > 9 {
+            throw SwiftFirmwareCoreError.invalidASN1("DER tag number overflow")
+          }
+          tagNumber = (tagNumber << 7) | UInt64(nextByte & 0x7F)
+          if (nextByte & 0x80) == 0 {
+            break
+          }
+        }
+        if strictDERLength && tagNumber < 31 {
+          throw SwiftFirmwareCoreError.invalidASN1("high-tag-number form used for tag < 31")
+        }
+      }
+
+      guard cursor < endLimit else {
+        throw SwiftFirmwareCoreError.truncatedInput("truncated DER length")
+      }
+      let lengthByte = data[base + cursor]
+      cursor += 1
+
+      let length: Int
+      if (lengthByte & 0x80) == 0 {
+        length = Int(lengthByte)
+      } else {
+        let count = Int(lengthByte & 0x7F)
+        if count == 0 {
+          throw SwiftFirmwareCoreError.invalidASN1("indefinite DER length is forbidden")
+        }
+        if count == 0x7F || count > 4 {
+          throw SwiftFirmwareCoreError.invalidASN1("DER length byte count out of bounds: \(count)")
+        }
+        guard count <= endLimit - cursor else {
+          throw SwiftFirmwareCoreError.truncatedInput("truncated multi-byte DER length")
+        }
+        if strictDERLength && data[base + cursor] == 0 {
+          throw SwiftFirmwareCoreError.invalidASN1("non-minimal leading zero in DER length")
+        }
+        var parsedLength: UInt64 = 0
+        for index in 0..<count {
+          parsedLength = (parsedLength << 8) | UInt64(data[base + cursor + index])
+        }
+        cursor += count
+        if strictDERLength && parsedLength < 0x80 {
+          throw SwiftFirmwareCoreError.invalidASN1("non-minimal long-form DER length")
+        }
+        guard parsedLength <= UInt64(endLimit - cursor) else {
+          throw SwiftFirmwareCoreError.truncatedInput("DER element runs past container")
+        }
+        length = Int(parsedLength)
+      }
+
+      guard length <= endLimit - cursor else {
+        throw SwiftFirmwareCoreError.truncatedInput("DER element runs past container")
+      }
+
+      let tag = ASN1Tag(
+        number: tagNumber,
+        isConstructed: isConstructed,
+        tagClass: tagClass,
+        firstByte: firstByte
+      )
+      return ASN1Element(
+        tag: tag,
+        headerStart: offset,
+        contentStart: cursor,
+        end: cursor + length
+      )
+    }
+
+    /// Decodes all direct child TLVs of a constructed element within strict bounds.
+    public static func decodeChildren(
+      in data: Data,
+      of element: ASN1Element,
+      depth: Int = 0,
+      maxDepth: Int = defaultMaxDepth,
+      maxChildren: Int = defaultMaxChildren,
+      allowHighTagNumbers: Bool = true,
+      strictDERLength: Bool = true
+    ) throws -> [ASN1Element] {
+      guard depth <= maxDepth else {
+        throw SwiftFirmwareCoreError.asn1DepthLimitExceeded(depth)
+      }
+      guard element.tag.isConstructed else {
+        throw SwiftFirmwareCoreError.invalidASN1("cannot enumerate children of primitive element")
+      }
+      var children: [ASN1Element] = []
+      var cursor = element.contentStart
+      while cursor < element.end {
+        guard children.count < maxChildren else {
+          throw SwiftFirmwareCoreError.invalidASN1("too many ASN.1 child elements")
+        }
+        let child = try decodeElement(
+          in: data,
+          at: cursor,
+          limit: element.end,
+          allowHighTagNumbers: allowHighTagNumbers,
+          strictDERLength: strictDERLength
+        )
+        if child.end > element.end || child.end <= cursor {
+          throw SwiftFirmwareCoreError.invalidASN1("ASN.1 child exceeds parent bounds")
+        }
+        children.append(child)
+        cursor = child.end
+      }
+      return children
+    }
+
+    public static func decodeIntegerBytes(in data: Data, element: ASN1Element) throws -> Data {
+      guard
+        element.tag.isUniversal(.integer, constructed: false)
+          || element.tag.isUniversal(.enumerated, constructed: false)
+      else {
+        throw SwiftFirmwareCoreError.invalidASN1("expected DER INTEGER")
+      }
+      let length = element.contentLength
+      guard length > 0 else {
+        throw SwiftFirmwareCoreError.invalidASN1("empty DER INTEGER")
+      }
+      if length > 1 {
+        let base = data.startIndex
+        let first = data[base + element.contentStart]
+        let second = data[base + element.contentStart + 1]
+        if (first == 0x00 && (second & 0x80) == 0) || (first == 0xFF && (second & 0x80) != 0) {
+          throw SwiftFirmwareCoreError.invalidASN1("non-minimal DER INTEGER encoding")
+        }
+      }
+      return element.contentSlice(in: data)
+    }
+
+    public static func decodeInt64(in data: Data, element: ASN1Element) throws -> Int64 {
+      let bytes = try decodeIntegerBytes(in: data, element: element)
+      guard bytes.count <= 8 else {
+        throw SwiftFirmwareCoreError.invalidASN1("DER INTEGER exceeds Int64 range")
+      }
+      let isNegative = (bytes[0] & 0x80) != 0
+      var accumulator: UInt64 = isNegative ? UInt64.max : 0
+      for byte in bytes {
+        accumulator = (accumulator << 8) | UInt64(byte)
+      }
+      return Int64(bitPattern: accumulator)
+    }
+
+    public static func decodeOctetString(in data: Data, element: ASN1Element) throws -> Data {
+      guard element.tag.isUniversal(.octetString, constructed: false) else {
+        throw SwiftFirmwareCoreError.invalidASN1("expected DER OCTET STRING")
+      }
+      return element.contentSlice(in: data)
+    }
+
+    public static func decodeIA5String(in data: Data, element: ASN1Element) throws -> String {
+      guard element.tag.isUniversal(.ia5String, constructed: false) else {
+        throw SwiftFirmwareCoreError.invalidASN1("expected DER IA5String")
+      }
+      let slice = element.contentSlice(in: data)
+      guard slice.allSatisfy({ $0 <= 0x7F }),
+        let text = String(data: slice, encoding: .ascii)
+      else {
+        throw SwiftFirmwareCoreError.invalidASN1("invalid ASCII in DER IA5String")
+      }
+      return text
+    }
+
+    public static func decodeUTF8String(in data: Data, element: ASN1Element) throws -> String {
+      guard
+        element.tag.isUniversal(.utf8String, constructed: false)
+          || element.tag.isUniversal(.printableString, constructed: false)
+          || element.tag.isUniversal(.ia5String, constructed: false)
+      else {
+        throw SwiftFirmwareCoreError.invalidASN1("expected DER string")
+      }
+      let slice = element.contentSlice(in: data)
+      guard let text = String(data: slice, encoding: .utf8) else {
+        throw SwiftFirmwareCoreError.invalidASN1("invalid UTF-8 in DER string")
+      }
+      return text
+    }
+
+    public static func decodeBoolean(in data: Data, element: ASN1Element) throws -> Bool {
+      guard element.tag.isUniversal(.boolean, constructed: false),
+        element.contentLength == 1
+      else {
+        throw SwiftFirmwareCoreError.invalidASN1("invalid DER BOOLEAN")
+      }
+      return data[data.startIndex + element.contentStart] != 0
+    }
+
+    public static func decodeNull(in data: Data, element: ASN1Element) throws {
+      guard element.tag.isUniversal(.null, constructed: false),
+        element.contentLength == 0
+      else {
+        throw SwiftFirmwareCoreError.invalidASN1("invalid DER NULL")
+      }
+    }
+
+    public static func decodeBitString(in data: Data, element: ASN1Element) throws -> Data {
+      guard element.tag.isUniversal(.bitString, constructed: false),
+        element.contentLength >= 1
+      else {
+        throw SwiftFirmwareCoreError.invalidASN1("invalid DER BIT STRING")
+      }
+      let base = data.startIndex
+      let unusedBits = data[base + element.contentStart]
+      guard unusedBits <= 7 else {
+        throw SwiftFirmwareCoreError.invalidASN1("invalid DER BIT STRING unused bits")
+      }
+      if unusedBits == 0 {
+        return data.subdata(in: (base + element.contentStart + 1)..<(base + element.end))
+      }
+      var remaining = Array(data[(base + element.contentStart + 1)..<(base + element.end)])
+      let bitmask = UInt8((1 << unusedBits) - 1)
+      var removedBits: UInt8 = 0
+      for index in remaining.indices {
+        let byte = remaining[index]
+        remaining[index] = (byte >> unusedBits) | (removedBits << unusedBits)
+        removedBits = byte & bitmask
+      }
+      return Data(remaining)
+    }
+
+    public static func decodeObjectIdentifier(in data: Data, element: ASN1Element) throws -> String
+    {
+      guard element.tag.isUniversal(.objectIdentifier, constructed: false),
+        element.contentLength > 0
+      else {
+        throw SwiftFirmwareCoreError.invalidASN1("invalid DER OID")
+      }
+      let base = data.startIndex
+      var arcs: [UInt64] = []
+      var current: UInt64 = 0
+      var inArc = false
+      for index in element.contentStart..<element.end {
+        let byte = data[base + index]
+        if !inArc && byte == 0x80 {
+          throw SwiftFirmwareCoreError.invalidASN1("non-minimal DER OID subidentifier")
+        }
+        inArc = true
+        if current > (UInt64.max >> 7) {
+          throw SwiftFirmwareCoreError.invalidASN1("DER OID subidentifier overflow")
+        }
+        current = (current << 7) | UInt64(byte & 0x7F)
+        if (byte & 0x80) == 0 {
+          arcs.append(current)
+          current = 0
+          inArc = false
+        }
+      }
+      guard !inArc, !arcs.isEmpty, arcs[0] <= 1599 else {
+        throw SwiftFirmwareCoreError.invalidASN1("malformed DER OID")
+      }
+      let first = arcs[0] / 40
+      let second = arcs[0] % 40
+      return ([first, second] + arcs.dropFirst()).map(String.init).joined(separator: ".")
+    }
+
+    public static func ia5Bytes(in data: Data, element: ASN1Element) -> Data? {
+      guard element.tag.isUniversal(.ia5String, constructed: false) else {
+        return nil
+      }
+      return element.contentSlice(in: data)
+    }
+  }
+
+  /// Minimal DER encoder matching `omarchy_mesa._der` and `asn1.Encoder`.
+  public enum ASN1DEREncoder {
+    public static func encodeLength(_ length: Int) -> Data {
+      precondition(length >= 0)
+      if length < 0x80 {
+        return Data([UInt8(length)])
+      }
+      var bytes: [UInt8] = []
+      var remaining = UInt64(length)
+      while remaining > 0 {
+        bytes.append(UInt8(remaining & 0xFF))
+        remaining >>= 8
+      }
+      bytes.reverse()
+      return Data([UInt8(0x80 | bytes.count)] + bytes)
+    }
+
+    public static func encode(tag: UInt8, content: Data) -> Data {
+      var out = Data()
+      out.reserveCapacity(1 + 5 + content.count)
+      out.append(tag)
+      out.append(encodeLength(content.count))
+      out.append(content)
+      return out
+    }
+
+    public static func encode(tagBytes: Data, content: Data) -> Data {
+      var out = Data()
+      out.reserveCapacity(tagBytes.count + 5 + content.count)
+      out.append(tagBytes)
+      out.append(encodeLength(content.count))
+      out.append(content)
+      return out
+    }
+
+    public static func encodeSequence(_ elements: [Data]) -> Data {
+      var body = Data()
+      for element in elements {
+        body.append(element)
+      }
+      return encode(tag: 0x30, content: body)
+    }
+
+    public static func encodeSet(_ elements: [Data]) -> Data {
+      var body = Data()
+      for element in elements {
+        body.append(element)
+      }
+      return encode(tag: 0x31, content: body)
+    }
+
+    public static func encodeIA5String(_ text: String) throws -> Data {
+      guard let raw = text.data(using: .ascii) else {
+        throw SwiftFirmwareCoreError.invalidASN1("non-ASCII text cannot be encoded as IA5String")
+      }
+      return encode(tag: 0x16, content: raw)
+    }
+
+    public static func encodeUTF8String(_ text: String) -> Data {
+      encode(tag: 0x0C, content: Data(text.utf8))
+    }
+
+    public static func encodeOctetString(_ data: Data) -> Data {
+      encode(tag: 0x04, content: data)
+    }
+
+    public static func encodeInteger(_ value: Int64) -> Data {
+      var bytes = withUnsafeBytes(of: value.bigEndian) { Array($0) }
+      while bytes.count > 1 {
+        if bytes[0] == 0x00 && (bytes[1] & 0x80) == 0 {
+          bytes.removeFirst()
+        } else if bytes[0] == 0xFF && (bytes[1] & 0x80) != 0 {
+          bytes.removeFirst()
+        } else {
+          break
+        }
+      }
+      return encode(tag: 0x02, content: Data(bytes))
+    }
+
+    public static func encodeContextConstructed(tagNumber: UInt8, content: Data) -> Data {
+      precondition(tagNumber < 31)
+      return encode(tag: 0xA0 | tagNumber, content: content)
+    }
+  }
+
+  // MARK: - Apple IMG4 / IM4P Unwrapper (Uncompressed, complzss LZSS, Darwin LZFSE)
+
+  public enum IMG4PayloadExtractor {
+    public static let defaultMaxOutputBytes = 256 * 1024 * 1024
+    private static let complzssMagic = Data("complzss".utf8)
+    private static let complzssHeaderSize = 0x180
+    private static let lzssRingSize = 4096
+    private static let lzssMaxMatch = 18
+    private static let lzssThreshold = 2
+
+    public struct ExtractedPayload: Equatable, Sendable {
+      public let type: String
+      public let description: String
+      public let data: Data
+
+      public init(type: String, description: String, data: Data) {
+        self.type = type
+        self.description = description
+        self.data = data
+      }
+    }
+
+    /// Extracts raw payload bytes from either a standalone IM4P or an IMG4 container.
+    /// Supports uncompressed payloads, Apple `complzss` LZSS payloads, and Darwin LZFSE
+    /// (`bvx2`/`bvxn`/`bvx-`/`bvx1`) payloads both with explicit IM4P compression info
+    /// and standalone framed LZFSE streams.
+    public static func extract(
+      from data: Data,
+      maxOutputBytes: Int = defaultMaxOutputBytes
+    ) throws -> ExtractedPayload {
+      let outer = try ASN1DERDecoder.decodeElement(in: data, at: 0)
+      guard outer.tag.isUniversal(.sequence, constructed: true), outer.end == data.count else {
+        throw SwiftFirmwareCoreError.invalidIMG4("outer envelope is not a complete DER SEQUENCE")
+      }
+      let outerChildren = try ASN1DERDecoder.decodeChildren(in: data, of: outer, depth: 0)
+      guard !outerChildren.isEmpty else {
+        throw SwiftFirmwareCoreError.invalidIMG4("empty outer SEQUENCE")
+      }
+      let magic = try ASN1DERDecoder.decodeIA5String(in: data, element: outerChildren[0])
+
+      let im4pChildren: [ASN1Element]
+      if magic == "IMG4" {
+        guard outerChildren.count >= 2,
+          outerChildren[1].tag.isUniversal(.sequence, constructed: true)
+        else {
+          throw SwiftFirmwareCoreError.invalidIMG4("IMG4 envelope missing IM4P SEQUENCE")
+        }
+        im4pChildren = try ASN1DERDecoder.decodeChildren(in: data, of: outerChildren[1], depth: 1)
+      } else if magic == "IM4P" {
+        im4pChildren = outerChildren
+      } else {
+        throw SwiftFirmwareCoreError.invalidIMG4("expected IMG4 or IM4P magic, got \(magic)")
+      }
+
+      guard im4pChildren.count >= 4 else {
+        throw SwiftFirmwareCoreError.invalidIMG4("IM4P SEQUENCE requires at least 4 elements")
+      }
+      let im4pMagic = try ASN1DERDecoder.decodeIA5String(in: data, element: im4pChildren[0])
+      guard im4pMagic == "IM4P" else {
+        throw SwiftFirmwareCoreError.invalidIMG4("embedded payload is not IM4P")
+      }
+      let payloadType = try ASN1DERDecoder.decodeIA5String(in: data, element: im4pChildren[1])
+      let description = try ASN1DERDecoder.decodeIA5String(in: data, element: im4pChildren[2])
+      let payloadBytes = try ASN1DERDecoder.decodeOctetString(in: data, element: im4pChildren[3])
+
+      if im4pChildren.count >= 5 {
+        let compElement = im4pChildren[4]
+        guard compElement.tag.isUniversal(.sequence, constructed: true) else {
+          throw SwiftFirmwareCoreError.invalidIMG4("IM4P compression descriptor is not a SEQUENCE")
+        }
+        let compFields = try ASN1DERDecoder.decodeChildren(in: data, of: compElement, depth: 2)
+        guard compFields.count >= 2 else {
+          throw SwiftFirmwareCoreError.invalidIMG4("IM4P compression descriptor truncated")
+        }
+        let compressionType = try ASN1DERDecoder.decodeInt64(in: data, element: compFields[0])
+        let rawSize = try ASN1DERDecoder.decodeInt64(in: data, element: compFields[1])
+        guard rawSize >= 0, rawSize <= Int64(maxOutputBytes) else {
+          throw SwiftFirmwareCoreError.outputLimitExceeded(maxOutputBytes)
+        }
+        let expectedSize = Int(rawSize)
+        switch compressionType {
+        case 1:
+          let decoded = try decompressLZFSE(
+            payloadBytes,
+            expectedSize: expectedSize,
+            maxOutputBytes: maxOutputBytes
+          )
+          return ExtractedPayload(type: payloadType, description: description, data: decoded)
+        case 0:
+          if isComplzss(payloadBytes) {
+            let decoded = try decompressComplzss(
+              payloadBytes,
+              expectedSize: expectedSize,
+              maxOutputBytes: maxOutputBytes
+            )
+            return ExtractedPayload(type: payloadType, description: description, data: decoded)
+          }
+          guard payloadBytes.count == expectedSize else {
+            throw SwiftFirmwareCoreError.invalidIMG4("uncompressed IM4P size mismatch")
+          }
+          return ExtractedPayload(type: payloadType, description: description, data: payloadBytes)
+        default:
+          throw SwiftFirmwareCoreError.invalidIMG4(
+            "unsupported IM4P compression type \(compressionType)"
+          )
+        }
+      }
+
+      if isComplzss(payloadBytes) {
+        let decoded = try decompressComplzss(
+          payloadBytes,
+          expectedSize: nil,
+          maxOutputBytes: maxOutputBytes
+        )
+        return ExtractedPayload(type: payloadType, description: description, data: decoded)
+      }
+
+      if let framedLZFSE = try tryDecodeFramedLZFSE(payloadBytes, maxOutputBytes: maxOutputBytes) {
+        return ExtractedPayload(type: payloadType, description: description, data: framedLZFSE)
+      }
+
+      return ExtractedPayload(type: payloadType, description: description, data: payloadBytes)
+    }
+
+    public static func isComplzss(_ data: Data) -> Bool {
+      data.count >= complzssHeaderSize && data.prefix(8) == complzssMagic
+    }
+
+    /// Exact port of Apple XNU `complzss` (0x180 header + Haruhiko Okumura 4096-byte ring LZSS).
+    public static func decompressComplzss(
+      _ rawData: Data,
+      expectedSize: Int? = nil,
+      maxOutputBytes: Int = defaultMaxOutputBytes
+    ) throws -> Data {
+      let data = rawData.startIndex == 0 ? rawData : Data(rawData)
+      guard data.count >= complzssHeaderSize, data.prefix(8) == complzssMagic else {
+        throw SwiftFirmwareCoreError.invalidLZSS("missing complzss header")
+      }
+      let expectedAdler = readBigEndianUInt32(data, at: 8)
+      let uncompressedSize = Int(readBigEndianUInt32(data, at: 12))
+      let compressedSize = Int(readBigEndianUInt32(data, at: 16))
+      let version = readBigEndianUInt32(data, at: 20)
+
+      guard version == 1 else {
+        throw SwiftFirmwareCoreError.invalidLZSS("unsupported complzss version \(version)")
+      }
+      if let expectedSize, expectedSize != uncompressedSize {
+        throw SwiftFirmwareCoreError.invalidLZSS("complzss uncompressed size disagrees with IM4P")
+      }
+      guard uncompressedSize >= 0, uncompressedSize <= maxOutputBytes else {
+        throw SwiftFirmwareCoreError.outputLimitExceeded(maxOutputBytes)
+      }
+      guard compressedSize >= 0, compressedSize <= data.count - complzssHeaderSize else {
+        throw SwiftFirmwareCoreError.invalidLZSS("complzss compressed stream truncated")
+      }
+
+      var output = [UInt8]()
+      output.reserveCapacity(uncompressedSize)
+      var ring = [UInt8](repeating: 0x20, count: lzssRingSize + lzssMaxMatch - 1)
+      var ringPos = lzssRingSize - lzssMaxMatch
+      var src = complzssHeaderSize
+      let srcEnd = complzssHeaderSize + compressedSize
+      var flags: UInt32 = 0
+
+      while src < srcEnd && output.count < uncompressedSize {
+        flags >>= 1
+        if (flags & 0x100) == 0 {
+          flags = UInt32(data[src]) | 0xFF00
+          src += 1
+        }
+        if (flags & 1) != 0 {
+          guard src < srcEnd else {
+            throw SwiftFirmwareCoreError.invalidLZSS("truncated complzss literal")
+          }
+          let byte = data[src]
+          src += 1
+          output.append(byte)
+          ring[ringPos] = byte
+          ringPos = (ringPos + 1) & (lzssRingSize - 1)
+        } else {
+          guard src + 1 < srcEnd else {
+            throw SwiftFirmwareCoreError.invalidLZSS("truncated complzss backreference")
+          }
+          let low = Int(data[src])
+          let high = Int(data[src + 1])
+          src += 2
+          let matchOffset = low | ((high & 0xF0) << 4)
+          let matchLength = (high & 0x0F) + lzssThreshold + 1
+          guard output.count + matchLength <= uncompressedSize else {
+            throw SwiftFirmwareCoreError.invalidLZSS("complzss expansion exceeds header size")
+          }
+          for step in 0..<matchLength {
+            let byte = ring[(matchOffset + step) & (lzssRingSize - 1)]
+            output.append(byte)
+            ring[ringPos] = byte
+            ringPos = (ringPos + 1) & (lzssRingSize - 1)
+          }
+        }
+      }
+
+      guard output.count == uncompressedSize else {
+        throw SwiftFirmwareCoreError.invalidLZSS(
+          "complzss decoded \(output.count) bytes, expected \(uncompressedSize)"
+        )
+      }
+      let result = Data(output)
+      let actualAdler = adler32(result)
+      guard actualAdler == expectedAdler else {
+        throw SwiftFirmwareCoreError.invalidLZSS("complzss Adler-32 checksum mismatch")
+      }
+      return result
+    }
+
+    /// Deterministic Apple `complzss` encoder (emits literal + ring-buffer backreferences).
+    public static func compressComplzss(_ input: Data) -> Data {
+      let bytes = Array(input)
+      var ring = [UInt8](repeating: 0x20, count: lzssRingSize)
+      var ringPos = lzssRingSize - lzssMaxMatch
+      var compressed = [UInt8]()
+      var cursor = 0
+
+      while cursor < bytes.count {
+        let flagIndex = compressed.count
+        compressed.append(0)
+        var flagByte: UInt8 = 0
+
+        for bit in 0..<8 {
+          if cursor >= bytes.count {
+            break
+          }
+          let maxCandidateLen = min(lzssMaxMatch, bytes.count - cursor)
+          var bestLen = 0
+          var bestPos = 0
+          if maxCandidateLen >= lzssThreshold + 1 {
+            let searchWindow = min(256, lzssRingSize - 1)
+            for distance in 1...searchWindow {
+              let pos = (ringPos - distance) & (lzssRingSize - 1)
+              var matched = 0
+              while matched < maxCandidateLen
+                && ring[(pos + matched) & (lzssRingSize - 1)] == bytes[cursor + matched]
+              {
+                // Avoid overlapping newly written bytes during simple greedy encode.
+                if ((pos + matched) & (lzssRingSize - 1))
+                  == ((ringPos + matched) & (lzssRingSize - 1))
+                {
+                  break
+                }
+                matched += 1
+              }
+              if matched > bestLen {
+                bestLen = matched
+                bestPos = pos
+                if bestLen == maxCandidateLen {
+                  break
+                }
+              }
+            }
+          }
+
+          if bestLen >= lzssThreshold + 1 {
+            let low = UInt8(bestPos & 0xFF)
+            let high = UInt8(((bestPos >> 4) & 0xF0) | ((bestLen - lzssThreshold - 1) & 0x0F))
+            compressed.append(low)
+            compressed.append(high)
+            for step in 0..<bestLen {
+              ring[ringPos] = bytes[cursor + step]
+              ringPos = (ringPos + 1) & (lzssRingSize - 1)
+            }
+            cursor += bestLen
+          } else {
+            flagByte |= UInt8(1 << bit)
+            let literal = bytes[cursor]
+            compressed.append(literal)
+            ring[ringPos] = literal
+            ringPos = (ringPos + 1) & (lzssRingSize - 1)
+            cursor += 1
+          }
+        }
+        compressed[flagIndex] = flagByte
+      }
+
+      var header = Data(count: complzssHeaderSize)
+      header.replaceSubrange(0..<8, with: complzssMagic)
+      writeBigEndianUInt32(adler32(input), to: &header, at: 8)
+      writeBigEndianUInt32(UInt32(bytes.count), to: &header, at: 12)
+      writeBigEndianUInt32(UInt32(compressed.count), to: &header, at: 16)
+      writeBigEndianUInt32(1, to: &header, at: 20)
+      header.append(contentsOf: compressed)
+      return header
+    }
+
+    public static func adler32(_ data: Data) -> UInt32 {
+      var s1: UInt32 = 1
+      var s2: UInt32 = 0
+      for byte in data {
+        s1 = (s1 + UInt32(byte)) % 65521
+        s2 = (s2 + s1) % 65521
+      }
+      return (s2 << 16) | s1
+    }
+
+    /// Decodes an LZFSE buffer (`bvx2`/`bvxn`/`bvx-`/`bvx1`..`bvx$`) via Darwin `Compression`.
+    /// Pre-validates every LZFSE block header before allocating the output buffer so untrusted
+    /// IM4P length claims cannot trigger large allocations on tiny/malformed payloads.
+    public static func decompressLZFSE(
+      _ rawData: Data,
+      expectedSize: Int,
+      maxOutputBytes: Int = defaultMaxOutputBytes
+    ) throws -> Data {
+      let data = rawData.startIndex == 0 ? rawData : Data(rawData)
+      guard expectedSize >= 0, expectedSize <= maxOutputBytes else {
+        throw SwiftFirmwareCoreError.outputLimitExceeded(maxOutputBytes)
+      }
+      if expectedSize == 0 {
+        guard data == Data("bvx$".utf8) || data.isEmpty else {
+          throw SwiftFirmwareCoreError.invalidLZFSE("non-empty LZFSE stream for zero expected size")
+        }
+        return Data()
+      }
+      guard !data.isEmpty else {
+        throw SwiftFirmwareCoreError.invalidLZFSE("empty LZFSE buffer")
+      }
+      let declaredSize = try validateLZFSEStreamHeaders(data, maxOutputBytes: maxOutputBytes)
+      guard declaredSize == expectedSize else {
+        throw SwiftFirmwareCoreError.invalidLZFSE(
+          "LZFSE stream declares \(declaredSize) bytes, expected \(expectedSize)"
+        )
+      }
+      var output = Data(count: expectedSize + 1)
+      let capacity = output.count
+      let decodedCount: Int = output.withUnsafeMutableBytes { outBuf in
+        data.withUnsafeBytes { inBuf in
+          guard let outBase = outBuf.bindMemory(to: UInt8.self).baseAddress,
+            let inBase = inBuf.bindMemory(to: UInt8.self).baseAddress
+          else {
+            return 0
+          }
+          return compression_decode_buffer(
+            outBase,
+            capacity,
+            inBase,
+            data.count,
+            nil,
+            COMPRESSION_LZFSE
+          )
+        }
+      }
+      guard decodedCount == expectedSize else {
+        throw SwiftFirmwareCoreError.invalidLZFSE(
+          "LZFSE decoded \(decodedCount) bytes, expected \(expectedSize)"
+        )
+      }
+      return output.prefix(expectedSize)
+    }
+
+    /// Encodes bytes as an LZFSE stream via Darwin `Compression` (used by tests and round-trips).
+    public static func compressLZFSE(_ data: Data) throws -> Data {
+      if data.isEmpty {
+        return Data("bvx$".utf8)
+      }
+      let capacity = max(data.count + 4096, data.count * 2)
+      var output = Data(count: capacity)
+      let encodedCount: Int = output.withUnsafeMutableBytes { outBuf in
+        data.withUnsafeBytes { inBuf in
+          guard let outBase = outBuf.bindMemory(to: UInt8.self).baseAddress,
+            let inBase = inBuf.bindMemory(to: UInt8.self).baseAddress
+          else {
+            return 0
+          }
+          return compression_encode_buffer(
+            outBase,
+            capacity,
+            inBase,
+            data.count,
+            nil,
+            COMPRESSION_LZFSE
+          )
+        }
+      }
+      guard encodedCount > 0 else {
+        throw SwiftFirmwareCoreError.invalidLZFSE("LZFSE compression failed")
+      }
+      return output.prefix(encodedCount)
+    }
+
+    private static func validateLZFSEStreamHeaders(
+      _ data: Data,
+      maxOutputBytes: Int
+    ) throws -> Int {
+      var offset = 0
+      var totalRaw = 0
+      while offset + 4 <= data.count {
+        let magic = data.subdata(in: offset..<(offset + 4))
+        if magic == Data("bvx$".utf8) {
+          guard offset + 4 == data.count else {
+            throw SwiftFirmwareCoreError.invalidLZFSE("trailing bytes after LZFSE bvx$ marker")
+          }
+          return totalRaw
+        }
+        guard offset + 8 <= data.count else {
+          throw SwiftFirmwareCoreError.invalidLZFSE("truncated LZFSE block header")
+        }
+        let rawBytes = Int(readLittleEndianUInt32(data, at: offset + 4))
+        guard rawBytes <= maxOutputBytes - totalRaw else {
+          throw SwiftFirmwareCoreError.outputLimitExceeded(maxOutputBytes)
+        }
+        totalRaw += rawBytes
+        let headerSize: Int
+        let payloadSize: Int
+        if magic == Data("bvx-".utf8) {
+          headerSize = 8
+          payloadSize = rawBytes
+        } else if magic == Data("bvxn".utf8) {
+          guard offset + 12 <= data.count else {
+            throw SwiftFirmwareCoreError.invalidLZFSE("truncated bvxn header")
+          }
+          headerSize = 12
+          payloadSize = Int(readLittleEndianUInt32(data, at: offset + 8))
+        } else if magic == Data("bvx1".utf8) {
+          guard offset + 772 <= data.count else {
+            throw SwiftFirmwareCoreError.invalidLZFSE("truncated bvx1 header")
+          }
+          headerSize = 772
+          let litSize = Int(readLittleEndianUInt32(data, at: offset + 20))
+          let lmdSize = Int(readLittleEndianUInt32(data, at: offset + 24))
+          payloadSize = litSize + lmdSize
+        } else if magic == Data("bvx2".utf8) {
+          guard offset + 32 <= data.count else {
+            throw SwiftFirmwareCoreError.invalidLZFSE("truncated bvx2 header")
+          }
+          let v0 = readLittleEndianUInt64(data, at: offset + 8)
+          let v1 = readLittleEndianUInt64(data, at: offset + 16)
+          let headerLen = Int(readLittleEndianUInt32(data, at: offset + 24))
+          guard headerLen >= 32 else {
+            throw SwiftFirmwareCoreError.invalidLZFSE("invalid bvx2 header length")
+          }
+          headerSize = headerLen
+          payloadSize = Int((v0 >> 20) & 0xFFFFF) + Int((v1 >> 40) & 0xFFFFF)
+        } else {
+          throw SwiftFirmwareCoreError.invalidLZFSE("unsupported LZFSE block magic")
+        }
+        guard headerSize <= data.count - offset,
+          payloadSize <= data.count - offset - headerSize
+        else {
+          throw SwiftFirmwareCoreError.invalidLZFSE("LZFSE block exceeds buffer")
+        }
+        offset += headerSize + payloadSize
+      }
+      throw SwiftFirmwareCoreError.invalidLZFSE("unterminated LZFSE stream")
+    }
+
+    private static func tryDecodeFramedLZFSE(
+      _ rawData: Data,
+      maxOutputBytes: Int
+    ) throws -> Data? {
+      let data = rawData.startIndex == 0 ? rawData : Data(rawData)
+      guard data.count >= 8 else { return nil }
+      let head = data.prefix(4)
+      let validHeads: [Data] = [
+        Data("bvx2".utf8), Data("bvxn".utf8), Data("bvx-".utf8), Data("bvx1".utf8),
+      ]
+      guard validHeads.contains(head), data.suffix(4) == Data("bvx$".utf8) else {
+        return nil
+      }
+      let totalRaw = try validateLZFSEStreamHeaders(data, maxOutputBytes: maxOutputBytes)
+      return try decompressLZFSE(data, expectedSize: totalRaw, maxOutputBytes: maxOutputBytes)
+    }
+  }
+
+  // MARK: - Firmware File Value (port of asahi_firmware/core.py:FWFile)
+
+  /// A firmware blob whose equality and hashing match `asahi_firmware.core.FWFile`
+  /// (content-addressed by lowercase SHA-256 hex digest).
+  public struct SwiftFirmwareFile: Equatable, Hashable, Sendable {
+    public let name: String
+    public let data: Data
+    public let sha256: String
+
+    public init(name: String, data: Data) {
+      self.name = name
+      self.data = data
+      self.sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func == (lhs: SwiftFirmwareFile, rhs: SwiftFirmwareFile) -> Bool {
+      lhs.sha256 == rhs.sha256
+    }
+
+    public func hash(into hasher: inout Hasher) {
+      hasher.combine(sha256)
+    }
+  }
+
+  // MARK: - Deterministic USTAR / PAX TAR Writer
+
+  public enum SwiftTarEntryType: UInt8, Equatable, Sendable {
+    case regularFile = 0x30  // '0'
+    case hardlink = 0x31  // '1'
+    case symlink = 0x32  // '2'
+    case directory = 0x35  // '5'
+    case paxHeader = 0x78  // 'x'
+  }
+
+  /// Deterministic USTAR/PAX tar writer with normalized uid/gid/mtime/modes and
+  /// automatic PAX extended headers for paths/linknames > 100 bytes.
+  public struct SwiftTarArchiveWriter: Sendable {
+    private var buffer = Data()
+
+    public init() {}
+
+    public mutating func addRegularFile(
+      path: String,
+      data: Data,
+      mode: UInt32 = 0o644
+    ) throws {
+      let cleanPath = try SwiftArchivePathValidator.validateMemberPath(path)
+      try appendEntry(
+        path: cleanPath,
+        type: .regularFile,
+        mode: mode,
+        size: data.count,
+        linkname: nil,
+        payload: data
+      )
+    }
+
+    public mutating func addHardlink(
+      path: String,
+      target: String,
+      mode: UInt32 = 0o644
+    ) throws {
+      let cleanPath = try SwiftArchivePathValidator.validateMemberPath(path)
+      let cleanTarget = try SwiftArchivePathValidator.validateMemberPath(target)
+      try appendEntry(
+        path: cleanPath,
+        type: .hardlink,
+        mode: mode,
+        size: 0,
+        linkname: cleanTarget,
+        payload: Data()
+      )
+    }
+
+    public mutating func addDirectory(path: String, mode: UInt32 = 0o755) throws {
+      let cleanPath = try SwiftArchivePathValidator.validateMemberPath(path)
+      try appendEntry(
+        path: cleanPath,
+        type: .directory,
+        mode: mode,
+        size: 0,
+        linkname: nil,
+        payload: Data()
+      )
+    }
+
+    public mutating func addSymlink(
+      path: String,
+      target: String,
+      mode: UInt32 = 0o777
+    ) throws {
+      let cleanPath = try SwiftArchivePathValidator.validateMemberPath(path)
+      try SwiftArchivePathValidator.validateConfinedSymlink(memberPath: cleanPath, target: target)
+      try appendEntry(
+        path: cleanPath,
+        type: .symlink,
+        mode: mode,
+        size: 0,
+        linkname: target,
+        payload: Data()
+      )
+    }
+
+    public func finalize() -> Data {
+      var out = buffer
+      out.append(Data(count: 1024))
+      return out
+    }
+
+    private mutating func appendEntry(
+      path: String,
+      type: SwiftTarEntryType,
+      mode: UInt32,
+      size: Int,
+      linkname: String?,
+      payload: Data
+    ) throws {
+      let pathBytes = Array(path.utf8)
+      let linkBytes = linkname.map { Array($0.utf8) } ?? []
+      let needsPAX =
+        pathBytes.count > 100
+        || linkBytes.count > 100
+        || pathBytes.contains(where: { $0 >= 0x80 })
+        || linkBytes.contains(where: { $0 >= 0x80 })
+        || size > 0o77777777777
+
+      if needsPAX {
+        var paxRecords = Data()
+        if pathBytes.count > 100 || pathBytes.contains(where: { $0 >= 0x80 }) {
+          paxRecords.append(Self.makePAXRecord(key: "path", value: path))
+        }
+        if let linkname,
+          linkBytes.count > 100 || linkBytes.contains(where: { $0 >= 0x80 })
+        {
+          paxRecords.append(Self.makePAXRecord(key: "linkpath", value: linkname))
+        }
+        if size > 0o77777777777 {
+          paxRecords.append(Self.makePAXRecord(key: "size", value: String(size)))
+        }
+        let paxHeaderName = Self.truncateASCII(
+          "PaxHeaders/" + String(path.prefix(80)), maxBytes: 100)
+        let paxHeader = Self.makeUSTARHeader(
+          name: paxHeaderName,
+          mode: 0o644,
+          size: paxRecords.count,
+          type: .paxHeader,
+          linkname: nil
+        )
+        buffer.append(paxHeader)
+        buffer.append(paxRecords)
+        let pad = (512 - (paxRecords.count % 512)) % 512
+        if pad > 0 {
+          buffer.append(Data(count: pad))
+        }
+      }
+
+      let ustarName = Self.truncateASCII(path, maxBytes: 100)
+      let ustarLink = linkname.map { Self.truncateASCII($0, maxBytes: 100) }
+      let ustarSize = size <= 0o77777777777 ? size : 0
+      let header = Self.makeUSTARHeader(
+        name: ustarName,
+        mode: mode,
+        size: ustarSize,
+        type: type,
+        linkname: ustarLink
+      )
+      buffer.append(header)
+      if !payload.isEmpty {
+        buffer.append(payload)
+        let pad = (512 - (payload.count % 512)) % 512
+        if pad > 0 {
+          buffer.append(Data(count: pad))
+        }
+      }
+    }
+
+    private static func makePAXRecord(key: String, value: String) -> Data {
+      let body = " \(key)=\(value)\n"
+      let bodyLen = body.utf8.count
+      var total = bodyLen + 1
+      while true {
+        let candidate = "\(total)\(body)"
+        if candidate.utf8.count == total {
+          return Data(candidate.utf8)
+        }
+        total = candidate.utf8.count
+      }
+    }
+
+    private static func truncateASCII(_ text: String, maxBytes: Int) -> String {
+      let ascii = text.utf8.prefix(maxBytes).map { $0 < 0x80 ? $0 : UInt8(ascii: "_") }
+      return String(decoding: ascii, as: UTF8.self)
+    }
+
+    private static func makeUSTARHeader(
+      name: String,
+      mode: UInt32,
+      size: Int,
+      type: SwiftTarEntryType,
+      linkname: String?
+    ) -> Data {
+      var header = [UInt8](repeating: 0, count: 512)
+      writeBytes(Array(name.utf8.prefix(100)), into: &header, offset: 0)
+      writeOctal(UInt64(mode & 0o7777), width: 8, into: &header, offset: 100)
+      writeOctal(0, width: 8, into: &header, offset: 108)  // uid
+      writeOctal(0, width: 8, into: &header, offset: 116)  // gid
+      writeOctal(UInt64(size), width: 12, into: &header, offset: 124)
+      writeOctal(0, width: 12, into: &header, offset: 136)  // mtime
+      for idx in 148..<156 {
+        header[idx] = 0x20
+      }
+      header[156] = type.rawValue
+      if let linkname {
+        writeBytes(Array(linkname.utf8.prefix(100)), into: &header, offset: 157)
+      }
+      writeBytes(Array("ustar\0".utf8), into: &header, offset: 257)
+      writeBytes(Array("00".utf8), into: &header, offset: 263)
+      // uname (265..296) and gname (297..328) left NUL-filled
+      writeOctal(0, width: 8, into: &header, offset: 329)  // devmajor
+      writeOctal(0, width: 8, into: &header, offset: 337)  // devminor
+
+      var checksum: UInt64 = 0
+      for byte in header {
+        checksum += UInt64(byte)
+      }
+      let chkText = String(format: "%06llo", checksum)
+      let chkBytes = Array(chkText.utf8.prefix(6))
+      writeBytes(chkBytes, into: &header, offset: 148)
+      header[154] = 0
+      header[155] = 0x20
+      return Data(header)
+    }
+
+    private static func writeBytes(_ bytes: [UInt8], into buffer: inout [UInt8], offset: Int) {
+      for (index, byte) in bytes.enumerated() {
+        buffer[offset + index] = byte
+      }
+    }
+
+    private static func writeOctal(
+      _ value: UInt64,
+      width: Int,
+      into buffer: inout [UInt8],
+      offset: Int
+    ) {
+      let digits = width - 1
+      let formatted = String(format: "%0*llo", digits, value)
+      let bytes = Array(formatted.utf8.suffix(digits))
+      writeBytes(bytes, into: &buffer, offset: offset)
+      buffer[offset + digits] = 0
+    }
+  }
+
+  // MARK: - Exact SVR4 newc (070701) CPIO Writer (port of asahi_firmware/cpio.py)
+
+  /// Exact byte-for-byte port of `.28/asahi_firmware/cpio.py`.
+  /// Preserves directory creation order, inode numbering, shared `(ino, nlink)`
+  /// back-patching across hardlinked files, 4-byte alignment, and `TRAILER!!!`.
+  public struct SwiftCPIOWriter: Sendable {
+    public static let dirMode: UInt32 = 0o040755
+    public static let fileMode: UInt32 = 0o100644
+
+    private var buffer = Data()
+    private var dirs = Set<String>()
+    private var nextInode: UInt32 = 1
+    private var nlink: [UInt32: UInt32] = [:]
+    private var nlinkOffsets: [UInt32: [Int]] = [:]
+    private var inodeMap: [String: UInt32] = [:]
+    private var closed = false
+
+    public init() {}
+
+    public mutating func addRegularFile(name: String, data: Data) throws {
+      precondition(!closed)
+      guard data.count <= Int(UInt32.max) else {
+        throw SwiftFirmwareCoreError.outputLimitExceeded(Int(UInt32.max))
+      }
+      let cleanName = try SwiftArchivePathValidator.validateMemberPath(name)
+      try ensureParentDirectories(for: cleanName)
+      try appendHeader(name: cleanName, mode: Self.fileMode, size: UInt32(data.count), target: nil)
+      buffer.append(data)
+    }
+
+    public mutating func addHardlink(name: String, target: String) throws {
+      precondition(!closed)
+      let cleanName = try SwiftArchivePathValidator.validateMemberPath(name)
+      let cleanTarget = try SwiftArchivePathValidator.validateMemberPath(target)
+      guard inodeMap[cleanTarget] != nil else {
+        throw SwiftFirmwareCoreError.missingHardlinkTarget(name: cleanName, target: cleanTarget)
+      }
+      try ensureParentDirectories(for: cleanName)
+      try appendHeader(name: cleanName, mode: Self.fileMode, size: 0, target: cleanTarget)
+    }
+
+    public mutating func finish() throws -> Data {
+      if !closed {
+        closed = true
+        try appendHeader(name: "TRAILER!!!", mode: Self.fileMode, size: 0, target: nil)
+      }
+      return buffer
+    }
+
+    private mutating func ensureParentDirectories(for path: String) throws {
+      let components = path.split(separator: "/").dropLast()
+      var current = ""
+      for component in components {
+        if component.isEmpty {
+          continue
+        }
+        current = current.isEmpty ? String(component) : "\(current)/\(component)"
+        if !dirs.contains(current) {
+          try appendHeader(name: current, mode: Self.dirMode, size: 0, target: nil)
+          dirs.insert(current)
+        }
+      }
+    }
+
+    private mutating func appendHeader(
+      name: String,
+      mode: UInt32,
+      size: UInt32,
+      target: String?
+    ) throws {
+      guard let nameBytes = name.data(using: .ascii) else {
+        throw SwiftFirmwareCoreError.invalidArchivePath("non-ASCII CPIO name: \(name)")
+      }
+      let inode: UInt32
+      if let target {
+        guard let existingInode = inodeMap[target] else {
+          throw SwiftFirmwareCoreError.missingHardlinkTarget(name: name, target: target)
+        }
+        inode = existingInode
+        let updatedNlink = (nlink[inode] ?? 1) + 1
+        nlink[inode] = updatedNlink
+        let hexNlink = Self.hex8(updatedNlink)
+        for patchOffset in nlinkOffsets[inode] ?? [] {
+          buffer.replaceSubrange(patchOffset..<(patchOffset + 8), with: hexNlink)
+        }
+      } else {
+        inode = nextInode
+        nextInode += 1
+        nlink[inode] = 1
+        nlinkOffsets[inode] = []
+      }
+
+      inodeMap[name] = inode
+
+      let prePad = (4 - (buffer.count & 3)) & 3
+      if prePad > 0 {
+        buffer.append(Data(count: prePad))
+      }
+
+      buffer.append(contentsOf: "070701".utf8)
+      let fieldsStart = buffer.count
+      nlinkOffsets[inode, default: []].append(fieldsStart + 8 * 4)
+
+      let fields: [UInt32] = [
+        inode,
+        mode,
+        0,  // uid
+        0,  // gid
+        nlink[inode] ?? 1,
+        0,  // mtime
+        size,
+        0,  // devmajor
+        0,  // devminor
+        0,  // rdevmajor
+        0,  // rdevminor
+        UInt32(nameBytes.count + 1),
+        0,  // checksum
+      ]
+      for field in fields {
+        buffer.append(contentsOf: Self.hex8(field))
+      }
+      buffer.append(nameBytes)
+      buffer.append(0)
+
+      let postPad = (4 - (buffer.count & 3)) & 3
+      if postPad > 0 {
+        buffer.append(Data(count: postPad))
+      }
+    }
+
+    private static func hex8(_ value: UInt32) -> [UInt8] {
+      Array(String(format: "%08x", value).utf8)
+    }
+  }
+
+  // MARK: - Deterministic GZIP Codec (zlib)
+
+  public enum SwiftDeterministicGzip {
+    public static let defaultMaxDecompressedBytes = 256 * 1024 * 1024
+
+    /// Deterministic RFC 1952 gzip compression (mtime=0, OS=Unix, no filename/comment).
+    public static func compress(_ data: Data, level: Int32 = Z_DEFAULT_COMPRESSION) throws -> Data {
+      var stream = z_stream()
+      let initStatus = deflateInit2_(
+        &stream,
+        level,
+        Z_DEFLATED,
+        15 + 16,  // gzip wrapper
+        8,
+        Z_DEFAULT_STRATEGY,
+        ZLIB_VERSION,
+        Int32(MemoryLayout<z_stream>.size)
+      )
+      guard initStatus == Z_OK else {
+        throw SwiftFirmwareCoreError.gzipFailed("deflateInit2 failed (\(initStatus))")
+      }
+      defer { deflateEnd(&stream) }
+
+      var header = gz_header()
+      header.time = 0
+      header.os = 3  // Unix
+      let headerStatus = deflateSetHeader(&stream, &header)
+      guard headerStatus == Z_OK else {
+        throw SwiftFirmwareCoreError.gzipFailed("deflateSetHeader failed (\(headerStatus))")
+      }
+
+      let chunkSize = 65536
+      var output = Data()
+      var chunk = [UInt8](repeating: 0, count: chunkSize)
+
+      let status: Int32 = data.withUnsafeBytes { rawInput in
+        let inputBase = rawInput.bindMemory(to: Bytef.self).baseAddress
+        stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inputBase)
+        stream.avail_in = uInt(data.count)
+
+        var ret: Int32 = Z_OK
+        repeat {
+          let produced: Int = chunk.withUnsafeMutableBufferPointer { outBuf in
+            stream.next_out = outBuf.baseAddress
+            stream.avail_out = uInt(chunkSize)
+            ret = deflate(&stream, Z_FINISH)
+            return chunkSize - Int(stream.avail_out)
+          }
+          if produced > 0 {
+            output.append(contentsOf: chunk[0..<produced])
+          }
+        } while ret == Z_OK
+        return ret
+      }
+
+      guard status == Z_STREAM_END else {
+        throw SwiftFirmwareCoreError.gzipFailed("deflate did not reach Z_STREAM_END (\(status))")
+      }
+      return output
+    }
+
+    public static func decompress(
+      _ data: Data,
+      maxOutputBytes: Int = defaultMaxDecompressedBytes
+    ) throws -> Data {
+      guard !data.isEmpty else {
+        throw SwiftFirmwareCoreError.gzipFailed("empty gzip input")
+      }
+      var stream = z_stream()
+      let initStatus = inflateInit2_(
+        &stream,
+        15 + 16,
+        ZLIB_VERSION,
+        Int32(MemoryLayout<z_stream>.size)
+      )
+      guard initStatus == Z_OK else {
+        throw SwiftFirmwareCoreError.gzipFailed("inflateInit2 failed (\(initStatus))")
+      }
+      defer { inflateEnd(&stream) }
+
+      let chunkSize = 65536
+      var output = Data()
+      var chunk = [UInt8](repeating: 0, count: chunkSize)
+
+      var overflow = false
+      let status: Int32 = data.withUnsafeBytes { rawInput in
+        let inputBase = rawInput.bindMemory(to: Bytef.self).baseAddress
+        stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inputBase)
+        stream.avail_in = uInt(data.count)
+
+        var ret: Int32 = Z_OK
+        repeat {
+          let produced: Int = chunk.withUnsafeMutableBufferPointer { outBuf in
+            stream.next_out = outBuf.baseAddress
+            stream.avail_out = uInt(chunkSize)
+            ret = inflate(&stream, Z_NO_FLUSH)
+            return chunkSize - Int(stream.avail_out)
+          }
+          if produced > 0 {
+            if output.count + produced > maxOutputBytes {
+              overflow = true
+              return Z_BUF_ERROR
+            }
+            output.append(contentsOf: chunk[0..<produced])
+          }
+        } while ret == Z_OK
+        return ret
+      }
+
+      if overflow {
+        throw SwiftFirmwareCoreError.outputLimitExceeded(maxOutputBytes)
+      }
+      guard status == Z_STREAM_END else {
+        throw SwiftFirmwareCoreError.gzipFailed("inflate failed (\(status))")
+      }
+      return output
+    }
+  }
+
+  // MARK: - Archive Path Safety Validator
+
+  public enum SwiftArchivePathValidator {
+    public static func validateMemberPath(_ raw: String) throws -> String {
+      guard !raw.isEmpty,
+        !raw.contains("\0"),
+        !raw.contains("\\"),
+        !raw.hasPrefix("/")
+      else {
+        throw SwiftFirmwareCoreError.invalidArchivePath(raw)
+      }
+      let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+      guard !parts.isEmpty else {
+        throw SwiftFirmwareCoreError.invalidArchivePath(raw)
+      }
+      for part in parts {
+        if part.isEmpty || part == "." || part == ".." {
+          throw SwiftFirmwareCoreError.invalidArchivePath(raw)
+        }
+      }
+      return raw
+    }
+
+    public static func validateConfinedSymlink(memberPath: String, target: String) throws {
+      guard !target.isEmpty,
+        !target.contains("\0"),
+        !target.contains("\\"),
+        !target.hasPrefix("/")
+      else {
+        throw SwiftFirmwareCoreError.invalidSymlinkTarget(name: memberPath, target: target)
+      }
+      var stack = memberPath.split(separator: "/").dropLast().map(String.init)
+      for component in target.split(separator: "/", omittingEmptySubsequences: false) {
+        if component.isEmpty || component == "." {
+          continue
+        }
+        if component == ".." {
+          if stack.isEmpty {
+            throw SwiftFirmwareCoreError.invalidSymlinkTarget(name: memberPath, target: target)
+          }
+          stack.removeLast()
+        } else {
+          stack.append(String(component))
+        }
+      }
+      guard !stack.isEmpty else {
+        throw SwiftFirmwareCoreError.invalidSymlinkTarget(name: memberPath, target: target)
+      }
+    }
+  }
+
+  // MARK: - 5-Artifact Firmware Archive Builder (port of asahi_firmware/core.py:FWPackage)
+
+  public enum SwiftFallbackArchiveEntryKind: Equatable, Sendable {
+    case regularFile(Data, mode: UInt32)
+    case symlink(target: String)
+  }
+
+  public struct SwiftFallbackArchiveEntry: Equatable, Sendable {
+    public let path: String
+    public let kind: SwiftFallbackArchiveEntryKind
+
+    public init(path: String, data: Data, mode: UInt32 = 0o644) {
+      self.path = path
+      self.kind = .regularFile(data, mode: mode)
+    }
+
+    public init(path: String, symlinkTarget: String) {
+      self.path = path
+      self.kind = .symlink(target: symlinkTarget)
+    }
+  }
+
+  public struct SwiftVendorFirmwareArtifacts: Equatable, Sendable {
+    public let firmwareTar: Data
+    public let firmwareCpio: Data
+    public let manifestText: Data
+    public let manifestLines: [String]
+    public let ubootFiles: [String: Data]
+  }
+
+  public struct SwiftFirmwareArtifactSummary: Equatable, Sendable {
+    public let relativePath: String
+    public let sizeBytes: Int
+    public let sha256: String
+
+    public init(relativePath: String, sizeBytes: Int, sha256: String) {
+      self.relativePath = relativePath
+      self.sizeBytes = sizeBytes
+      self.sha256 = sha256
+    }
+  }
+
+  public struct SwiftFirmwareOutputArtifacts: Equatable, Sendable {
+    public let outputDirectory: URL
+    public let firmwareTar: SwiftFirmwareArtifactSummary
+    public let firmwareCpio: SwiftFirmwareArtifactSummary
+    public let manifestTxt: SwiftFirmwareArtifactSummary
+    public let asmediaBinary: SwiftFirmwareArtifactSummary?
+    public let allFirmwareTarGz: SwiftFirmwareArtifactSummary
+    public let manifestLines: [String]
+  }
+
+  /// Deterministic emitter for the exact 5-artifact firmware output contract:
+  /// 1. `vendorfw/firmware.tar` (USTAR/PAX with `LNKTYPE` hardlinks)
+  /// 2. `vendorfw/firmware.cpio` (newc `070701` with patched `(ino, nlink)` + `vendorfw/.vendorfw.manifest` + `TRAILER!!!`)
+  /// 3. `vendorfw/manifest.txt` (`FILE`/`LINK` lines)
+  /// 4. Optional `vendorfw/u-boot/asmedia/asm2214a-apple.bin`
+  /// 5. `asahi/all_firmware.tar.gz` (deterministic gzipped fallback tar)
+  public struct SwiftFirmwareArchiveBuilder: Sendable {
+    public static let ubootFiles: Set<String> = ["asmedia/asm2214a-apple.bin"]
+
+    private var tarWriter = SwiftTarArchiveWriter()
+    private var cpioWriter = SwiftCPIOWriter()
+    private var seenNames = Set<String>()
+    private var hashesToCanonicalName: [String: String] = [:]
+    private var manifest: [String] = []
+    private var extractedUBoot: [String: Data] = [:]
+
+    public init() {}
+
+    public var manifestLines: [String] {
+      manifest
+    }
+
+    public mutating func addFile(name: String, file: SwiftFirmwareFile) throws {
+      let cleanName = try SwiftArchivePathValidator.validateMemberPath(name)
+      guard !seenNames.contains(cleanName) else {
+        throw SwiftFirmwareCoreError.duplicateArchiveEntry(cleanName)
+      }
+      seenNames.insert(cleanName)
+
+      if let canonicalTarget = hashesToCanonicalName[file.sha256] {
+        manifest.append("LINK \(cleanName) \(canonicalTarget)")
+        try tarWriter.addHardlink(path: cleanName, target: canonicalTarget)
+        try cpioWriter.addHardlink(
+          name: "vendorfw/\(cleanName)",
+          target: "vendorfw/\(canonicalTarget)"
+        )
+      } else {
+        hashesToCanonicalName[file.sha256] = cleanName
+        manifest.append("FILE \(cleanName) SHA256 \(file.sha256)")
+        try tarWriter.addRegularFile(path: cleanName, data: file.data)
+        try cpioWriter.addRegularFile(name: "vendorfw/\(cleanName)", data: file.data)
+      }
+
+      if Self.ubootFiles.contains(cleanName) {
+        extractedUBoot[cleanName] = file.data
+      }
+    }
+
+    public mutating func addFiles(_ entries: [(String, SwiftFirmwareFile)]) throws {
+      for (name, file) in entries {
+        try addFile(name: name, file: file)
+      }
+    }
+
+    public mutating func addFilesSorted(_ entries: [(String, SwiftFirmwareFile)]) throws {
+      for (name, file) in entries.sorted(by: { $0.0 < $1.0 }) {
+        try addFile(name: name, file: file)
+      }
+    }
+
+    public func buildVendorArtifacts() throws -> SwiftVendorFirmwareArtifacts {
+      guard !manifest.isEmpty else {
+        throw SwiftFirmwareCoreError.emptyArchive("vendorfw manifest is empty")
+      }
+      let manifestString = manifest.joined(separator: "\n") + "\n"
+      guard let manifestData = manifestString.data(using: .ascii) else {
+        throw SwiftFirmwareCoreError.invalidArchivePath("manifest contains non-ASCII characters")
+      }
+
+      var finalCPIO = cpioWriter
+      try finalCPIO.addRegularFile(name: "vendorfw/.vendorfw.manifest", data: manifestData)
+      let cpioBytes = try finalCPIO.finish()
+      let tarBytes = tarWriter.finalize()
+
+      return SwiftVendorFirmwareArtifacts(
+        firmwareTar: tarBytes,
+        firmwareCpio: cpioBytes,
+        manifestText: manifestData,
+        manifestLines: manifest,
+        ubootFiles: extractedUBoot
+      )
+    }
+
+    public static func buildFallbackArchive(
+      entries: [SwiftFallbackArchiveEntry]
+    ) throws -> Data {
+      guard !entries.isEmpty else {
+        throw SwiftFirmwareCoreError.emptyArchive("all_firmware.tar.gz has no entries")
+      }
+      var seen = Set<String>()
+      var writer = SwiftTarArchiveWriter()
+      var regularCount = 0
+      for entry in entries.sorted(by: { $0.path < $1.path }) {
+        let cleanPath = try SwiftArchivePathValidator.validateMemberPath(entry.path)
+        guard !seen.contains(cleanPath) else {
+          throw SwiftFirmwareCoreError.duplicateArchiveEntry(cleanPath)
+        }
+        seen.insert(cleanPath)
+        switch entry.kind {
+        case .regularFile(let data, let mode):
+          try writer.addRegularFile(path: cleanPath, data: data, mode: mode)
+          regularCount += 1
+        case .symlink(let target):
+          try writer.addSymlink(path: cleanPath, target: target)
+        }
+      }
+      guard regularCount > 0 else {
+        throw SwiftFirmwareCoreError.emptyArchive("all_firmware.tar.gz contains no regular files")
+      }
+      return try SwiftDeterministicGzip.compress(writer.finalize())
+    }
+
+    /// Writes the exact 5-artifact contract into `outputDirectory` (creating it `0700`,
+    /// rejecting any symlinks along destination slots).
+    public func writeOutputContract(
+      to outputDirectory: URL,
+      fallbackEntries: [SwiftFallbackArchiveEntry]
+    ) throws -> SwiftFirmwareOutputArtifacts {
+      let vendorArtifacts = try buildVendorArtifacts()
+      let fallbackTarGz = try Self.buildFallbackArchive(entries: fallbackEntries)
+
+      let fm = FileManager.default
+      try Self.ensurePrivateDirectory(outputDirectory, fileManager: fm)
+
+      let vendorfwDir = outputDirectory.appendingPathComponent("vendorfw", isDirectory: true)
+      let asahiDir = outputDirectory.appendingPathComponent("asahi", isDirectory: true)
+      try Self.ensurePrivateDirectory(vendorfwDir, fileManager: fm)
+      try Self.ensurePrivateDirectory(asahiDir, fileManager: fm)
+
+      let tarSummary = try Self.writePrivateFile(
+        vendorArtifacts.firmwareTar,
+        to: vendorfwDir.appendingPathComponent("firmware.tar"),
+        relativePath: "vendorfw/firmware.tar"
+      )
+      let cpioSummary = try Self.writePrivateFile(
+        vendorArtifacts.firmwareCpio,
+        to: vendorfwDir.appendingPathComponent("firmware.cpio"),
+        relativePath: "vendorfw/firmware.cpio"
+      )
+      let manifestSummary = try Self.writePrivateFile(
+        vendorArtifacts.manifestText,
+        to: vendorfwDir.appendingPathComponent("manifest.txt"),
+        relativePath: "vendorfw/manifest.txt"
+      )
+      let fallbackSummary = try Self.writePrivateFile(
+        fallbackTarGz,
+        to: asahiDir.appendingPathComponent("all_firmware.tar.gz"),
+        relativePath: "asahi/all_firmware.tar.gz"
+      )
+
+      var asmediaSummary: SwiftFirmwareArtifactSummary?
+      if let asmediaBytes = vendorArtifacts.ubootFiles["asmedia/asm2214a-apple.bin"] {
+        let ubootDir = vendorfwDir.appendingPathComponent("u-boot", isDirectory: true)
+        let asmediaDir = ubootDir.appendingPathComponent("asmedia", isDirectory: true)
+        try Self.ensurePrivateDirectory(ubootDir, fileManager: fm)
+        try Self.ensurePrivateDirectory(asmediaDir, fileManager: fm)
+        asmediaSummary = try Self.writePrivateFile(
+          asmediaBytes,
+          to: asmediaDir.appendingPathComponent("asm2214a-apple.bin"),
+          relativePath: "vendorfw/u-boot/asmedia/asm2214a-apple.bin"
+        )
+      }
+
+      return SwiftFirmwareOutputArtifacts(
+        outputDirectory: outputDirectory,
+        firmwareTar: tarSummary,
+        firmwareCpio: cpioSummary,
+        manifestTxt: manifestSummary,
+        asmediaBinary: asmediaSummary,
+        allFirmwareTarGz: fallbackSummary,
+        manifestLines: vendorArtifacts.manifestLines
+      )
+    }
+
+    private static func ensurePrivateDirectory(
+      _ directory: URL,
+      fileManager: FileManager
+    ) throws {
+      let path = directory.path
+      var st = stat()
+      if lstat(path, &st) == 0 {
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+          throw SwiftFirmwareCoreError.ioFailed("output directory slot is not a directory: \(path)")
+        }
+        guard chmod(path, 0o700) == 0 else {
+          throw SwiftFirmwareCoreError.ioFailed("failed to chmod 0700 \(path)")
+        }
+        return
+      }
+      do {
+        try fileManager.createDirectory(
+          at: directory,
+          withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700]
+        )
+      } catch {
+        throw SwiftFirmwareCoreError.ioFailed("failed to create directory \(path): \(error)")
+      }
+      guard chmod(path, 0o700) == 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("failed to set 0700 on \(path)")
+      }
+    }
+
+    private static func writePrivateFile(
+      _ data: Data,
+      to url: URL,
+      relativePath: String
+    ) throws -> SwiftFirmwareArtifactSummary {
+      let path = url.path
+      var st = stat()
+      if lstat(path, &st) == 0 {
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+          throw SwiftFirmwareCoreError.ioFailed("destination slot is not a regular file: \(path)")
+        }
+        if unlink(path) != 0 {
+          throw SwiftFirmwareCoreError.ioFailed("failed to unlink existing file \(path)")
+        }
+      }
+      let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      guard fd >= 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("failed to create \(path) (errno \(errno))")
+      }
+      defer { close(fd) }
+
+      try data.withUnsafeBytes { rawBuffer in
+        guard let base = rawBuffer.baseAddress else { return }
+        var written = 0
+        while written < rawBuffer.count {
+          let step = Darwin.write(fd, base.advanced(by: written), rawBuffer.count - written)
+          if step < 0 {
+            if errno == EINTR {
+              continue
+            }
+            throw SwiftFirmwareCoreError.ioFailed("write failed for \(path) (errno \(errno))")
+          }
+          written += step
+        }
+      }
+      let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      return SwiftFirmwareArtifactSummary(
+        relativePath: relativePath,
+        sizeBytes: data.count,
+        sha256: digest
+      )
+    }
+  }
+
+  // MARK: - Internal Endian & File Reading Helpers
+
+  @inline(__always)
+  func readBigEndianUInt32(_ data: Data, at offset: Int) -> UInt32 {
+    let base = data.startIndex + offset
+    return (UInt32(data[base]) << 24)
+      | (UInt32(data[base + 1]) << 16)
+      | (UInt32(data[base + 2]) << 8)
+      | UInt32(data[base + 3])
+  }
+
+  @inline(__always)
+  func writeBigEndianUInt32(_ value: UInt32, to data: inout Data, at offset: Int) {
+    let base = data.startIndex + offset
+    data[base] = UInt8((value >> 24) & 0xFF)
+    data[base + 1] = UInt8((value >> 16) & 0xFF)
+    data[base + 2] = UInt8((value >> 8) & 0xFF)
+    data[base + 3] = UInt8(value & 0xFF)
+  }
+
+  @inline(__always)
+  func readBigEndianUInt16(_ data: Data, at offset: Int) -> UInt16 {
+    let base = data.startIndex + offset
+    return (UInt16(data[base]) << 8) | UInt16(data[base + 1])
+  }
+
+  @inline(__always)
+  func readLittleEndianUInt16(_ data: Data, at offset: Int) -> UInt16 {
+    let base = data.startIndex + offset
+    return UInt16(data[base]) | (UInt16(data[base + 1]) << 8)
+  }
+
+  @inline(__always)
+  func readLittleEndianUInt32(_ data: Data, at offset: Int) -> UInt32 {
+    let base = data.startIndex + offset
+    return UInt32(data[base])
+      | (UInt32(data[base + 1]) << 8)
+      | (UInt32(data[base + 2]) << 16)
+      | (UInt32(data[base + 3]) << 24)
+  }
+
+  @inline(__always)
+  func readLittleEndianInt32(_ data: Data, at offset: Int) -> Int32 {
+    Int32(bitPattern: readLittleEndianUInt32(data, at: offset))
+  }
+
+  @inline(__always)
+  func readLittleEndianUInt64(_ data: Data, at offset: Int) -> UInt64 {
+    let base = data.startIndex + offset
+    var result: UInt64 = 0
+    for idx in 0..<8 {
+      result |= UInt64(data[base + idx]) << (idx * 8)
+    }
+    return result
+  }
+
+  @inline(__always)
+  func appendLittleEndianUInt16(_ value: UInt16, to data: inout Data) {
+    data.append(UInt8(value & 0xFF))
+    data.append(UInt8((value >> 8) & 0xFF))
+  }
+
+  @inline(__always)
+  func appendLittleEndianUInt32(_ value: UInt32, to data: inout Data) {
+    data.append(UInt8(value & 0xFF))
+    data.append(UInt8((value >> 8) & 0xFF))
+    data.append(UInt8((value >> 16) & 0xFF))
+    data.append(UInt8((value >> 24) & 0xFF))
+  }
+
+  @inline(__always)
+  func appendLittleEndianUInt64(_ value: UInt64, to data: inout Data) {
+    for shift in stride(from: 0, to: 64, by: 8) {
+      data.append(UInt8((value >> shift) & 0xFF))
+    }
+  }
+
+  @inline(__always)
+  func appendBigEndianUInt16(_ value: UInt16, to data: inout Data) {
+    data.append(UInt8((value >> 8) & 0xFF))
+    data.append(UInt8(value & 0xFF))
+  }
+
+  @inline(__always)
+  func appendBigEndianUInt32(_ value: UInt32, to data: inout Data) {
+    data.append(UInt8((value >> 24) & 0xFF))
+    data.append(UInt8((value >> 16) & 0xFF))
+    data.append(UInt8((value >> 8) & 0xFF))
+    data.append(UInt8(value & 0xFF))
+  }
+
+  /// Bounded, symlink-safe regular file reader used across all pure-Swift firmware parsers.
+  enum SwiftBoundedFileReader {
+    static let defaultMaxFileBytes = 64 * 1024 * 1024
+
+    static func readRegularFile(
+      at url: URL,
+      maxBytes: Int = defaultMaxFileBytes,
+      followSymlinks: Bool = false
+    ) throws -> Data {
+      let flags = O_RDONLY | O_CLOEXEC | (followSymlinks ? 0 : O_NOFOLLOW)
+      let fd = open(url.path, flags)
+      guard fd >= 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("cannot open \(url.path) (errno \(errno))")
+      }
+      defer { close(fd) }
+
+      var st = stat()
+      guard fstat(fd, &st) == 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("cannot stat \(url.path) (errno \(errno))")
+      }
+      guard (st.st_mode & S_IFMT) == S_IFREG else {
+        throw SwiftFirmwareCoreError.ioFailed("not a regular file: \(url.path)")
+      }
+      if st.st_size < 0 || st.st_size > Int64(maxBytes) {
+        throw SwiftFirmwareCoreError.outputLimitExceeded(maxBytes)
+      }
+
+      var result = Data()
+      result.reserveCapacity(Int(st.st_size))
+      var chunk = [UInt8](repeating: 0, count: 65536)
+      while true {
+        let count = Darwin.read(fd, &chunk, chunk.count)
+        if count < 0 {
+          if errno == EINTR {
+            continue
+          }
+          throw SwiftFirmwareCoreError.ioFailed("read failed for \(url.path) (errno \(errno))")
+        }
+        if count == 0 {
+          break
+        }
+        if result.count + count > maxBytes {
+          throw SwiftFirmwareCoreError.outputLimitExceeded(maxBytes)
+        }
+        result.append(contentsOf: chunk[0..<count])
+      }
+      return result
+    }
+
+    /// Resolves `candidate` strictly inside `resolvedRoot`, rejecting escaping symlinks.
+    /// Returns `nil` when absent or when a confined symlink is dangling.
+    static func resolveConfined(
+      _ candidate: URL,
+      within resolvedRoot: URL
+    ) throws -> URL? {
+      var lst = stat()
+      if lstat(candidate.path, &lst) != 0 {
+        if errno == ENOENT || errno == ENOTDIR {
+          return nil
+        }
+        throw SwiftFirmwareCoreError.ioFailed("lstat failed for \(candidate.path) (errno \(errno))")
+      }
+
+      let rootPath = normalizePOSIXPath(resolvedRoot.path)
+      let rootPrefix = rootPath == "/" ? "/" : rootPath + "/"
+
+      // Resolve realpath for existing target; if ENOENT (dangling symlink), check lexical target.
+      var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+      if realpath(candidate.path, &resolvedBuf) != nil {
+        let resolvedStr = normalizePOSIXPath(decodeCStringBuffer(resolvedBuf))
+        guard resolvedStr == rootPath || resolvedStr.hasPrefix(rootPrefix) else {
+          throw SwiftFirmwareCoreError.invalidArchivePath(
+            "path escapes source root: \(candidate.path)")
+        }
+        return URL(fileURLWithPath: resolvedStr)
+      }
+
+      if errno == ENOENT || errno == ENOTDIR {
+        // Dangling symlink chain: resolve parent via realpath first, then follow readlink() hops
+        // lexically so escaping targets pointing to nonexistent outside paths fail closed.
+        let resolvedLexical = try resolveLexicalSymlinkChain(candidate.path)
+        guard resolvedLexical == rootPath || resolvedLexical.hasPrefix(rootPrefix) else {
+          throw SwiftFirmwareCoreError.invalidArchivePath(
+            "dangling symlink escapes source root: \(candidate.path)"
+          )
+        }
+        return nil
+      }
+
+      throw SwiftFirmwareCoreError.ioFailed(
+        "realpath failed for \(candidate.path) (errno \(errno))")
+    }
+
+    private static func normalizePOSIXPath(_ raw: String) -> String {
+      let isAbs = raw.hasPrefix("/")
+      var stack: [Substring] = []
+      for part in raw.split(separator: "/") {
+        if part == "." || part.isEmpty {
+          continue
+        }
+        if part == ".." {
+          if !stack.isEmpty && stack.last != ".." {
+            stack.removeLast()
+          } else if !isAbs {
+            stack.append("..")
+          }
+        } else {
+          stack.append(part)
+        }
+      }
+      let joined = stack.joined(separator: "/")
+      return isAbs ? "/" + joined : (joined.isEmpty ? "." : joined)
+    }
+
+    private static func resolveLexicalSymlinkChain(_ path: String, maxHops: Int = 40) throws
+      -> String
+    {
+      let candidateURL = URL(fileURLWithPath: path)
+      let parentURL = candidateURL.deletingLastPathComponent()
+      let resolvedParent =
+        (try? realpathURL(of: parentURL).path) ?? normalizePOSIXPath(parentURL.path)
+      var current = normalizePOSIXPath(
+        (resolvedParent == "/" ? "" : resolvedParent) + "/" + candidateURL.lastPathComponent
+      )
+      for _ in 0..<maxHops {
+        var st = stat()
+        if lstat(current, &st) != 0 {
+          return current
+        }
+        guard (st.st_mode & S_IFMT) == S_IFLNK else {
+          return current
+        }
+        var linkBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let count = readlink(current, &linkBuf, linkBuf.count - 1)
+        guard count > 0 else {
+          throw SwiftFirmwareCoreError.invalidArchivePath("unreadable symlink: \(current)")
+        }
+        linkBuf[count] = 0
+        let target = decodeCStringBuffer(linkBuf, length: count)
+        if target.hasPrefix("/") {
+          current = normalizePOSIXPath(target)
+        } else {
+          let parent = (current as NSString).deletingLastPathComponent
+          current = normalizePOSIXPath((parent == "/" ? "" : parent) + "/" + target)
+        }
+      }
+      throw SwiftFirmwareCoreError.invalidArchivePath("symlink loop detected: \(path)")
+    }
+
+    static func realpathURL(of url: URL) throws -> URL {
+      var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+      guard realpath(url.path, &buf) != nil else {
+        throw SwiftFirmwareCoreError.ioFailed("cannot resolve \(url.path) (errno \(errno))")
+      }
+      return URL(fileURLWithPath: decodeCStringBuffer(buf))
+    }
+
+    static func decodeCStringBuffer(_ buffer: [CChar], length: Int? = nil) -> String {
+      let count = length ?? (buffer.firstIndex(of: 0) ?? buffer.count)
+      return String(decoding: buffer.prefix(count).map(UInt8.init(bitPattern:)), as: UTF8.self)
+    }
+
+    static func ensureNoSymlinks(in root: URL, maxEntries: Int = 50_000) throws {
+      var rootStat = stat()
+      guard lstat(root.path, &rootStat) == 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("missing input path: \(root.path)")
+      }
+      if (rootStat.st_mode & S_IFMT) == S_IFLNK {
+        throw SwiftFirmwareCoreError.invalidArchivePath(
+          "input root must not be a symlink: \(root.path)")
+      }
+      guard (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+        guard (rootStat.st_mode & S_IFMT) == S_IFREG else {
+          throw SwiftFirmwareCoreError.invalidArchivePath(
+            "input path must be regular file or directory: \(root.path)"
+          )
+        }
+        return
+      }
+      var visited = 0
+      var queue = [root]
+      while !queue.isEmpty {
+        let current = queue.removeFirst()
+        let entries: [String]
+        do {
+          entries = try FileManager.default.contentsOfDirectory(atPath: current.path).sorted()
+        } catch {
+          throw SwiftFirmwareCoreError.ioFailed("cannot list \(current.path): \(error)")
+        }
+        for name in entries {
+          visited += 1
+          guard visited <= maxEntries else {
+            throw SwiftFirmwareCoreError.outputLimitExceeded(maxEntries)
+          }
+          let child = current.appendingPathComponent(name)
+          var st = stat()
+          guard lstat(child.path, &st) == 0 else {
+            throw SwiftFirmwareCoreError.ioFailed("cannot lstat \(child.path)")
+          }
+          let fmt = st.st_mode & S_IFMT
+          if fmt == S_IFLNK {
+            throw SwiftFirmwareCoreError.invalidArchivePath(
+              "symlink forbidden in pre-acquired input tree: \(child.path)"
+            )
+          }
+          if fmt == S_IFDIR {
+            queue.append(child)
+          } else if fmt != S_IFREG {
+            throw SwiftFirmwareCoreError.invalidArchivePath(
+              "non-regular file forbidden in pre-acquired input tree: \(child.path)"
+            )
+          }
+        }
+      }
+    }
+  }
+#endif
