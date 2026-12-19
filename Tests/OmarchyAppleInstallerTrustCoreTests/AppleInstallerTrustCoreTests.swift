@@ -1664,6 +1664,103 @@ final class AppleInstallerTrustCoreTests: XCTestCase {
     )
   }
 
+  func testHardwareProfilesValidationMatchesPythonSupportedModels() throws {
+    let repoRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let scriptsDir = repoRoot.appendingPathComponent("scripts", isDirectory: true)
+    let validProfiles =
+      #"{"chips":{"0x8132":{"minMacOSVersion":"15.1"}},"#
+      + #""boards":{"apple,j715":{"displayName":"MacBook Air","chipIdentifier":"0x8132","#
+      + #""minMacOSVersion":"15.3","cameraDaemons":["appleh13camerad","appleh16camerad"],"#
+      + #""ispSetfiles":[{"sensorID":1,"configVersion":0,"fileNameTag":"imx958","#
+      + #""sizeBytes":4096}]}},"ipsws":[{"version":"15.3.1","minMacOSVersion":"15.3","#
+      + #""minIBootVersion":"iBoot-11881.81.4","minSFRVersion":"24.4.120,2","#
+      + #""expertOnly":false,"deviceIdentifiers":["apple,j715"],"#
+      + #""url":"https://updates.cdn-apple.com/2025/UniversalMac_15.3.1_Restore.ipsw"}]}"#
+    let cases: [(name: String, profilesJSON: String, expectValid: Bool)] = [
+      ("valid_profiles", validProfiles, true),
+      (
+        "unknown_camera_daemon",
+        #"{"boards":{"apple,j715":{"displayName":"MacBook Air","minMacOSVersion":"15.3","#
+          + #""cameraDaemons":["appleh99camerad"]}}}"#,
+        false
+      ),
+      (
+        "non_apple_ipsw_host",
+        #"{"ipsws":[{"version":"15.3.1","minMacOSVersion":"15.3","#
+          + #""minIBootVersion":"iBoot-11881.81.4","minSFRVersion":"24.4.120","#
+          + #""url":"https://downloads.example.invalid/Restore.ipsw"}]}"#,
+        false
+      ),
+      ("forbidden_privilege_key", #"{"allowCustomBootArguments":true}"#, false),
+      (
+        "oversized_setfile",
+        #"{"boards":{"apple,j715":{"displayName":"MacBook Air","minMacOSVersion":"15.3","#
+          + #""ispSetfiles":[{"sensorID":1,"configVersion":0,"fileNameTag":"imx958","#
+          + #""sizeBytes":16777217}]}}}"#,
+        false
+      ),
+    ]
+
+    let core = AppleInstallerTrustCore()
+    for testCase in cases {
+      let fixture = try makeSchemaFiveCatalog(
+        sequence: 10,
+        channel: "edge",
+        installerMinimum: "2.5.0",
+        installerLatest: "2.6.0",
+        models: [(device: "apple,j715", minimumInstallerVersion: nil, previewNote: nil)],
+        hardwareProfilesJSON: testCase.profilesJSON
+      )
+      let swiftAccepted: Bool
+      do {
+        _ = try core.validateSupportCatalog(
+          payload: fixture.payload,
+          signature: fixture.signature,
+          trustRoot: fixture.trustRoot,
+          now: now,
+          expectedChannel: "edge",
+          currentInstallerVersion: InstallerVersion("2.6.0")
+        )
+        swiftAccepted = true
+      } catch {
+        swiftAccepted = false
+      }
+
+      let process = Process()
+      process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+      process.arguments = [
+        "python3",
+        "-c",
+        """
+        import json, sys
+        sys.path.insert(0, sys.argv[1])
+        import supported_models
+        doc = json.loads(sys.stdin.read())
+        errs = supported_models.hardware_profiles_errors(
+            doc, schema_version=doc.get("schemaVersion")
+        )
+        sys.exit(0 if not errs else 1)
+        """,
+        scriptsDir.path,
+      ]
+      let stdinPipe = Pipe()
+      process.standardInput = stdinPipe
+      process.standardOutput = Pipe()
+      process.standardError = Pipe()
+      try process.run()
+      stdinPipe.fileHandleForWriting.write(fixture.payload)
+      try stdinPipe.fileHandleForWriting.close()
+      process.waitUntilExit()
+      let pythonAccepted = (process.terminationStatus == 0)
+
+      XCTAssertEqual(swiftAccepted, testCase.expectValid, "Swift mismatch on \(testCase.name)")
+      XCTAssertEqual(pythonAccepted, swiftAccepted, "Python/Swift drift on \(testCase.name)")
+    }
+  }
+
   private func lengthPrefixedDigest(
     _ fields: [String],
     prefix: String

@@ -53,7 +53,30 @@ EVIDENCE_REVISION = re.compile(r"^[0-9a-z.-]{1,128}\Z")
 ARTIFACT_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,254}\Z")
 SWIFT_INT_MAX = (1 << 63) - 1
 SWIFT_UINT64_MAX = (1 << 64) - 1
+SWIFT_UINT32_MAX = (1 << 32) - 1
 RECORD_KEYS = {"qualified", "refused", "note", "app_minimum"}
+
+# Mirrors CompiledHardwareCapabilityCeiling / HardwareProfileValidation in BoardHardwareProfile.swift.
+ALLOWED_CAMERA_DAEMONS = frozenset({"appleh13camerad", "appleh16camerad"})
+ALLOWED_IPSW_HOSTS = frozenset({"updates.cdn-apple.com"})
+MAX_ISP_SETFILE_SIZE_BYTES = 16 * 1024 * 1024
+FORBIDDEN_PRIVILEGE_KEYS = frozenset({
+    "allowCustomBootArguments",
+    "allowUnqualifiedBoard",
+    "bootPolicyOverride",
+    "bputilFlags",
+    "bypassQualification",
+    "customBootArguments",
+    "enableDeveloperBoards",
+    "securityPolicyOverride",
+})
+CHIP_IDENTIFIER = re.compile(r"^0x[0-9a-f]{1,8}\Z")
+DOTTED_NUMERIC_VERSION = re.compile(
+    r"^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){1,3}\Z"
+)
+IBOOT_VERSION = re.compile(r"^(?:iBoot|mBoot)-[0-9]+(?:\.[0-9]+){1,3}\Z")
+SFR_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+){1,4}(?:,[0-9]+)?\Z")
+ISP_FILENAME_TAG = re.compile(r"^[A-Za-z0-9_]{1,64}\Z")
 
 
 def is_valid_installer_version(value: object) -> bool:
@@ -558,6 +581,227 @@ def _model_minimums(models: list[dict]) -> dict[str, object]:
     }
 
 
+def _is_valid_uint32(value: object, *, minimum: int = 0, maximum: int = SWIFT_UINT32_MAX) -> bool:
+    return type(value) is int and minimum <= value <= maximum
+
+
+def _is_valid_display_name(value: object) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    encoded = value.encode("utf-8")
+    return 1 <= len(encoded) <= 128 and all(byte >= 0x20 and byte != 0x7F for byte in encoded)
+
+
+def _is_valid_ipsw_url(value: object) -> bool:
+    if not isinstance(value, str) or not value or "%" in value:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return False
+    if parsed.scheme != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None or parsed.query or parsed.fragment or "?" in value or "#" in value:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_IPSW_HOSTS:
+        return False
+    if not parsed.path.endswith(".ipsw"):
+        return False
+    components = parsed.path.split("/")
+    if "." in components or ".." in components:
+        return False
+    return True
+
+
+def _forbidden_key_errors(obj: dict, prefix: str) -> list[str]:
+    return [
+        f"{prefix}.{key} is a forbidden privilege key"
+        for key in sorted(obj)
+        if key in FORBIDDEN_PRIVILEGE_KEYS
+    ]
+
+
+def hardware_profiles_errors(catalog: dict, *, schema_version: int | None) -> list[str]:
+    """Validate forbidden privilege keys (manifest/models) and Schema-5+ `hardwareProfiles`
+    with exact parity against Swift `SignedSupportCatalogVerifier.validateHardwareProfiles`."""
+    errors = _forbidden_key_errors(catalog, "manifest")
+    models = catalog.get("models")
+    if isinstance(models, list):
+        for idx, model in enumerate(models):
+            if isinstance(model, dict):
+                errors += _forbidden_key_errors(model, f"models[{idx}]")
+
+    if not (type(schema_version) is int and schema_version >= 5):
+        return errors
+    if "hardwareProfiles" not in catalog or catalog["hardwareProfiles"] is None:
+        return errors
+    profiles = catalog["hardwareProfiles"]
+    if not isinstance(profiles, dict):
+        return errors + ["hardwareProfiles must be a JSON object"]
+    errors += _forbidden_key_errors(profiles, "hardwareProfiles")
+
+    chips = profiles.get("chips")
+    if chips is not None:
+        if not isinstance(chips, dict):
+            errors.append("hardwareProfiles.chips must be a JSON object")
+        else:
+            for chip_id, chip_rec in chips.items():
+                if not isinstance(chip_id, str) or not CHIP_IDENTIFIER.fullmatch(chip_id):
+                    errors.append(f"hardwareProfiles.chips.{chip_id} is not a valid chip identifier")
+                if not isinstance(chip_rec, dict):
+                    errors.append(f"hardwareProfiles.chips.{chip_id} must be a JSON object")
+                    continue
+                errors += _forbidden_key_errors(chip_rec, "hardwareProfiles.chips")
+                min_macos = chip_rec.get("minMacOSVersion")
+                if not isinstance(min_macos, str) or not DOTTED_NUMERIC_VERSION.fullmatch(min_macos):
+                    errors.append(
+                        f"hardwareProfiles.chips.{chip_id}.minMacOSVersion is not a valid dotted version"
+                    )
+
+    boards = profiles.get("boards")
+    if boards is not None:
+        if not isinstance(boards, dict):
+            errors.append("hardwareProfiles.boards must be a JSON object")
+        else:
+            for device_id, board_rec in boards.items():
+                if not isinstance(device_id, str) or not DEVICE_IDENTIFIER.fullmatch(device_id):
+                    errors.append(
+                        f"hardwareProfiles.boards.{device_id} is not a valid device identifier"
+                    )
+                if not isinstance(board_rec, dict):
+                    errors.append(f"hardwareProfiles.boards.{device_id} must be a JSON object")
+                    continue
+                errors += _forbidden_key_errors(board_rec, "hardwareProfiles.boards")
+                if not _is_valid_display_name(board_rec.get("displayName")):
+                    errors.append(f"hardwareProfiles.boards.{device_id}.displayName is invalid")
+                chip_id = board_rec.get("chipIdentifier")
+                if chip_id is not None and (
+                    not isinstance(chip_id, str) or not CHIP_IDENTIFIER.fullmatch(chip_id)
+                ):
+                    errors.append(
+                        f"hardwareProfiles.boards.{device_id}.chipIdentifier is invalid"
+                    )
+                min_macos = board_rec.get("minMacOSVersion")
+                if not isinstance(min_macos, str) or not DOTTED_NUMERIC_VERSION.fullmatch(min_macos):
+                    errors.append(
+                        f"hardwareProfiles.boards.{device_id}.minMacOSVersion is invalid"
+                    )
+                daemons = board_rec.get("cameraDaemons")
+                if daemons is not None:
+                    if not isinstance(daemons, list):
+                        errors.append(
+                            f"hardwareProfiles.boards.{device_id}.cameraDaemons must be a list"
+                        )
+                    else:
+                        seen_daemons: set[str] = set()
+                        for d_idx, daemon in enumerate(daemons):
+                            if (
+                                not isinstance(daemon, str)
+                                or daemon not in ALLOWED_CAMERA_DAEMONS
+                                or daemon in seen_daemons
+                            ):
+                                errors.append(
+                                    f"hardwareProfiles.boards.{device_id}.cameraDaemons[{d_idx}] is invalid"
+                                )
+                            else:
+                                seen_daemons.add(daemon)
+                setfiles = board_rec.get("ispSetfiles")
+                if setfiles is not None:
+                    if not isinstance(setfiles, list):
+                        errors.append(
+                            f"hardwareProfiles.boards.{device_id}.ispSetfiles must be a list"
+                        )
+                    else:
+                        for s_idx, setfile in enumerate(setfiles):
+                            if not isinstance(setfile, dict):
+                                errors.append(
+                                    f"hardwareProfiles.boards.{device_id}.ispSetfiles[{s_idx}] must be a JSON object"
+                                )
+                                continue
+                            errors += _forbidden_key_errors(
+                                setfile, "hardwareProfiles.boards.ispSetfiles"
+                            )
+                            if not _is_valid_uint32(setfile.get("sensorID"), minimum=1):
+                                errors.append(
+                                    f"hardwareProfiles.boards.{device_id}.ispSetfiles[{s_idx}].sensorID is invalid"
+                                )
+                            if not _is_valid_uint32(setfile.get("configVersion"), minimum=0):
+                                errors.append(
+                                    f"hardwareProfiles.boards.{device_id}.ispSetfiles[{s_idx}].configVersion is invalid"
+                                )
+                            tag = setfile.get("fileNameTag")
+                            if not isinstance(tag, str) or not ISP_FILENAME_TAG.fullmatch(tag):
+                                errors.append(
+                                    f"hardwareProfiles.boards.{device_id}.ispSetfiles[{s_idx}].fileNameTag is invalid"
+                                )
+                            if not _is_valid_uint32(
+                                setfile.get("sizeBytes"),
+                                minimum=1,
+                                maximum=MAX_ISP_SETFILE_SIZE_BYTES,
+                            ):
+                                errors.append(
+                                    f"hardwareProfiles.boards.{device_id}.ispSetfiles[{s_idx}].sizeBytes is invalid"
+                                )
+
+    ipsws = profiles.get("ipsws")
+    if ipsws is not None:
+        if not isinstance(ipsws, list):
+            errors.append("hardwareProfiles.ipsws must be a list")
+        else:
+            for idx, ipsw in enumerate(ipsws):
+                if not isinstance(ipsw, dict):
+                    errors.append(f"hardwareProfiles.ipsws[{idx}] must be a JSON object")
+                    continue
+                errors += _forbidden_key_errors(ipsw, "hardwareProfiles.ipsws")
+                version = ipsw.get("version")
+                if not isinstance(version, str) or not DOTTED_NUMERIC_VERSION.fullmatch(version):
+                    errors.append(f"hardwareProfiles.ipsws[{idx}].version is invalid")
+                min_macos = ipsw.get("minMacOSVersion")
+                if not isinstance(min_macos, str) or not DOTTED_NUMERIC_VERSION.fullmatch(min_macos):
+                    errors.append(f"hardwareProfiles.ipsws[{idx}].minMacOSVersion is invalid")
+                min_iboot = ipsw.get("minIBootVersion")
+                if not isinstance(min_iboot, str) or not IBOOT_VERSION.fullmatch(min_iboot):
+                    errors.append(f"hardwareProfiles.ipsws[{idx}].minIBootVersion is invalid")
+                min_sfr = ipsw.get("minSFRVersion")
+                if not isinstance(min_sfr, str) or not SFR_VERSION.fullmatch(min_sfr):
+                    errors.append(f"hardwareProfiles.ipsws[{idx}].minSFRVersion is invalid")
+                expert_only = ipsw.get("expertOnly")
+                if expert_only is not None and type(expert_only) is not bool:
+                    errors.append(f"hardwareProfiles.ipsws[{idx}].expertOnly must be a boolean")
+                devices = ipsw.get("deviceIdentifiers")
+                if devices is not None:
+                    if not isinstance(devices, list):
+                        errors.append(
+                            f"hardwareProfiles.ipsws[{idx}].deviceIdentifiers must be a list"
+                        )
+                    else:
+                        seen_devs: set[str] = set()
+                        for dev in devices:
+                            if (
+                                not isinstance(dev, str)
+                                or not DEVICE_IDENTIFIER.fullmatch(dev)
+                                or dev in seen_devs
+                            ):
+                                errors.append(
+                                    f"hardwareProfiles.ipsws[{idx}].deviceIdentifiers is invalid"
+                                )
+                                break
+                            seen_devs.add(dev)
+                if not _is_valid_ipsw_url(ipsw.get("url")):
+                    errors.append(f"hardwareProfiles.ipsws[{idx}].url is invalid")
+
+    return errors
+
+
 def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> list[str]:
     """Why CHANNEL may not serve CATALOG. Narrower than catalog_errors: the
     catalog may offer fewer Macs than CHANNEL does, so a rollback to an older
@@ -580,9 +824,10 @@ def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> li
             [] if declared in (None, channel) else [f"the catalog is signed for {declared}, not {channel}"]
         )
     models = catalog.get("models")
+    profile_errors = hardware_profiles_errors(catalog, schema_version=schema_version)
     malformed = model_errors(models)
     if malformed:
-        return errors + malformed
+        return errors + profile_errors + malformed
     offered = boards_for(channel, path)
     identifiers = [model.get("deviceIdentifier") for model in models]
     errors += [
@@ -600,7 +845,7 @@ def destination_errors(catalog: dict, channel: str, path: Path = MANIFEST) -> li
         schema_version=schema_version,
         latest_version=latest,
     )
-    return errors + block_errors + note_errors(models, channel, path) + [
+    return errors + profile_errors + block_errors + note_errors(models, channel, path) + [
         error for error in minimum_errors if error not in block_errors
     ]
 
@@ -628,12 +873,13 @@ def catalog_errors(catalog: dict, channel: str | None = None,
             channel_errors.append(f"the catalog is signed for {declared}, not {explicit_channel}")
     installer = catalog.get("installer")
     block_errors = installer_errors(installer, schema_version=schema_version)
+    profile_errors = hardware_profiles_errors(catalog, schema_version=schema_version)
     models = catalog.get("models")
     malformed = model_errors(models)
     if malformed:
-        return channel_errors + block_errors + malformed
+        return channel_errors + block_errors + profile_errors + malformed
     if not models:
-        return channel_errors + block_errors
+        return channel_errors + block_errors + profile_errors
     enabled = [model["deviceIdentifier"] for model in models]
     minimum = installer.get("minimumVersion") if isinstance(installer, dict) else None
     latest = installer.get("latestVersion") if isinstance(installer, dict) else None
@@ -656,6 +902,7 @@ def catalog_errors(catalog: dict, channel: str | None = None,
     return (
         channel_errors
         + block_errors
+        + profile_errors
         + coverage
         + shown
         + [error for error in minimum_errors if error not in block_errors]

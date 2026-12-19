@@ -740,6 +740,15 @@
     }
 
     func testLiveHostReadOnlySourceContextAndPrebootAdminPlistReadSucceedOnRealMacOS() throws {
+      try XCTSkipUnless(
+        ProcessInfo.processInfo.environment["OMARCHY_RUN_LIVE_HARDWARE_TESTS"] == "1",
+        "Set OMARCHY_RUN_LIVE_HARDWARE_TESTS=1 on physical Apple Silicon hardware to run live host checks."
+      )
+      let model = try SysctlHardwarePropertyReader().string(named: "hw.model")
+      try XCTSkipIf(
+        model.hasPrefix("VirtualMac"),
+        "Physical Mac identity and internal-storage checks require real Apple Silicon hardware."
+      )
       let reader = LiveSourceOwnerBootstrapReader()
       let liveContext = try reader.resolveLiveSourceContext()
       XCTAssertFalse(liveContext.sourceSystemUUID.isEmpty)
