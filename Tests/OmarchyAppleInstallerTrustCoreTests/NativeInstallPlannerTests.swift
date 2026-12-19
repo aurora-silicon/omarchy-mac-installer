@@ -1829,7 +1829,8 @@
       return try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
     }
 
-    func testFirmwareCatalogApplyingResolvedBoardHardwareProfileAdmitsNewBoardWithinCeiling()
+    func
+      testFirmwareCatalogApplyingResolvedBoardHardwareProfileRespectsCompiledCeilingAndStubParity()
       throws
     {
       XCTAssertEqual(FirmwareCatalog.current.applying(nil), FirmwareCatalog.current)
@@ -1840,6 +1841,8 @@
             "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"
         )
       )
+      // 1. Uncompiled board (`apple,j575d`) and uncompiled chip MUST stay refused
+      //    even when present in a signed Schema-5 `hardwareProfiles` block.
       let j575dProfile = ResolvedBoardHardwareProfile(
         deviceIdentifier: "apple,j575d",
         profile: BoardHardwareProfile(
@@ -1862,8 +1865,7 @@
         ],
         allowsCustomBootArguments: false
       )
-      let merged = FirmwareCatalog.current.applying(j575dProfile)
-
+      let afterUncompiled = FirmwareCatalog.current.applying(j575dProfile)
       let j575dHost = HostFirmwareProfile(
         deviceClass: "j575dap",
         chipID: 0x6041,
@@ -1872,27 +1874,11 @@
         sfrRestoreVersion: "25.7.83.0.0,0"
       )
       XCTAssertFalse(FirmwareCatalog.current.isSupported(host: j575dHost))
-      XCTAssertTrue(merged.isSupported(host: j575dHost))
-      XCTAssertEqual(
-        try merged.defaultIPSW(host: j575dHost, supportedFirmware: nil)?.version,
-        "26.6.2"
-      )
-      XCTAssertEqual(
-        merged.stubSizeBytes(host: j575dHost, supportedFirmware: nil),
-        FirmwareCatalog.macOS26StubSizeBytes
-      )
+      XCTAssertFalse(afterUncompiled.isSupported(host: j575dHost))
+      XCTAssertNil(afterUncompiled.devices["j575dap"])
+      XCTAssertEqual(afterUncompiled, FirmwareCatalog.current)
 
-      // Unrelated unknown board stays unsupported.
-      let unrelatedHost = HostFirmwareProfile(
-        deviceClass: "j999ap",
-        chipID: 0x6041,
-        systemFirmwareVersion: "mBoot-18000.161.10",
-        macOSVersion: "26.6.2",
-        sfrRestoreVersion: "25.7.83.0.0,0"
-      )
-      XCTAssertFalse(merged.isSupported(host: unrelatedHost))
-
-      // Remote profile can tighten a compiled floor but never weaken it or clear expertOnly.
+      // 2. Compiled board floor can only be tightened, never weakened.
       let attemptWeaken = ResolvedBoardHardwareProfile(
         deviceIdentifier: "apple,j700",
         profile: BoardHardwareProfile(
@@ -1924,6 +1910,72 @@
       let afterTighten = FirmwareCatalog.current.applying(tightened)
       XCTAssertEqual(afterTighten.devices["j700ap"]?.minimumVersion, "26.6.2")
       XCTAssertEqual(afterTighten.chipMinimumVersions[0x8140], "26.6.2")
+
+      // 3. J613 counterexample: raising signed board floor to `26.6.2` while
+      //    `supported_fw` still includes `"14.8.3"` would make Swift pick `6 GB`
+      //    while Python execution picks `2.5 GB`. `NativeInstallPlanner.inspect`
+      //    MUST fail closed with `signedProfileStubSizeDivergence`.
+      let j613Host = HostFirmwareProfile(
+        deviceClass: "j613ap",
+        chipID: 0x8122,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
+      )
+      let j613RaisedProfile = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j613",
+        profile: BoardHardwareProfile(
+          deviceIdentifier: "apple,j613",
+          displayName: "MacBook Air (13-inch, M3, 2024)",
+          chipIdentifier: "0x8122",
+          minMacOSVersion: "26.6.2"
+        ),
+        chip: ChipHardwareProfile(chipIdentifier: "0x8122", minMacOSVersion: "14.8.3"),
+        ipsws: [],
+        allowsCustomBootArguments: false
+      )
+      let j613Bundle = try RawDiskutilBundle.cleanDisk(
+        diskGB: 512, macOSFreeGB: 250, macOSVersion: j613Host.macOSVersion
+      )
+      let j613Topology = try j613Bundle.probeTopology(macOSVersion: j613Host.macOSVersion)
+      let dualFirmwareMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["14.8.3", "26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      let planner = NativeInstallPlanner(signedHardwareProfile: j613RaisedProfile)
+      XCTAssertThrowsError(
+        try planner.inspect(
+          topology: j613Topology,
+          firmware: j613Host,
+          metadata: dualFirmwareMeta,
+          requireFirmwareEligibility: true
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? NativePlanningError,
+          .signedProfileStubSizeDivergence(
+            compiledBytes: FirmwareCatalog.defaultStubSizeBytes,
+            profileBytes: FirmwareCatalog.macOS26StubSizeBytes
+          )
+        )
+        XCTAssertNotNil(NativeInstallPlanner.engineFailureNotice(for: error))
+      }
+
+      // When `supported_fw` restricts to `["26.6.2"]`, BOTH compiled and signed
+      // select `6 GB` and native planning succeeds cleanly.
+      let matching26Meta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      let output = try planner.inspect(
+        topology: j613Topology,
+        firmware: j613Host,
+        metadata: matching26Meta,
+        requireFirmwareEligibility: true
+      )
+      XCTAssertEqual(output.stubSizeBytes, FirmwareCatalog.macOS26StubSizeBytes)
     }
   }
 

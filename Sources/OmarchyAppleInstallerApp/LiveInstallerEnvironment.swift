@@ -484,7 +484,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
         try IOKitHostFirmwareReader().read()
       }.value
       let metadata = try InstallerPayloadMetadata.load(from: release.assets.metadata.fileURL)
-      let firmwareCatalog = FirmwareCatalog.current.applying(release.assets.resolvedHardwareProfile)
+      let signedHardwareProfile = release.assets.resolvedHardwareProfile
       let topologyRecognition = freshTopology.recognizeForInstall(osLabel: metadata.defaultOSName)
       let refusalTargets = Self.existingInstalls(
         in: nil,
@@ -499,11 +499,11 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           topology: freshTopology,
           firmware: firmware,
           metadata: metadata,
-          firmwareCatalog: firmwareCatalog,
+          signedHardwareProfile: signedHardwareProfile,
           requireFirmwareEligibility: true
         )
         planCoordinator = InstallerPlanPreparationCoordinator(
-          nativePlanner: NativeInstallPlanner(firmwareCatalog: firmwareCatalog)
+          nativePlanner: NativeInstallPlanner(signedHardwareProfile: signedHardwareProfile)
         )
         effectiveRecognition = signedInspection.recognition ?? topologyRecognition
         activeTopology = freshTopology
@@ -517,7 +517,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
           try Self.validatePythonFallbackMetadataParity(
             firmware: firmware,
             stagedMetadata: metadata,
-            firmwareCatalog: firmwareCatalog
+            signedHardwareProfile: signedHardwareProfile
           )
           let stagedEngine = release.assets.engine
           let archive = try PinnedAsahiEngineArchive(
@@ -1044,30 +1044,71 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   }
 
   /// Refuses the bundled-metadata Python fallback when ANY inventory-affecting
-  /// staged metadata field (`stubSize`, `minimumOSBytes`, `recommendedOSBytes`,
-  /// `isExpandable`, `defaultOSName`) differs from bundled `installer_data.json`,
-  /// preventing `layout_digest` or candidate-eligibility drift between unprivileged
-  /// Python `inspect` and root `install`.
+  /// staged metadata field (`stubSize` across compiled-staged, enriched-staged,
+  /// and compiled-bundled, `minimumOSBytes`, `recommendedOSBytes`,
+  /// `isExpandable`, `defaultOSName`) or firmware eligibility differs,
+  /// preventing `layout_digest` or candidate-eligibility drift between
+  /// unprivileged Python `inspect` and root `install`.
   static func validatePythonFallbackMetadataParity(
     firmware: HostFirmwareProfile,
     stagedMetadata: InstallerPayloadMetadata,
-    firmwareCatalog: FirmwareCatalog = .current
+    firmwareCatalog: FirmwareCatalog = .current,
+    signedHardwareProfile: ResolvedBoardHardwareProfile? = nil
   ) throws {
+    try stagedMetadata.validateDeviceQualification(deviceClass: firmware.deviceClass)
+    guard FirmwareCatalog.current.isSupported(host: firmware) else {
+      throw NativePlanningError.metadataDriftOnFallback(
+        detail: "deviceClass \(firmware.deviceClass) is not in compiled engine firmware catalog"
+      )
+    }
+    let (compiledMinver, compiledAvailable) = try FirmwareCatalog.current.availableIPSWs(
+      host: firmware,
+      supportedFirmware: stagedMetadata.supportedFirmware,
+      expert: false
+    )
+    try FirmwareCatalog.current.requireAvailable(
+      minver: compiledMinver,
+      available: compiledAvailable
+    )
+
+    let tightenedCatalog = firmwareCatalog.applying(signedHardwareProfile)
+    if signedHardwareProfile != nil {
+      guard tightenedCatalog.isSupported(host: firmware) else {
+        throw FirmwareEligibilityError.unsupportedDevice(firmware.deviceClass)
+      }
+      let (profileMinver, profileAvailable) = try tightenedCatalog.availableIPSWs(
+        host: firmware,
+        supportedFirmware: stagedMetadata.supportedFirmware,
+        expert: false
+      )
+      try tightenedCatalog.requireAvailable(
+        minver: profileMinver,
+        available: profileAvailable
+      )
+    }
+
     let bundled = InstallerPayloadMetadata.bundledDefault
-    let stagedStubSize = firmwareCatalog.stubSizeBytes(
+    let compiledStagedStubSize = FirmwareCatalog.current.stubSizeBytes(
       host: firmware,
       supportedFirmware: stagedMetadata.supportedFirmware
     )
-    let bundledStubSize = FirmwareCatalog.current.stubSizeBytes(
+    let enrichedStagedStubSize = tightenedCatalog.stubSizeBytes(
+      host: firmware,
+      supportedFirmware: stagedMetadata.supportedFirmware
+    )
+    let compiledBundledStubSize = FirmwareCatalog.current.stubSizeBytes(
       host: firmware,
       supportedFirmware: bundled.supportedFirmware
     )
-    var drifts = [String]()
-    if !FirmwareCatalog.current.isSupported(host: firmware) {
-      drifts.append("deviceClass \(firmware.deviceClass) requires signed hardwareProfile")
+    if compiledStagedStubSize != enrichedStagedStubSize {
+      throw NativePlanningError.signedProfileStubSizeDivergence(
+        compiledBytes: compiledStagedStubSize,
+        profileBytes: enrichedStagedStubSize
+      )
     }
-    if stagedStubSize != bundledStubSize {
-      drifts.append("stubSize \(stagedStubSize)B != \(bundledStubSize)B")
+    var drifts = [String]()
+    if compiledStagedStubSize != compiledBundledStubSize {
+      drifts.append("stubSize \(compiledStagedStubSize)B != \(compiledBundledStubSize)B")
     }
     if stagedMetadata.minimumOSBytes != bundled.minimumOSBytes {
       drifts.append(

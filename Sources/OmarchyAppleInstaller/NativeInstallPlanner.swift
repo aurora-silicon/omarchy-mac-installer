@@ -665,14 +665,14 @@
       return defaultStubSizeBytes
     }
 
-    /// Merges a signed Schema-5 `ResolvedBoardHardwareProfile` into this
-    /// catalog strictly within `CompiledHardwareCapabilityCeiling`:
-    /// - Only affects the resolved admitted board (`deviceIdentifier`) and its
-    ///   declared chip; never widens another board's eligibility.
-    /// - Never lowers a compiled board or chip minimum macOS floor, and never
-    ///   clears a compiled `expertOnly` flag.
-    /// - Re-verifies every remote IPSW URL against Apple's compiled CDN host
-    ///   allowlist before admitting it for `deviceClass`.
+    /// Narrowly applies a signed Schema-5 `ResolvedBoardHardwareProfile` within
+    /// `CompiledHardwareCapabilityCeiling`:
+    /// - Strictly constrained to ALREADY-COMPILED `devices` and
+    ///   `chipMinimumVersions`: NEVER admits uncompiled boards/chips, NEVER
+    ///   appends uncompiled IPSWs, NEVER widens an IPSW's device set, NEVER
+    ///   lowers a compiled minimum version floor, and NEVER clears `expertOnly`.
+    /// - May only tighten minimum macOS/iBoot/SFR floors or narrow compiled
+    ///   IPSW eligibility for the resolved admitted board.
     public func applying(_ resolvedProfile: ResolvedBoardHardwareProfile?) -> FirmwareCatalog {
       guard let resolvedProfile else {
         return self
@@ -686,78 +686,60 @@
       let boardStem = String(normalizedID.dropFirst("apple,".count))
       let deviceClass = boardStem.hasSuffix("ap") ? boardStem : "\(boardStem)ap"
 
+      // Compiled capability ceiling: remote catalog data can never admit a
+      // board that is not already in the compiled catalog.
+      guard let existingDevice = devices[deviceClass] else {
+        return self
+      }
+
       var mergedChips = chipMinimumVersions
       if let chip = resolvedProfile.chip,
         chip.chipIdentifier == resolvedProfile.profile.chipIdentifier,
         chip.chipIdentifier.hasPrefix("0x"),
-        let chipID = UInt32(chip.chipIdentifier.dropFirst(2), radix: 16)
+        let chipID = UInt32(chip.chipIdentifier.dropFirst(2), radix: 16),
+        let existingChipMin = mergedChips[chipID]
       {
-        if let existing = mergedChips[chipID] {
-          mergedChips[chipID] = Self.higherVersion(existing, chip.minMacOSVersion)
-        } else {
-          mergedChips[chipID] = chip.minMacOSVersion
-        }
+        mergedChips[chipID] = Self.higherVersion(existingChipMin, chip.minMacOSVersion)
       }
 
       var mergedDevices = devices
-      if let existing = mergedDevices[deviceClass] {
-        mergedDevices[deviceClass] = FirmwareDeviceEntry(
-          minimumVersion: Self.higherVersion(
-            existing.minimumVersion,
-            resolvedProfile.profile.minMacOSVersion
-          ),
-          expertOnly: existing.expertOnly
-        )
-      } else {
-        mergedDevices[deviceClass] = FirmwareDeviceEntry(
-          minimumVersion: resolvedProfile.profile.minMacOSVersion,
-          expertOnly: false
-        )
-      }
+      mergedDevices[deviceClass] = FirmwareDeviceEntry(
+        minimumVersion: Self.higherVersion(
+          existingDevice.minimumVersion,
+          resolvedProfile.profile.minMacOSVersion
+        ),
+        expertOnly: existingDevice.expertOnly
+      )
 
       var mergedIPSWs = ipswVersions
-      for ipsw in resolvedProfile.ipsws {
-        guard CompiledHardwareCapabilityCeiling.isAllowedIPSWURL(ipsw.url) else {
-          continue
-        }
-        if let declaredDevices = ipsw.deviceIdentifiers,
-          !declaredDevices.contains(resolvedProfile.deviceIdentifier)
-        {
-          continue
-        }
-        let urlString = ipsw.url.absoluteString
-        if let index = mergedIPSWs.firstIndex(where: { existing in
-          existing.version == ipsw.version
-            && existing.minimumMacOS == ipsw.minMacOSVersion
-            && existing.minimumIBoot == ipsw.minIBootVersion
-            && existing.minimumSFR == ipsw.minSFRVersion
-            && existing.url == urlString
-            && existing.expertOnly == (existing.expertOnly || ipsw.expertOnly)
-        }) {
-          let existing = mergedIPSWs[index]
-          if var existingDevices = existing.devices, !existingDevices.contains(deviceClass) {
-            existingDevices.append(deviceClass)
-            mergedIPSWs[index] = FirmwareIPSWEntry(
-              version: existing.version,
-              minimumMacOS: existing.minimumMacOS,
-              minimumIBoot: existing.minimumIBoot,
-              minimumSFR: existing.minimumSFR,
-              expertOnly: existing.expertOnly,
-              devices: existingDevices,
-              url: existing.url
-            )
+      if !resolvedProfile.ipsws.isEmpty {
+        let allowedRemoteIPSWs = resolvedProfile.ipsws.filter { ipsw in
+          guard CompiledHardwareCapabilityCeiling.isAllowedIPSWURL(ipsw.url) else {
+            return false
           }
-        } else {
-          mergedIPSWs.append(
-            FirmwareIPSWEntry(
-              version: ipsw.version,
-              minimumMacOS: ipsw.minMacOSVersion,
-              minimumIBoot: ipsw.minIBootVersion,
-              minimumSFR: ipsw.minSFRVersion,
-              expertOnly: ipsw.expertOnly,
-              devices: [deviceClass],
-              url: urlString
-            )
+          if let declaredDevices = ipsw.deviceIdentifiers {
+            return declaredDevices.contains(resolvedProfile.deviceIdentifier)
+          }
+          return true
+        }
+        // Only retain compiled IPSWs that also match an allowed remote IPSW
+        // (strict narrowing, never adding uncompiled IPSWs or widening devices).
+        mergedIPSWs = ipswVersions.compactMap { existing in
+          guard
+            let remote = allowedRemoteIPSWs.first(where: {
+              $0.version == existing.version && $0.url.absoluteString == existing.url
+            })
+          else {
+            return nil
+          }
+          return FirmwareIPSWEntry(
+            version: existing.version,
+            minimumMacOS: Self.higherVersion(existing.minimumMacOS, remote.minMacOSVersion),
+            minimumIBoot: Self.higherVersion(existing.minimumIBoot, remote.minIBootVersion),
+            minimumSFR: Self.higherVersion(existing.minimumSFR, remote.minSFRVersion),
+            expertOnly: existing.expertOnly || remote.expertOnly,
+            devices: existing.devices,
+            url: existing.url
           )
         }
       }
@@ -1031,6 +1013,7 @@
     case unverifiedUnmountedOSContainer(partitionIdentifier: String)
     case unreadableOSContainerPermissionDenied(partitionIdentifier: String)
     case metadataDriftOnFallback(detail: String)
+    case signedProfileStubSizeDivergence(compiledBytes: UInt64, profileBytes: UInt64)
     case incompleteExistingInstall(String)
     case invalidPlanRequest(String)
   }
@@ -1072,13 +1055,16 @@
     public static let repairRequiredHumanSteps = ["authenticateMachineOwner"]
 
     public let firmwareCatalog: FirmwareCatalog
+    public let signedHardwareProfile: ResolvedBoardHardwareProfile?
     public let partAlignmentBytes: UInt64
 
     public init(
       firmwareCatalog: FirmwareCatalog = .current,
+      signedHardwareProfile: ResolvedBoardHardwareProfile? = nil,
       partAlignmentBytes: UInt64 = FirmwareCatalog.partAlignmentBytes
     ) {
       self.firmwareCatalog = firmwareCatalog
+      self.signedHardwareProfile = signedHardwareProfile
       self.partAlignmentBytes = partAlignmentBytes
     }
 
@@ -1161,6 +1147,14 @@
             summary:
               "omarchy_planner.PlanningError: unmounted APFS volume fallback refused due to staged vs bundled metadata drift (\(detail))"
           )
+        case .signedProfileStubSizeDivergence(let compiledBytes, let profileBytes):
+          return EngineFailureNotice(
+            reason: .unclassified,
+            exitStatus: 1,
+            diskUnchanged: true,
+            summary:
+              "omarchy_planner.PlanningError: signed hardware profile stub size (\(profileBytes)B) diverges from compiled execution engine (\(compiledBytes)B)"
+          )
         default:
           return nil
         }
@@ -1216,6 +1210,39 @@
           expert: false
         )
         try firmwareCatalog.requireAvailable(minver: minver, available: available)
+
+        if let signedHardwareProfile {
+          let tightenedCatalog = firmwareCatalog.applying(signedHardwareProfile)
+          guard tightenedCatalog.isSupported(host: firmware, expert: false) else {
+            throw FirmwareEligibilityError.unsupportedDevice(firmware.deviceClass)
+          }
+          let (profileMinver, profileAvailable) = try tightenedCatalog.availableIPSWs(
+            host: firmware,
+            supportedFirmware: metadata.supportedFirmware,
+            expert: false
+          )
+          try tightenedCatalog.requireAvailable(
+            minver: profileMinver,
+            available: profileAvailable
+          )
+          // While Python remains the execution engine, fail closed if a signed
+          // profile's tighter floor would select a different stub size than
+          // the compiled execution catalog.
+          let compiledStub = firmwareCatalog.stubSizeBytes(
+            host: firmware,
+            supportedFirmware: metadata.supportedFirmware
+          )
+          let profileStub = tightenedCatalog.stubSizeBytes(
+            host: firmware,
+            supportedFirmware: metadata.supportedFirmware
+          )
+          guard compiledStub == profileStub else {
+            throw NativePlanningError.signedProfileStubSizeDivergence(
+              compiledBytes: compiledStub,
+              profileBytes: profileStub
+            )
+          }
+        }
       }
 
       guard let topology else {

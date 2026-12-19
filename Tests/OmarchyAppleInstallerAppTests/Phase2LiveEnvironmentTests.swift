@@ -786,7 +786,8 @@
       }
     }
 
-    func testPythonFallbackRefusesBoardAdmittedOnlyViaSignedHardwareProfile() throws {
+    func testPythonFallbackChecksCompiledStagedStubParityAndEligibility() throws {
+      // 1. Uncompiled board stays refused even with a signed hardwareProfile.
       let j575dHost = HostFirmwareProfile(
         deviceClass: "j575dap",
         chipID: 0x6041,
@@ -794,7 +795,7 @@
         macOSVersion: "26.6.2",
         sfrRestoreVersion: "25.7.83.0.0,0"
       )
-      let profile = ResolvedBoardHardwareProfile(
+      let j575dProfile = ResolvedBoardHardwareProfile(
         deviceIdentifier: "apple,j575d",
         profile: BoardHardwareProfile(
           deviceIdentifier: "apple,j575d",
@@ -806,18 +807,84 @@
         ipsws: [],
         allowsCustomBootArguments: false
       )
-      let enrichedCatalog = FirmwareCatalog.current.applying(profile)
       XCTAssertThrowsError(
         try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
           firmware: j575dHost,
           stagedMetadata: .bundledDefault,
-          firmwareCatalog: enrichedCatalog
+          signedHardwareProfile: j575dProfile
         )
       ) { error in
         guard case NativePlanningError.metadataDriftOnFallback(let detail) = error else {
           return XCTFail("Expected metadataDriftOnFallback, got \(error)")
         }
         XCTAssertTrue(detail.contains("j575dap"))
+      }
+
+      // 2. J613 signed-profile stub divergence (`compiledStaged` 2.5 GB vs
+      //    `enrichedStaged` 6 GB on `supported_fw = ["14.8.3", "26.6.2"]`) is caught.
+      let j613Host = HostFirmwareProfile(
+        deviceClass: "j613ap",
+        chipID: 0x8122,
+        systemFirmwareVersion: "mBoot-18000.161.10",
+        macOSVersion: "26.6.2",
+        sfrRestoreVersion: "25.7.83.0.0,0"
+      )
+      let j613RaisedProfile = ResolvedBoardHardwareProfile(
+        deviceIdentifier: "apple,j613",
+        profile: BoardHardwareProfile(
+          deviceIdentifier: "apple,j613",
+          displayName: "MacBook Air (13-inch, M3, 2024)",
+          chipIdentifier: "0x8122",
+          minMacOSVersion: "26.6.2"
+        ),
+        chip: ChipHardwareProfile(chipIdentifier: "0x8122", minMacOSVersion: "14.8.3"),
+        ipsws: [],
+        allowsCustomBootArguments: false
+      )
+      let dualFirmwareMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["14.8.3", "26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
+          firmware: j613Host,
+          stagedMetadata: dualFirmwareMeta,
+          signedHardwareProfile: j613RaisedProfile
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? NativePlanningError,
+          .signedProfileStubSizeDivergence(
+            compiledBytes: FirmwareCatalog.defaultStubSizeBytes,
+            profileBytes: FirmwareCatalog.macOS26StubSizeBytes
+          )
+        )
+      }
+
+      // 3. Staged firmware ineligibility (`requireAvailable`) fails closed on fallback.
+      let staleJ613Host = HostFirmwareProfile(
+        deviceClass: "j613ap",
+        chipID: 0x8122,
+        systemFirmwareVersion: "iBoot-10151.140.19",
+        macOSVersion: "14.8.3",
+        sfrRestoreVersion: "23.10.220.0.0,0"
+      )
+      let macOS26OnlyMeta = InstallerPayloadMetadata(
+        defaultOSName: "Omarchy",
+        supportedFirmware: ["26.6.2"],
+        partitions: InstallerPayloadMetadata.bundledDefault.partitions
+      )
+      XCTAssertThrowsError(
+        try LiveInstallerEnvironment.validatePythonFallbackMetadataParity(
+          firmware: staleJ613Host,
+          stagedMetadata: macOS26OnlyMeta
+        )
+      ) { error in
+        XCTAssertEqual(
+          error as? FirmwareEligibilityError,
+          .systemFirmwareOlderThanMacOS("26.6.2")
+        )
       }
     }
   }
