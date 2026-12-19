@@ -30,34 +30,37 @@ def _sha256(data: bytes) -> str:
 
 
 class BootloaderProvenanceTests(unittest.TestCase):
-    def _clone_minimal_repo(self, dst: Path) -> tuple[dict, dict]:
-        """Copy only the files referenced by bootloader-provenance.json into a temp repo."""
+    def _clone_minimal_repo(
+        self, dst: Path, *, include_source_lock: bool = True
+    ) -> tuple[dict, dict | None]:
+        """Copy only non-Python bootloader files into a temp repo (optionally omitting source-lock.json)."""
         provenance = json.loads((ENGINE_ROOT / "bootloader-provenance.json").read_text(encoding="utf-8"))
-        source_lock = json.loads((ENGINE_ROOT / "source-lock.json").read_text(encoding="utf-8"))
+        source_lock: dict | None = None
 
         rel_files = [
             "Engine/bootloader-provenance.json",
-            "Engine/source-lock.json",
             "Engine/verify-restore-image.py",
-            "Engine/RestoreImage/build-record.json",
-            "Engine/RestoreImage/Package.swift",
-            "Engine/RestoreImage/build.sh",
-            "Engine/RestoreImage/bin/omarchy-restore-image",
-            "Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/j700-25G83-ranges.json",
             "Engine/overlay/m1n1/data/bootlogo_48.bin",
             "Engine/overlay/m1n1/data/bootlogo_128.bin",
             "Engine/overlay/m1n1/data/bootlogo_256.bin",
             "scripts/stage1-execute-window.json",
             "Recovery/Package.swift",
             "Recovery/build-app.sh",
+            provenance["restore_image_decoder"]["binary"]["path"],
         ]
+        for rec in provenance["restore_image_decoder"]["recipe_files"]:
+            if rec["path"] not in rel_files:
+                rel_files.append(rec["path"])
+        if include_source_lock:
+            rel_files.append("Engine/source-lock.json")
+            source_lock = json.loads((ENGINE_ROOT / "source-lock.json").read_text(encoding="utf-8"))
+
         for rel in rel_files:
             src = REPO_ROOT / rel
             target = dst / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, target)
 
-        shutil.copytree(REPO_ROOT / "Engine/RestoreImage/Sources", dst / "Engine/RestoreImage/Sources")
         shutil.copytree(REPO_ROOT / "Recovery/Sources/Account", dst / "Recovery/Sources/Account")
         shutil.copytree(REPO_ROOT / "Recovery/Native", dst / "Recovery/Native")
         return provenance, source_lock
@@ -75,25 +78,26 @@ class BootloaderProvenanceTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("Bootloader, Recovery, and restore-image provenance verified", proc.stdout)
 
-    def test_standalone_verification_succeeds_without_source_lock_json(self):
+    def test_standalone_verification_succeeds_without_ever_copying_source_lock_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._clone_minimal_repo(root)
-            (root / "Engine/source-lock.json").unlink()
+            self._clone_minimal_repo(root, include_source_lock=False)
+            self.assertFalse((root / "Engine/source-lock.json").exists())
             with self.assertRaisesRegex(ValueError, "source-lock.json"):
                 VERIFIER.verify(root, require_source_lock=True)
             VERIFIER.verify(root, require_source_lock=False)
 
-    def test_unknown_key_or_bad_schema_version_fails_closed(self):
+    def test_unknown_key_duplicate_keys_and_bad_schema_version_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             provenance, _ = self._clone_minimal_repo(root)
 
-            bad_schema = copy.deepcopy(provenance)
-            bad_schema["schema_version"] = 2
-            (root / "Engine/bootloader-provenance.json").write_text(json.dumps(bad_schema))
-            with self.assertRaisesRegex(ValueError, "schema_version"):
-                VERIFIER.verify(root)
+            for bad_value in (2, True, 1.0, "1"):
+                bad_schema = copy.deepcopy(provenance)
+                bad_schema["schema_version"] = bad_value
+                (root / "Engine/bootloader-provenance.json").write_text(json.dumps(bad_schema))
+                with self.assertRaisesRegex(ValueError, "schema_version"):
+                    VERIFIER.verify(root)
 
             extra_key = copy.deepcopy(provenance)
             extra_key["unexpected"] = True
@@ -101,16 +105,33 @@ class BootloaderProvenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "keys mismatch"):
                 VERIFIER.verify(root)
 
-    def test_bootlogo_tamper_and_symlink_substitution_fail_closed(self):
+            # Duplicate JSON key must fail closed rather than silently last-key-wins.
+            raw = json.dumps(provenance)
+            dup_raw = raw.replace('"schema_version": 1', '"schema_version": 999, "schema_version": 1', 1)
+            (root / "Engine/bootloader-provenance.json").write_text(dup_raw)
+            with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+                VERIFIER.verify(root)
+
+    def test_bootlogo_tamper_mismatched_binding_and_symlink_substitution_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._clone_minimal_repo(root)
+            provenance, _ = self._clone_minimal_repo(root)
             logo = root / "Engine/overlay/m1n1/data/bootlogo_48.bin"
             original = logo.read_bytes()
 
             logo.write_bytes(original[:-1] + bytes([original[-1] ^ 0xFF]))
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 VERIFIER.verify(root)
+            logo.write_bytes(original)
+
+            # Swapping branding path <-> destination binding must fail closed.
+            swapped = copy.deepcopy(provenance)
+            swapped["m1n1"]["branding_overlay"][0]["destination"] = "m1n1/data/bootlogo_128.bin"
+            swapped["m1n1"]["branding_overlay"][1]["destination"] = "m1n1/data/bootlogo_48.bin"
+            (root / "Engine/bootloader-provenance.json").write_text(json.dumps(swapped))
+            with self.assertRaisesRegex(ValueError, "unexpected path"):
+                VERIFIER.verify(root)
+            (root / "Engine/bootloader-provenance.json").write_text(json.dumps(provenance))
 
             logo.unlink()
             decoy = root / "decoy.bin"
@@ -123,11 +144,18 @@ class BootloaderProvenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _, lock = self._clone_minimal_repo(root)
+            assert lock is not None
 
             drifted = copy.deepcopy(lock)
             drifted["upstream_installer"]["submodules"][0]["commit"] = "0" * 40
             (root / "Engine/source-lock.json").write_text(json.dumps(drifted))
             with self.assertRaisesRegex(ValueError, "m1n1 upstream provenance disagrees"):
+                VERIFIER.verify(root)
+
+            drifted_artwork_url = copy.deepcopy(lock)
+            drifted_artwork_url["upstream_installer"]["submodules"][1]["repository"] = "https://example.invalid/artwork.git"
+            (root / "Engine/source-lock.json").write_text(json.dumps(drifted_artwork_url))
+            with self.assertRaisesRegex(ValueError, "artwork submodule provenance disagrees"):
                 VERIFIER.verify(root)
 
             drifted_restore = copy.deepcopy(lock)
@@ -140,6 +168,15 @@ class BootloaderProvenanceTests(unittest.TestCase):
             drifted_uefi["full_os_payload"]["uefi_source"]["sha256"] = "a" * 64
             (root / "Engine/source-lock.json").write_text(json.dumps(drifted_uefi))
             with self.assertRaisesRegex(ValueError, "uefi_source disagrees"):
+                VERIFIER.verify(root)
+
+            drifted_recipe = copy.deepcopy(lock)
+            for item in drifted_recipe["build_recipe"]:
+                if item["path"] == "RestoreImage/Package.swift":
+                    item["sha256"] = "b" * 64
+                    break
+            (root / "Engine/source-lock.json").write_text(json.dumps(drifted_recipe))
+            with self.assertRaisesRegex(ValueError, "recipe_files disagree"):
                 VERIFIER.verify(root)
 
     def test_execute_window_drift_between_json_and_aura_stage1_swift_fails_closed(self):
@@ -157,10 +194,25 @@ class BootloaderProvenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "executeWindowChipIDs"):
                 VERIFIER.verify(root)
 
-    def test_recovery_macos13_import_and_platform_guards_fail_closed(self):
+    def test_recovery_native_inventory_and_macos13_guards_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             provenance, _ = self._clone_minimal_repo(root)
+
+            # Unpinned extra C file in Recovery/Native fails closed.
+            extra_c = root / "Recovery/Native/rogue.c"
+            extra_c.write_text("int rogue(void) { return 0; }\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "inventory mismatch"):
+                VERIFIER.verify(root)
+            extra_c.unlink()
+
+            # Tampered Recovery/Native/Authorization.c fails closed.
+            auth_c = root / "Recovery/Native/Authorization.c"
+            orig_auth_c = auth_c.read_bytes()
+            auth_c.write_bytes(orig_auth_c + b" ")
+            with self.assertRaisesRegex(ValueError, "size mismatch"):
+                VERIFIER.verify(root)
+            auth_c.write_bytes(orig_auth_c)
 
             # Forbidden CryptoKit import inside Recovery/Sources/Account
             bad_account = root / "Recovery/Sources/Account/ExtraCheck.swift"
@@ -179,23 +231,53 @@ class BootloaderProvenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"\.macOS\(\.v13\)"):
                 VERIFIER.verify(root)
 
-    def test_restore_image_binary_tamper_fails_closed(self):
+    def test_restore_image_binary_build_record_verifier_script_and_symlink_tamper_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._clone_minimal_repo(root)
+
             binary = root / "Engine/RestoreImage/bin/omarchy-restore-image"
             raw = binary.read_bytes()
             binary.write_bytes(raw[:-1] + bytes([raw[-1] ^ 0x01]))
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 VERIFIER.verify(root)
+            binary.write_bytes(raw)
 
-    def test_path_traversal_and_decoy_path_substitution_rejected(self):
+            # Tampering Engine/verify-restore-image.py fails closed before importing it.
+            verifier_py = root / "Engine/verify-restore-image.py"
+            orig_verifier = verifier_py.read_bytes()
+            verifier_py.write_bytes(orig_verifier + b"\n# tamper\n")
+            with self.assertRaisesRegex(ValueError, "size mismatch"):
+                VERIFIER.verify(root)
+            verifier_py.write_bytes(orig_verifier)
+
+            # Tampering Engine/RestoreImage/build-record.json fails closed.
+            build_record = root / "Engine/RestoreImage/build-record.json"
+            orig_rec = build_record.read_bytes()
+            build_record.write_bytes(orig_rec + b" ")
+            with self.assertRaisesRegex(ValueError, "size mismatch"):
+                VERIFIER.verify(root)
+            build_record.write_bytes(orig_rec)
+
+            # Injecting a symlink anywhere under Engine/RestoreImage fails closed.
+            sneaky_link = root / "Engine/RestoreImage/link.swift"
+            sneaky_link.symlink_to(root / "Engine/RestoreImage/Package.swift")
+            with self.assertRaisesRegex(ValueError, "symlink forbidden"):
+                VERIFIER.verify(root)
+
+    def test_path_traversal_non_canonical_and_decoy_path_substitution_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             provenance, _ = self._clone_minimal_repo(root)
             provenance["aura_stage1"]["swift_implementation"]["path"] = "../outside.swift"
             (root / "Engine/bootloader-provenance.json").write_text(json.dumps(provenance))
             with self.assertRaisesRegex(ValueError, "unsafe path traversal"):
+                VERIFIER.verify(root)
+
+            non_canon = json.loads((ENGINE_ROOT / "bootloader-provenance.json").read_text(encoding="utf-8"))
+            non_canon["aura_stage1"]["swift_implementation"]["path"] = "Recovery//Sources/Account/AuraStage1.swift"
+            (root / "Engine/bootloader-provenance.json").write_text(json.dumps(non_canon))
+            with self.assertRaisesRegex(ValueError, "non-canonical"):
                 VERIFIER.verify(root)
 
             decoy = root / "decoy-package.swift"

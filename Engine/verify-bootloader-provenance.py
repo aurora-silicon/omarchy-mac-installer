@@ -5,9 +5,10 @@
 This verifier validates Engine/bootloader-provenance.json fail-closed against
 the checked-in non-Python bootloader artifacts (m1n1 branding overlay, Aura
 Stage 1 execute-window spec and Swift implementation, macOS 13 native Recovery
-layout and import boundary, and the Swift omarchy-restore-image decoder build
-record) and cross-checks consistency with Engine/source-lock.json when present
-(without ever mutating Engine/source-lock.json).
+layout, exact Recovery/Native C/H inventory, import boundary, and the Swift
+omarchy-restore-image decoder build record + verifier + recipe files) and
+cross-checks consistency with Engine/source-lock.json when present (without
+ever mutating Engine/source-lock.json).
 """
 
 from __future__ import annotations
@@ -16,7 +17,9 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import sys
 
@@ -37,6 +40,31 @@ REQUIRED_TOP_KEYS = frozenset(
     }
 )
 
+EXPECTED_BRANDING_PATHS = {
+    "m1n1/data/bootlogo_48.bin": "Engine/overlay/m1n1/data/bootlogo_48.bin",
+    "m1n1/data/bootlogo_128.bin": "Engine/overlay/m1n1/data/bootlogo_128.bin",
+    "m1n1/data/bootlogo_256.bin": "Engine/overlay/m1n1/data/bootlogo_256.bin",
+}
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _loads_strict_json(text: str) -> object:
+    return json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+
+
+def _require_exact_int(value: object, expected: int, label: str) -> int:
+    if type(value) is not int or value != expected:
+        raise ValueError(f"unsupported {label}: expected exact integer {expected}, got {value!r}")
+    return value
+
 
 def _require_keys(obj: object, expected: set[str] | frozenset[str], label: str) -> dict:
     if not isinstance(obj, dict):
@@ -49,7 +77,7 @@ def _require_keys(obj: object, expected: set[str] | frozenset[str], label: str) 
 
 
 def _require_pos_int(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+    if type(value) is not int or value <= 0:
         raise ValueError(f"{label} must be a positive integer")
     return value
 
@@ -58,15 +86,18 @@ def _require_safe_relpath(raw: object, label: str) -> str:
     if (
         not isinstance(raw, str)
         or not raw
+        or raw != raw.strip()
         or raw.startswith("/")
         or raw.endswith("/")
         or "\\" in raw
-        or "\x00" in raw
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw)
     ):
         raise ValueError(f"invalid relative path for {label}: {raw!r}")
-    parts = PurePosixPath(raw).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        raise ValueError(f"unsafe path traversal for {label}: {raw!r}")
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"unsafe path traversal or non-canonical path for {label}: {raw!r}")
+    if posixpath.normpath(raw) != raw:
+        raise ValueError(f"non-canonical relative path for {label}: {raw!r}")
     return raw
 
 
@@ -82,6 +113,30 @@ def _require_commit(value: object, label: str) -> str:
     return value
 
 
+def _require_no_symlink_components(repo_root: Path, rel: str, label: str) -> Path:
+    current = repo_root
+    for part in PurePosixPath(rel).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"pinned {label} must not traverse a symlink: {rel}")
+    return current
+
+
+def _require_symlink_free_tree(root: Path, label: str) -> None:
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"{label} directory missing or symlink: {root}")
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for name in dirnames:
+            candidate = dp / name
+            if candidate.is_symlink():
+                raise ValueError(f"symlink forbidden in {label}: {candidate}")
+        for name in filenames:
+            candidate = dp / name
+            if candidate.is_symlink():
+                raise ValueError(f"symlink forbidden in {label}: {candidate}")
+
+
 def _verify_pinned_file(
     repo_root: Path,
     record: dict,
@@ -94,12 +149,7 @@ def _verify_pinned_file(
         raise ValueError(f"unexpected path for {label}: expected {expected_path!r}, got {rel!r}")
     expected_size = _require_pos_int(record.get("size_bytes"), f"{label}.size_bytes")
     expected_sha = _require_sha256(record.get("sha256"), f"{label}.sha256")
-    current = repo_root
-    for part in PurePosixPath(rel).parts:
-        current = current / part
-        if current.is_symlink():
-            raise ValueError(f"pinned {label} must not traverse a symlink: {rel}")
-    path = repo_root / rel
+    path = _require_no_symlink_components(repo_root, rel, label)
     if not path.is_file():
         raise ValueError(f"pinned {label} must be a regular non-symlink file: {rel}")
     resolved_root = repo_root.resolve(strict=True)
@@ -137,7 +187,7 @@ def _verify_m1n1(repo_root: Path, section: dict) -> None:
         _require_commit(sub["commit"], f"m1n1.artwork_submodules.{key}.commit")
 
     overlay = section["branding_overlay"]
-    if not isinstance(overlay, list) or len(overlay) != 3:
+    if not isinstance(overlay, list) or len(overlay) != len(EXPECTED_BRANDING_PATHS):
         raise ValueError("m1n1.branding_overlay must contain exactly 3 bootlogo records")
     seen_dests: set[str] = set()
     for idx, item in enumerate(overlay):
@@ -147,15 +197,19 @@ def _verify_m1n1(repo_root: Path, section: dict) -> None:
             f"m1n1.branding_overlay[{idx}]",
         )
         dest = _require_safe_relpath(rec["destination"], f"m1n1.branding_overlay[{idx}].destination")
+        if dest not in EXPECTED_BRANDING_PATHS:
+            raise ValueError(f"unexpected m1n1 branding destination: {dest}")
         if dest in seen_dests:
             raise ValueError(f"duplicate m1n1 branding destination: {dest}")
         seen_dests.add(dest)
-        _verify_pinned_file(repo_root, rec, f"m1n1.branding_overlay[{idx}]")
-    if seen_dests != {
-        "m1n1/data/bootlogo_48.bin",
-        "m1n1/data/bootlogo_128.bin",
-        "m1n1/data/bootlogo_256.bin",
-    }:
+        expected_src = EXPECTED_BRANDING_PATHS[dest]
+        _verify_pinned_file(
+            repo_root,
+            rec,
+            f"m1n1.branding_overlay[{idx}]",
+            expected_path=expected_src,
+        )
+    if seen_dests != set(EXPECTED_BRANDING_PATHS):
         raise ValueError("m1n1.branding_overlay destinations differ from expected bootlogo set")
 
     uefi = _require_keys(
@@ -221,9 +275,10 @@ def _verify_aura_stage1(repo_root: Path, section: dict) -> None:
         "aura_stage1.execute_window_spec",
         expected_path="scripts/stage1-execute-window.json",
     )
-    spec_doc = json.loads(spec_bytes.decode("utf-8"))
-    if spec_doc.get("schema_version") != 1:
-        raise ValueError("unexpected stage1-execute-window.json schema_version")
+    spec_doc = _loads_strict_json(spec_bytes.decode("utf-8"))
+    if not isinstance(spec_doc, dict):
+        raise ValueError("stage1-execute-window.json must be a JSON object")
+    _require_exact_int(spec_doc.get("schema_version"), 1, "stage1-execute-window.json schema_version")
     if spec_doc.get("chip_id_ranges") != spec_rec["chip_id_ranges"]:
         raise ValueError("execute_window_spec chip_id_ranges disagree with scripts/stage1-execute-window.json")
     expected_pairs: list[tuple[int, int]] = []
@@ -268,6 +323,7 @@ def _verify_recovery_layout(repo_root: Path, section: dict) -> None:
             "build_script",
             "install_data_inventory",
             "native_authorization_dir",
+            "native_authorization_files",
             "forbidden_account_core_imports",
             "bundle_layout",
         },
@@ -313,22 +369,52 @@ def _verify_recovery_layout(repo_root: Path, section: dict) -> None:
     native_rel = _require_safe_relpath(
         section["native_authorization_dir"], "recovery_native_layout.native_authorization_dir"
     )
-    native_dir = repo_root / native_rel
-    if native_dir.is_symlink() or not native_dir.is_dir():
-        raise ValueError(f"native authorization directory missing or symlink: {native_rel}")
-    c_files = [p for p in native_dir.iterdir() if not p.is_symlink() and p.suffix == ".c"]
-    if not c_files:
-        raise ValueError(f"native authorization directory has no C sources: {native_rel}")
+    if native_rel != "Recovery/Native":
+        raise ValueError(f"unexpected native_authorization_dir: {native_rel}")
+    native_dir = _require_no_symlink_components(repo_root, native_rel, "native_authorization_dir")
+    if not native_dir.is_dir():
+        raise ValueError(f"native authorization directory missing: {native_rel}")
+
+    native_files = section["native_authorization_files"]
+    if not isinstance(native_files, list) or not native_files:
+        raise ValueError("recovery_native_layout.native_authorization_files must be a non-empty list")
+    pinned_native_paths: set[str] = set()
+    for idx, item in enumerate(native_files):
+        rec = _require_keys(
+            item,
+            {"path", "size_bytes", "sha256"},
+            f"recovery_native_layout.native_authorization_files[{idx}]",
+        )
+        rel = _require_safe_relpath(
+            rec["path"], f"recovery_native_layout.native_authorization_files[{idx}].path"
+        )
+        if PurePosixPath(rel).parent.as_posix() != native_rel:
+            raise ValueError(f"native authorization file outside {native_rel}: {rel}")
+        if rel in pinned_native_paths:
+            raise ValueError(f"duplicate native authorization file entry: {rel}")
+        pinned_native_paths.add(rel)
+        _verify_pinned_file(repo_root, rec, f"recovery_native_layout.native_authorization_files[{idx}]")
+
+    actual_native_paths: set[str] = set()
+    for entry in sorted(native_dir.iterdir()):
+        if entry.is_symlink() or not entry.is_file():
+            raise ValueError(f"non-regular or symlink entry in {native_rel}: {entry.name}")
+        actual_native_paths.add(f"{native_rel}/{entry.name}")
+    if actual_native_paths != pinned_native_paths:
+        raise ValueError(
+            f"{native_rel} inventory mismatch (expected={sorted(pinned_native_paths)}, actual={sorted(actual_native_paths)})"
+        )
+    if not any(path.endswith(".c") for path in pinned_native_paths):
+        raise ValueError(f"native authorization inventory has no C sources: {native_rel}")
 
     forbidden = section["forbidden_account_core_imports"]
     if not isinstance(forbidden, list) or not forbidden or not all(isinstance(x, str) and x for x in forbidden):
         raise ValueError("invalid forbidden_account_core_imports")
-    account_dir = repo_root / "Recovery/Sources/Account"
-    if account_dir.is_symlink() or not account_dir.is_dir():
-        raise ValueError("Recovery/Sources/Account directory missing")
+    account_dir = _require_no_symlink_components(
+        repo_root, "Recovery/Sources/Account", "Recovery/Sources/Account"
+    )
+    _require_symlink_free_tree(account_dir, "Recovery/Sources/Account")
     for swift_file in sorted(account_dir.glob("*.swift")):
-        if swift_file.is_symlink():
-            raise ValueError(f"symlink forbidden in Recovery/Sources/Account: {swift_file}")
         text = swift_file.read_text(encoding="utf-8")
         for mod in forbidden:
             if re.search(rf"^\s*import\s+{re.escape(mod)}\b", text, re.MULTILINE):
@@ -361,7 +447,10 @@ def _verify_restore_image_decoder(repo_root: Path, section: dict) -> None:
             "reference_commit",
             "target",
             "binary",
+            "build_record",
+            "verifier_script",
             "range_recipe_fixture",
+            "recipe_files",
         },
         "restore_image_decoder",
     )
@@ -382,6 +471,11 @@ def _verify_restore_image_decoder(repo_root: Path, section: dict) -> None:
     if section["target"] != "arm64-apple-macosx14.0":
         raise ValueError("unexpected restore_image_decoder.target")
 
+    # Component-level symlink checks before reading/delegating inside Engine/RestoreImage.
+    engine_root = _require_no_symlink_components(repo_root, "Engine", "Engine")
+    restore_dir = _require_no_symlink_components(repo_root, "Engine/RestoreImage", "Engine/RestoreImage")
+    _require_symlink_free_tree(restore_dir, "Engine/RestoreImage")
+
     binary_rec = _require_keys(
         section["binary"], {"path", "size_bytes", "sha256"}, "restore_image_decoder.binary"
     )
@@ -392,23 +486,76 @@ def _verify_restore_image_decoder(repo_root: Path, section: dict) -> None:
         expected_path="Engine/RestoreImage/bin/omarchy-restore-image",
     )
 
-    recipe_rec = _require_keys(
+    build_record_rec = _require_keys(
+        section["build_record"], {"path", "size_bytes", "sha256"}, "restore_image_decoder.build_record"
+    )
+    build_record_bytes = _verify_pinned_file(
+        repo_root,
+        build_record_rec,
+        "restore_image_decoder.build_record",
+        expected_path="Engine/RestoreImage/build-record.json",
+    )
+    strict_build_rec = _loads_strict_json(build_record_bytes.decode("utf-8"))
+    if not isinstance(strict_build_rec, dict):
+        raise ValueError("Engine/RestoreImage/build-record.json must be a JSON object")
+
+    verifier_rec = _require_keys(
+        section["verifier_script"],
+        {"path", "size_bytes", "sha256"},
+        "restore_image_decoder.verifier_script",
+    )
+    _verify_pinned_file(
+        repo_root,
+        verifier_rec,
+        "restore_image_decoder.verifier_script",
+        expected_path="Engine/verify-restore-image.py",
+    )
+
+    recipe_fixture_rec = _require_keys(
         section["range_recipe_fixture"],
         {"path", "size_bytes", "sha256"},
         "restore_image_decoder.range_recipe_fixture",
     )
     _verify_pinned_file(
         repo_root,
-        recipe_rec,
+        recipe_fixture_rec,
         "restore_image_decoder.range_recipe_fixture",
         expected_path="Engine/RestoreImage/Tests/RestoreImageCoreTests/Fixtures/j700-25G83-ranges.json",
     )
 
-    # Delegate full source+binary verification to Engine/verify-restore-image.py
-    engine_root = repo_root / "Engine"
-    verifier_path = engine_root / "verify-restore-image.py"
-    if verifier_path.is_symlink() or not verifier_path.is_file():
-        raise ValueError("Engine/verify-restore-image.py missing")
+    recipe_files = section["recipe_files"]
+    if not isinstance(recipe_files, list) or not recipe_files:
+        raise ValueError("restore_image_decoder.recipe_files must be a non-empty list")
+    recipe_by_path: dict[str, dict] = {}
+    for idx, item in enumerate(recipe_files):
+        rec = _require_keys(
+            item,
+            {"path", "size_bytes", "sha256"},
+            f"restore_image_decoder.recipe_files[{idx}]",
+        )
+        rel = _require_safe_relpath(rec["path"], f"restore_image_decoder.recipe_files[{idx}].path")
+        if not (rel.startswith("Engine/RestoreImage/") or rel == "Engine/verify-restore-image.py"):
+            raise ValueError(f"restore_image_decoder.recipe_files entry out of scope: {rel}")
+        if rel in recipe_by_path:
+            raise ValueError(f"duplicate restore_image_decoder.recipe_files entry: {rel}")
+        recipe_by_path[rel] = rec
+        _verify_pinned_file(repo_root, rec, f"restore_image_decoder.recipe_files[{idx}]")
+
+    for named_label, named_rec in (
+        ("build_record", build_record_rec),
+        ("verifier_script", verifier_rec),
+        ("range_recipe_fixture", recipe_fixture_rec),
+    ):
+        matched = recipe_by_path.get(named_rec["path"])
+        if matched != named_rec:
+            raise ValueError(
+                f"restore_image_decoder.{named_label} disagrees with recipe_files entry"
+            )
+
+    # Delegate full source+binary verification to verified Engine/verify-restore-image.py
+    verifier_path = _require_no_symlink_components(
+        repo_root, "Engine/verify-restore-image.py", "verify-restore-image.py"
+    )
     spec = importlib.util.spec_from_file_location("verify_restore_image_mod", verifier_path)
     if spec is None or spec.loader is None:
         raise ValueError("unable to load Engine/verify-restore-image.py")
@@ -423,7 +570,10 @@ def _verify_restore_image_decoder(repo_root: Path, section: dict) -> None:
         raise ValueError("restore_image_decoder reference_commit disagrees with build-record.json")
     if build_rec.get("target") != section["target"]:
         raise ValueError("restore_image_decoder target disagrees with build-record.json")
-    if build_rec.get("binary_size") != binary_rec["size_bytes"] or build_rec.get("binary_sha256") != binary_rec["sha256"]:
+    if (
+        build_rec.get("binary_size") != binary_rec["size_bytes"]
+        or build_rec.get("binary_sha256") != binary_rec["sha256"]
+    ):
         raise ValueError("restore_image_decoder binary disagrees with build-record.json")
 
 
@@ -445,7 +595,9 @@ def _verify_source_lock_consistency(provenance: dict, source_lock: dict) -> None
     ):
         raise ValueError("m1n1 upstream provenance disagrees with Engine/source-lock.json")
     if (
-        m1n1["artwork_submodules"]["m1n1/artwork"]["commit"] != m1n1_art.get("commit")
+        m1n1["artwork_submodules"]["m1n1/artwork"]["repository"] != m1n1_art.get("repository")
+        or m1n1["artwork_submodules"]["m1n1/artwork"]["commit"] != m1n1_art.get("commit")
+        or m1n1["artwork_submodules"]["artwork"]["repository"] != artwork_sub.get("repository")
         or m1n1["artwork_submodules"]["artwork"]["commit"] != artwork_sub.get("commit")
     ):
         raise ValueError("artwork submodule provenance disagrees with Engine/source-lock.json")
@@ -472,20 +624,36 @@ def _verify_source_lock_consistency(provenance: dict, source_lock: dict) -> None
     if m1n1["uefi_source"] != source_lock.get("full_os_payload", {}).get("uefi_source"):
         raise ValueError("m1n1.uefi_source disagrees with Engine/source-lock.json")
 
-    if provenance["restore_image_decoder"]["source"] != source_lock.get("restore_image_source"):
+    decoder = provenance["restore_image_decoder"]
+    if decoder["source"] != source_lock.get("restore_image_source"):
         raise ValueError("restore_image_decoder.source disagrees with Engine/source-lock.json")
 
-    recipe_rel = provenance["restore_image_decoder"]["range_recipe_fixture"]["path"].removeprefix("Engine/")
-    recipe_lock = next(
-        (
-            item
-            for item in source_lock.get("build_recipe", [])
-            if isinstance(item, dict) and item.get("path") == recipe_rel
-        ),
-        None,
-    )
-    if recipe_lock is None or recipe_lock.get("sha256") != provenance["restore_image_decoder"]["range_recipe_fixture"]["sha256"]:
-        raise ValueError("range_recipe_fixture digest disagrees with Engine/source-lock.json")
+    lock_restore_recipe = {
+        "Engine/" + item["path"]: item["sha256"]
+        for item in source_lock.get("build_recipe", [])
+        if isinstance(item, dict)
+        and isinstance(item.get("path"), str)
+        and (
+            item["path"].startswith("RestoreImage/")
+            or item["path"] == "verify-restore-image.py"
+        )
+    }
+    prov_restore_recipe = {
+        item["path"]: item["sha256"]
+        for item in decoder["recipe_files"]
+    }
+    if prov_restore_recipe != lock_restore_recipe:
+        missing = sorted(set(lock_restore_recipe) - set(prov_restore_recipe))
+        extra = sorted(set(prov_restore_recipe) - set(lock_restore_recipe))
+        mismatched = sorted(
+            path
+            for path in set(lock_restore_recipe) & set(prov_restore_recipe)
+            if lock_restore_recipe[path] != prov_restore_recipe[path]
+        )
+        raise ValueError(
+            "restore_image_decoder.recipe_files disagree with Engine/source-lock.json "
+            f"(missing={missing}, extra={extra}, mismatched={mismatched})"
+        )
 
 
 def verify(
@@ -495,13 +663,20 @@ def verify(
     source_lock_path: Path | None = None,
     require_source_lock: bool = True,
 ) -> dict:
-    prov_path = provenance_path or (repo_root / "Engine/bootloader-provenance.json")
-    if prov_path.is_symlink() or not prov_path.is_file():
-        raise ValueError(f"bootloader provenance file missing or symlink: {prov_path}")
-    provenance = json.loads(prov_path.read_text(encoding="utf-8"))
+    if provenance_path is not None:
+        prov_path = provenance_path
+        if prov_path.is_symlink() or not prov_path.is_file():
+            raise ValueError(f"bootloader provenance file missing or symlink: {prov_path}")
+    else:
+        prov_path = _require_no_symlink_components(
+            repo_root, "Engine/bootloader-provenance.json", "bootloader-provenance.json"
+        )
+        if not prov_path.is_file():
+            raise ValueError(f"bootloader provenance file missing: {prov_path}")
+
+    provenance = _loads_strict_json(prov_path.read_text(encoding="utf-8"))
     _require_keys(provenance, REQUIRED_TOP_KEYS, "bootloader-provenance.json")
-    if provenance["schema_version"] != 1:
-        raise ValueError("unsupported bootloader-provenance.json schema_version")
+    _require_exact_int(provenance["schema_version"], 1, "bootloader-provenance.json schema_version")
     if not isinstance(provenance["purpose"], str) or not provenance["purpose"].strip():
         raise ValueError("bootloader-provenance.json purpose must be non-empty")
 
@@ -511,10 +686,14 @@ def verify(
     _verify_restore_image_decoder(repo_root, provenance["restore_image_decoder"])
 
     lock_path = source_lock_path or (repo_root / "Engine/source-lock.json")
-    if lock_path.exists() or require_source_lock:
+    if lock_path.exists() or lock_path.is_symlink() or require_source_lock:
+        if source_lock_path is None:
+            _require_no_symlink_components(repo_root, "Engine/source-lock.json", "source-lock.json")
         if lock_path.is_symlink() or not lock_path.is_file():
             raise ValueError(f"Engine/source-lock.json missing or symlink: {lock_path}")
-        source_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        source_lock = _loads_strict_json(lock_path.read_text(encoding="utf-8"))
+        if not isinstance(source_lock, dict):
+            raise ValueError("Engine/source-lock.json must be a JSON object")
         _verify_source_lock_consistency(provenance, source_lock)
 
     return provenance

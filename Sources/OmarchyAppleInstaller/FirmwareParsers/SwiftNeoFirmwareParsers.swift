@@ -327,18 +327,18 @@
     }
 
     /// Selects and verifies `trustobject-*` (preferring `trustobject-current` matched against
-    /// its content-addressed `trustobject-<sha256>` companion). Ignores all `MSRk-*` files.
-    public static func selectTrustBundle(in factoryDirectory: URL) throws -> Data {
-      let entries: [String]
-      do {
-        entries = try FileManager.default.contentsOfDirectory(atPath: factoryDirectory.path)
-          .sorted()
-      } catch {
-        throw SwiftMesaError.invalidFactoryRecord("cannot list factory directory: \(error)")
-      }
-      let currentURL = factoryDirectory.appendingPathComponent("trustobject-current")
+    /// its content-addressed `trustobject-<sha256>` companion) via FD-confined `openat`/`O_NOFOLLOW`.
+    /// Strictly ignores and never opens any `MSRk-*` files.
+    public static func selectTrustBundle(
+      in factoryDirectory: URL,
+      reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
+    ) throws -> Data {
+      let dirFD = try openFactoryDirectory(factoryDirectory)
+      defer { close(dirFD) }
+      let entries = try listFactoryDirectory(dirFD: dirFD, path: factoryDirectory.path)
+
       var currentStat = stat()
-      if lstat(currentURL.path, &currentStat) != 0 {
+      if fstatat(dirFD, "trustobject-current", &currentStat, AT_SYMLINK_NOFOLLOW) != 0 {
         let candidates = entries.filter {
           $0.hasPrefix("trustobject-") && !$0.hasSuffix("-current")
         }
@@ -347,7 +347,12 @@
             "expected one trustobject-* factory record, found \(candidates.count)"
           )
         }
-        let trust = try readFactoryFile(factoryDirectory.appendingPathComponent(name))
+        let trust = try readFactoryFileAt(
+          dirFD: dirFD,
+          name: name,
+          logicalPath: factoryDirectory.appendingPathComponent(name).path,
+          reader: reader
+        )
         let expectedSuffix = String(name.dropFirst("trustobject-".count)).lowercased()
         let actualDigest = sha256Hex(trust)
         guard actualDigest == expectedSuffix else {
@@ -356,7 +361,12 @@
         return trust
       }
 
-      let trust = try readFactoryFile(currentURL)
+      let trust = try readFactoryFileAt(
+        dirFD: dirFD,
+        name: "trustobject-current",
+        logicalPath: factoryDirectory.appendingPathComponent("trustobject-current").path,
+        reader: reader
+      )
       let digest = sha256Hex(trust)
       let matching = entries.filter { name in
         name.hasPrefix("trustobject-")
@@ -367,7 +377,12 @@
           "no named trust bundle matches trustobject-current"
         )
       }
-      let namedBytes = try readFactoryFile(factoryDirectory.appendingPathComponent(named))
+      let namedBytes = try readFactoryFileAt(
+        dirFD: dirFD,
+        name: named,
+        logicalPath: factoryDirectory.appendingPathComponent(named).path,
+        reader: reader
+      )
       guard namedBytes == trust else {
         throw SwiftMesaError.invalidFactoryRecord(
           "trustobject-current differs from the named trust bundle"
@@ -376,26 +391,34 @@
       return trust
     }
 
-    public static func selectSealManifest(in factoryDirectory: URL) throws -> Data {
-      let entries: [String]
-      do {
-        entries = try FileManager.default.contentsOfDirectory(atPath: factoryDirectory.path)
-          .sorted()
-      } catch {
-        throw SwiftMesaError.invalidFactoryRecord("cannot list factory directory: \(error)")
-      }
+    public static func selectSealManifest(
+      in factoryDirectory: URL,
+      reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
+    ) throws -> Data {
+      let dirFD = try openFactoryDirectory(factoryDirectory)
+      defer { close(dirFD) }
+      let entries = try listFactoryDirectory(dirFD: dirFD, path: factoryDirectory.path)
       let candidates = entries.filter { $0.hasPrefix("seal-") && !$0.hasSuffix("-current") }
       guard candidates.count == 1, let name = candidates.first else {
         throw SwiftMesaError.invalidFactoryRecord(
           "expected one seal-* factory record, found \(candidates.count)"
         )
       }
-      return try readFactoryFile(factoryDirectory.appendingPathComponent(name))
+      return try readFactoryFileAt(
+        dirFD: dirFD,
+        name: name,
+        logicalPath: factoryDirectory.appendingPathComponent(name).path,
+        reader: reader
+      )
     }
 
+    /// Returns a loadable sealed calibration. Complete combined `FSCl` records are returned
+    /// unchanged even when `factoryDirectory` is `nil`; standalone `FSC2` IMG4 records require
+    /// `factoryDirectory` for `seal-*` and `trustobject-*` resealing.
     public static func loadableCalibration(
       found rawFound: Data,
-      factoryDirectory: URL
+      factoryDirectory: URL? = nil,
+      reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
     ) throws -> Data {
       let found = rawFound.startIndex == 0 ? rawFound : Data(rawFound)
       let isStandalone: Bool
@@ -410,8 +433,13 @@
         throw SwiftMesaError.invalidCalibration("invalid calibration record: \(error)")
       }
       if isStandalone {
-        let seal = try selectSealManifest(in: factoryDirectory)
-        let trust = try selectTrustBundle(in: factoryDirectory)
+        guard let factoryDirectory else {
+          throw SwiftMesaError.invalidFactoryRecord(
+            "missing factory directory for standalone FSC2 resealing"
+          )
+        }
+        let seal = try selectSealManifest(in: factoryDirectory, reader: reader)
+        let trust = try selectTrustBundle(in: factoryDirectory, reader: reader)
         return try resealFSC2(found, seal: seal, trust: trust)
       }
       return found
@@ -459,11 +487,12 @@
       return names.contains("spi2")
     }
 
-    /// Offline collection from pre-acquired ISC container bytes + allowlisted factory directory.
-    /// Emits ONLY `apple/mesacal-j700.bin`; never reads or emits `MSRk`.
+    /// Offline collection from pre-acquired ISC container bytes + optional allowlisted factory directory.
+    /// Emits ONLY `apple/mesacal-j700.bin`; never opens, reads, or emits `MSRk-*`.
     public static func collect(
       iscContainerData: Data,
-      factoryDirectory: URL
+      factoryDirectory: URL? = nil,
+      reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
     ) throws -> [(String, SwiftFirmwareFile)] {
       guard !iscContainerData.isEmpty, iscContainerData.count <= containerMaximumBytes else {
         throw SwiftMesaError.containerError(
@@ -471,37 +500,69 @@
         )
       }
       let carved = try extractSingleCalibration(from: iscContainerData)
-      let loadable = try loadableCalibration(found: carved, factoryDirectory: factoryDirectory)
+      let loadable = try loadableCalibration(
+        found: carved,
+        factoryDirectory: factoryDirectory,
+        reader: reader
+      )
       return [(firmwareName, SwiftFirmwareFile(name: firmwareName, data: loadable))]
     }
 
     public static func collect(
       iscContainerFile: URL,
-      factoryDirectory: URL
+      factoryDirectory: URL? = nil,
+      reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
     ) throws -> [(String, SwiftFirmwareFile)] {
       let data: Data
       do {
         data = try SwiftBoundedFileReader.readRegularFile(
           at: iscContainerFile,
           maxBytes: containerMaximumBytes,
-          followSymlinks: false
+          followSymlinks: false,
+          reader: reader
         )
       } catch {
         throw SwiftMesaError.containerError("cannot read ISC container file: \(error)")
       }
-      return try collect(iscContainerData: data, factoryDirectory: factoryDirectory)
+      return try collect(
+        iscContainerData: data,
+        factoryDirectory: factoryDirectory,
+        reader: reader
+      )
     }
 
-    private static func readFactoryFile(_ url: URL) throws -> Data {
+    private static func openFactoryDirectory(_ url: URL) throws -> Int32 {
       do {
-        return try SwiftBoundedFileReader.readRegularFile(
-          at: url,
+        return try SwiftBoundedFileReader.openConfinedDirectory(at: url)
+      } catch {
+        throw SwiftMesaError.invalidFactoryRecord("cannot open factory directory: \(error)")
+      }
+    }
+
+    private static func listFactoryDirectory(dirFD: Int32, path: String) throws -> [String] {
+      do {
+        return try SwiftBoundedFileReader.listDirectoryEntries(dirFD: dirFD, label: path)
+      } catch {
+        throw SwiftMesaError.invalidFactoryRecord("cannot list factory directory: \(error)")
+      }
+    }
+
+    private static func readFactoryFileAt(
+      dirFD: Int32,
+      name: String,
+      logicalPath: String,
+      reader: any SwiftFirmwareFileReading
+    ) throws -> Data {
+      do {
+        return try SwiftBoundedFileReader.readRegularFileAt(
+          dirFD: dirFD,
+          name: name,
+          logicalPath: logicalPath,
           maxBytes: maxRecordBytes,
-          followSymlinks: false
+          reader: reader
         )
       } catch {
-        throw SwiftMesaError.invalidFactoryRecord(
-          "cannot read factory file \(url.lastPathComponent): \(error)")
+        throw SwiftMesaError.invalidFactoryRecord("cannot read factory file \(name): \(error)")
       }
     }
 
@@ -861,11 +922,18 @@
 
     public static func deriveCountryPolicy(
       fromRoot root: URL,
-      pins: SwiftMT7932PolicyPinConfiguration = .pinned25G83
+      pins: SwiftMT7932PolicyPinConfiguration = .pinned25G83,
+      reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
     ) throws -> [String: Data] {
-      let izubaDir = root.appendingPathComponent(izubaSubpath, isDirectory: true)
       do {
-        let tables = try SwiftMT7932PolicyCompiler.readTables(from: izubaDir)
+        let izubaFD = try openConfinedSubpath(root: root, relativeSubpath: izubaSubpath)
+        defer { close(izubaFD) }
+        let izubaLabel = root.appendingPathComponent(izubaSubpath, isDirectory: true).path
+        let tables = try SwiftMT7932PolicyCompiler.readTables(
+          dirFD: izubaFD,
+          directoryLabel: izubaLabel,
+          reader: reader
+        )
         return try SwiftMT7932PolicyCompiler.derive(
           tables: tables,
           pins: pins.outputPins,
@@ -878,26 +946,47 @@
     }
 
     /// Collects all validated MT7932 Wi-Fi & Bluetooth firmware files from a pre-acquired root
-    /// (and optional separate `factoryDataDirectory` if BWC2 lives outside `root`).
+    /// (and optional separate `factoryDataDirectory` if BWC2 lives outside `root`) using
+    /// FD-confined `openat`/`O_NOFOLLOW` reads. Never opens `MSRk-*`.
     public static func collect(
       fromRoot root: URL,
       factoryDataDirectory: URL? = nil,
       chosenPlistData: Data,
       includePolicy: Bool = true,
-      policyPins: SwiftMT7932PolicyPinConfiguration = .pinned25G83
+      policyPins: SwiftMT7932PolicyPinConfiguration = .pinned25G83,
+      reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
     ) throws -> [String: Data] {
-      let izubaDir = root.appendingPathComponent(izubaSubpath, isDirectory: true)
-      let btDir = root.appendingPathComponent(bluetoothSubpath, isDirectory: true)
-      let factoryDir =
-        factoryDataDirectory
-        ?? root.appendingPathComponent(factoryDataSubpath, isDirectory: true)
+      let izubaLabel = root.appendingPathComponent(izubaSubpath, isDirectory: true).path
+      let btLabel = root.appendingPathComponent(bluetoothSubpath, isDirectory: true).path
+      let izubaFD = try openConfinedSubpath(root: root, relativeSubpath: izubaSubpath)
+      defer { close(izubaFD) }
+      let btFD = try openConfinedSubpath(root: root, relativeSubpath: bluetoothSubpath)
+      defer { close(btFD) }
+
+      let factoryFD: Int32
+      let factoryLabel: String
+      if let factoryDataDirectory {
+        factoryLabel = factoryDataDirectory.path
+        do {
+          factoryFD = try SwiftBoundedFileReader.openConfinedDirectory(at: factoryDataDirectory)
+        } catch {
+          throw SwiftMT7932Error.missingInput("cannot open factory data directory: \(error)")
+        }
+      } else {
+        factoryLabel = root.appendingPathComponent(factoryDataSubpath, isDirectory: true).path
+        factoryFD = try openConfinedSubpath(root: root, relativeSubpath: factoryDataSubpath)
+      }
+      defer { close(factoryFD) }
 
       var files: [String: Data] = [:]
       let wifiPrefix = "mediatek/mt7932/"
-      files[wifiPrefix + wifiPatch] = try readInput(izubaDir.appendingPathComponent(wifiPatch))
-      files[wifiPrefix + wifiRAM] = try readInput(izubaDir.appendingPathComponent(wifiRAM))
+      files[wifiPrefix + wifiPatch] = try readInputAt(
+        dirFD: izubaFD, name: wifiPatch, dirLabel: izubaLabel, reader: reader)
+      files[wifiPrefix + wifiRAM] = try readInputAt(
+        dirFD: izubaFD, name: wifiRAM, dirLabel: izubaLabel, reader: reader)
 
-      let ppr = try readInput(izubaDir.appendingPathComponent("IZUBA_PPR_MT7932.bin"))
+      let ppr = try readInputAt(
+        dirFD: izubaFD, name: "IZUBA_PPR_MT7932.bin", dirLabel: izubaLabel, reader: reader)
       guard ppr.count == pprBytes, ppr.prefix(4) == Data("BLOB".utf8) else {
         throw SwiftMT7932Error.missingInput(
           "IZUBA_PPR_MT7932.bin is not the 412-byte BLOB ppr.bin needs"
@@ -907,8 +996,10 @@
 
       let factoryEntries: [String]
       do {
-        factoryEntries = try FileManager.default.contentsOfDirectory(atPath: factoryDir.path)
-          .sorted()
+        factoryEntries = try SwiftBoundedFileReader.listDirectoryEntries(
+          dirFD: factoryFD,
+          label: factoryLabel
+        )
       } catch {
         throw SwiftMT7932Error.missingInput("cannot list factory data directory: \(error)")
       }
@@ -918,7 +1009,8 @@
           "expected one factory BWC2 record, found \(bwc2Candidates.count)"
         )
       }
-      let bwc2Bytes = try readInput(factoryDir.appendingPathComponent(bwc2Name))
+      let bwc2Bytes = try readInputAt(
+        dirFD: factoryFD, name: bwc2Name, dirLabel: factoryLabel, reader: reader)
       let fields = try parseBWC2Fields(from: bwc2Bytes)
       for requiredField in ["OCA2", "WCAL", "BCAL"] {
         guard fields[requiredField] != nil else {
@@ -937,7 +1029,8 @@
       }
       files[wifiPrefix + "wcal.bin"] = wcal
 
-      let cfgBytes = try readInput(izubaDir.appendingPathComponent("IZUBA_wifi.cfg"))
+      let cfgBytes = try readInputAt(
+        dirFD: izubaFD, name: "IZUBA_wifi.cfg", dirLabel: izubaLabel, reader: reader)
       guard cfgBytes.allSatisfy({ $0 <= 0x7F }),
         let cfgText = String(data: cfgBytes, encoding: .ascii)
       else {
@@ -946,18 +1039,18 @@
       files[wifiPrefix + "config-original.bin"] = try compileJ7CF(configText: cfgText)
 
       if includePolicy {
-        let policyFiles = try deriveCountryPolicy(fromRoot: root, pins: policyPins)
+        let policyFiles = try deriveCountryPolicy(fromRoot: root, pins: policyPins, reader: reader)
         for (path, blob) in policyFiles {
           files[path] = blob
         }
       }
 
       for name in btFirmware {
-        let fw = try readInput(btDir.appendingPathComponent(name))
+        let fw = try readInputAt(dirFD: btFD, name: name, dirLabel: btLabel, reader: reader)
         try validateBluetoothFirmware(fw)
         files["mediatek/\(name)"] = fw
       }
-      let ptx = try readInput(btDir.appendingPathComponent(btPTX))
+      let ptx = try readInputAt(dirFD: btFD, name: btPTX, dirLabel: btLabel, reader: reader)
       try validatePTX(ptx)
       files["mediatek/\(btPTX)"] = ptx
 
@@ -974,11 +1067,47 @@
       return files
     }
 
-    private static func readInput(_ url: URL) throws -> Data {
+    private static func openConfinedSubpath(root: URL, relativeSubpath: String) throws -> Int32 {
+      var currentFD: Int32
       do {
-        return try SwiftBoundedFileReader.readRegularFile(at: url, followSymlinks: false)
+        currentFD = try SwiftBoundedFileReader.openConfinedDirectory(at: root)
       } catch {
-        throw SwiftMT7932Error.missingInput("cannot read \(url.lastPathComponent): \(error)")
+        throw SwiftMT7932Error.missingInput("cannot open Neo radio root \(root.path): \(error)")
+      }
+      var currentLabel = root.path
+      for component in relativeSubpath.split(separator: "/").map(String.init) {
+        currentLabel += "/\(component)"
+        do {
+          let nextFD = try SwiftBoundedFileReader.openConfinedSubdir(
+            dirFD: currentFD,
+            name: component,
+            label: currentLabel
+          )
+          close(currentFD)
+          currentFD = nextFD
+        } catch {
+          close(currentFD)
+          throw SwiftMT7932Error.missingInput("cannot open \(currentLabel): \(error)")
+        }
+      }
+      return currentFD
+    }
+
+    private static func readInputAt(
+      dirFD: Int32,
+      name: String,
+      dirLabel: String,
+      reader: any SwiftFirmwareFileReading
+    ) throws -> Data {
+      do {
+        return try SwiftBoundedFileReader.readRegularFileAt(
+          dirFD: dirFD,
+          name: name,
+          logicalPath: "\(dirLabel)/\(name)",
+          reader: reader
+        )
+      } catch {
+        throw SwiftMT7932Error.missingInput("cannot read \(name): \(error)")
       }
     }
   }
@@ -1166,56 +1295,45 @@
 
     // MARK: Cell Encoders
 
+    /// Digit-by-digit low-byte decimal conversion matching Python `(sign * int(body)) & 0xFF`
+    /// without 64-bit integer overflow on arbitrarily long digit strings.
+    private static func parseDecimalLowByte(_ token: String, allowLeadingPlus: Bool = false)
+      -> UInt8?
+    {
+      var negative = false
+      var slice = token[...]
+      if slice.hasPrefix("-") {
+        negative = true
+        slice = slice.dropFirst()
+      } else if allowLeadingPlus && slice.hasPrefix("+") {
+        slice = slice.dropFirst()
+      }
+      guard !slice.isEmpty else { return nil }
+      var acc: UInt16 = 0
+      for byte in slice.utf8 {
+        guard byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9") else {
+          return nil
+        }
+        acc = (acc * 10 + UInt16(byte - UInt8(ascii: "0"))) & 0xFF
+      }
+      let low = UInt8(acc & 0xFF)
+      return negative ? (0 &- low) : low
+    }
+
     public static func powerByte(_ token: String) -> UInt8 {
       if token == "Y" { return 0x7F }
       if token == "X" || token == "x" { return 0xC4 }
-      var sign = 1
-      var body = token
-      if body.hasPrefix("-") {
-        sign = -1
-        body = String(body.dropFirst())
-      }
-      guard !body.isEmpty,
-        body.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
-        let parsed = Int(body)
-      else {
-        return 0xC4
-      }
-      return UInt8(truncatingIfNeeded: sign * parsed)
+      return parseDecimalLowByte(token) ?? 0xC4
     }
 
     public static func sarByte(_ token: String) -> UInt8 {
       if token == "x" { return 0x7F }
-      var sign = 1
-      var body = token
-      if body.hasPrefix("-") {
-        sign = -1
-        body = String(body.dropFirst())
-      }
-      guard !body.isEmpty,
-        body.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
-        let parsed = Int(body)
-      else {
-        return 0
-      }
-      return UInt8(truncatingIfNeeded: sign * parsed)
+      return parseDecimalLowByte(token) ?? 0
     }
 
     public static func sdbByte(_ token: String) -> UInt8 {
       if token == "X" || token == "x" { return 0x7F }
-      var sign = 1
-      var body = token
-      if body.hasPrefix("-") {
-        sign = -1
-        body = String(body.dropFirst())
-      }
-      guard !body.isEmpty,
-        body.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
-        let parsed = Int(body)
-      else {
-        return 0
-      }
-      return UInt8(truncatingIfNeeded: sign * parsed)
+      return parseDecimalLowByte(token) ?? 0
     }
 
     // MARK: Row Images & Descriptors
@@ -1711,10 +1829,15 @@
       cmd[6] = 1
       cmd[7] = 4
       for (channel, token) in backoffs {
-        guard (1...13).contains(channel), let value = Int(token) else {
+        guard (1...13).contains(channel),
+          let value = parseDecimalLowByte(
+            token.trimmingCharacters(in: .whitespacesAndNewlines),
+            allowLeadingPlus: true
+          )
+        else {
           throw SwiftMT7932PolicyError.policy("common")
         }
-        cmd[0x2C + channel - 1] = UInt8(truncatingIfNeeded: value)
+        cmd[0x2C + channel - 1] = value
       }
       return cmd
     }
@@ -2078,26 +2201,52 @@
       return try assembleJ7RP(alpha2: alpha2Data, tables: tables, modes: modes)
     }
 
-    /// Exact port of `omarchy_mt7932_policy.five_record_table2`.
+    /// Exact port of `omarchy_mt7932_policy.five_record_table2` with complete header & table bounds checks.
     public static func fiveRecordTable2(_ rawBlob: Data) throws -> Data {
       let blob = rawBlob.startIndex == 0 ? rawBlob : Data(rawBlob)
-      guard blob.count >= 16, blob.prefix(4) == Data("J7RP".utf8) else {
+      guard blob.count >= 16,
+        blob.prefix(4) == Data("J7RP".utf8),
+        blob[9] == 13,
+        Int(readLittleEndianUInt32(blob, at: 12)) == blob.count
+      else {
         throw SwiftMT7932PolicyError.policy("shape")
       }
-      var at = 16 + 328 * Int(blob[8])
-      for _ in 0..<2 {
-        guard at + 4 <= blob.count else { throw SwiftMT7932PolicyError.policy("shape") }
-        at += Int(readLittleEndianUInt16(blob, at: at + 2))
+      let modeCount = Int(blob[8])
+      guard (2...3).contains(modeCount), 16 + 328 * modeCount <= blob.count else {
+        throw SwiftMT7932PolicyError.policy("shape")
       }
-      guard at + 4 <= blob.count else { throw SwiftMT7932PolicyError.policy("shape") }
+      var at = 16 + 328 * modeCount
+      for _ in 0..<2 {
+        guard at + 44 <= blob.count else { throw SwiftMT7932PolicyError.policy("shape") }
+        let tableLen = Int(readLittleEndianUInt16(blob, at: at + 2))
+        guard tableLen >= 44, tableLen <= blob.count - at else {
+          throw SwiftMT7932PolicyError.policy("shape")
+        }
+        at += tableLen
+      }
+      guard at + 44 <= blob.count else { throw SwiftMT7932PolicyError.policy("shape") }
       let number = Int(readLittleEndianUInt16(blob, at: at + 2))
-      guard at + number <= blob.count,
+      guard number == 44 + 6 * 122,
+        number <= blob.count - at,
         blob[at + 4] == 6,
-        number == 44 + 6 * 122,
         blob[at + 44 + 5 * 122] == 14
       else {
         throw SwiftMT7932PolicyError.policy("shape")
       }
+      // Verify remaining tables (tables 3..12) fit cleanly to EOF.
+      var scan = at + number
+      for _ in 3..<13 {
+        guard scan + 44 <= blob.count else { throw SwiftMT7932PolicyError.policy("shape") }
+        let nextLen = Int(readLittleEndianUInt16(blob, at: scan + 2))
+        guard nextLen >= 44, nextLen <= blob.count - scan else {
+          throw SwiftMT7932PolicyError.policy("shape")
+        }
+        scan += nextLen
+      }
+      guard scan == blob.count else {
+        throw SwiftMT7932PolicyError.policy("shape")
+      }
+
       var out = Data()
       out.reserveCapacity(blob.count - 122)
       out.append(blob[0..<(at + number - 122)])
@@ -2571,12 +2720,34 @@
       }
     }
 
-    public static func readTables(from izubaDirectory: URL) throws -> [String: Data] {
+    public static func readTables(
+      from izubaDirectory: URL,
+      reader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
+    ) throws -> [String: Data] {
+      let dirFD: Int32
+      do {
+        dirFD = try SwiftBoundedFileReader.openConfinedDirectory(at: izubaDirectory)
+      } catch {
+        throw SwiftMT7932PolicyError.schema("cannot open IZUBA directory")
+      }
+      defer { close(dirFD) }
+      return try readTables(dirFD: dirFD, directoryLabel: izubaDirectory.path, reader: reader)
+    }
+
+    static func readTables(
+      dirFD: Int32,
+      directoryLabel: String,
+      reader: any SwiftFirmwareFileReading
+    ) throws -> [String: Data] {
       var tables: [String: Data] = [:]
       for name in tableNames {
-        let url = izubaDirectory.appendingPathComponent(name)
         do {
-          tables[name] = try SwiftBoundedFileReader.readRegularFile(at: url, followSymlinks: false)
+          tables[name] = try SwiftBoundedFileReader.readRegularFileAt(
+            dirFD: dirFD,
+            name: name,
+            logicalPath: "\(directoryLabel)/\(name)",
+            reader: reader
+          )
         } catch {
           throw SwiftMT7932PolicyError.schema("missing \(name)")
         }

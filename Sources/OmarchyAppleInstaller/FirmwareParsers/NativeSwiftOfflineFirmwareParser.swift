@@ -2,7 +2,7 @@
   import Darwin
   import Foundation
 
-  // MARK: - Board Families, Required Peripherals & Warnings
+  // MARK: - Board Families, WLAN Acquisition State, Required Peripherals & Warnings
 
   public enum SwiftOfflineFirmwareBoardFamily: String, Codable, Equatable, Hashable, Sendable {
     case m1
@@ -10,32 +10,50 @@
     case m3
     case m4
     case neo
+    case unknown
 
     public static func infer(fromDeviceClass deviceClass: String) -> Self {
       let lower = deviceClass.lowercased()
       if lower == "j700ap" {
         return .neo
       }
-      if lower.hasPrefix("j71") || lower.hasPrefix("j604") || lower.hasPrefix("j614")
-        || lower.hasPrefix("j616") || lower.hasPrefix("j623") || lower.hasPrefix("j624")
-        || lower.hasPrefix("j713") || lower.hasPrefix("j715")
+      if lower.hasPrefix("j604") || lower.hasPrefix("j614") || lower.hasPrefix("j616")
+        || lower.hasPrefix("j623") || lower.hasPrefix("j624") || lower.hasPrefix("j713")
+        || lower.hasPrefix("j715") || lower.hasPrefix("j773") || lower.hasPrefix("j575c")
       {
         return .m4
       }
-      if lower.hasPrefix("j504") || lower.hasPrefix("j514") || lower.hasPrefix("j516")
-        || lower.hasPrefix("j613") || lower.hasPrefix("j615") || lower.hasPrefix("j433")
-        || lower.hasPrefix("j434")
+      if lower.hasPrefix("j433") || lower.hasPrefix("j434") || lower.hasPrefix("j504")
+        || lower.hasPrefix("j514") || lower.hasPrefix("j516") || lower.hasPrefix("j575d")
+        || lower.hasPrefix("j613") || lower.hasPrefix("j615")
       {
         return .m3
       }
-      if lower.hasPrefix("j413") || lower.hasPrefix("j414") || lower.hasPrefix("j415")
-        || lower.hasPrefix("j416") || lower.hasPrefix("j473") || lower.hasPrefix("j474")
-        || lower.hasPrefix("j475") || lower.hasPrefix("j493")
+      if lower.hasPrefix("j180") || lower.hasPrefix("j413") || lower.hasPrefix("j414")
+        || lower.hasPrefix("j415") || lower.hasPrefix("j416") || lower.hasPrefix("j473")
+        || lower.hasPrefix("j474") || lower.hasPrefix("j475") || lower.hasPrefix("j493")
       {
         return .m2
       }
-      return .m1
+      if lower.hasPrefix("j274") || lower.hasPrefix("j293") || lower.hasPrefix("j313")
+        || lower.hasPrefix("j314") || lower.hasPrefix("j316") || lower.hasPrefix("j375")
+        || lower.hasPrefix("j456") || lower.hasPrefix("j457")
+      {
+        return .m1
+      }
+      return .unknown
     }
+  }
+
+  /// Explicit 3-state representation of privileged `ioreg -a -r -p IODeviceTree -n wlan -d 1`
+  /// acquisition so missing or failed WLAN evidence can never silently bypass Broadcom radio checks.
+  public enum SwiftWLANAcquisitionState: Equatable, Sendable {
+    /// Acquisition succeeded and returned `wlan` IORegistry plist bytes.
+    case found(Data)
+    /// Acquisition succeeded and verified the device tree has no `wlan` node.
+    case verifiedEmpty
+    /// Acquisition failed or omitted `wlan` evidence (fails closed on non-Neo Macs).
+    case failed(String)
   }
 
   public enum SwiftNeoRequiredPeripheral: String, Codable, Equatable, Hashable, Sendable {
@@ -76,84 +94,91 @@
 
   // MARK: - Pre-Acquired Symlink-Free Offline Input Descriptor
 
-  /// Pre-acquired, bounded, symlink-free input descriptor consumed by Adapter B
-  /// (`NativeSwiftOfflineFirmwareParser`). Contains ZERO live host probes, ZERO raw
-  /// `/dev/rdisk` handles, and ZERO device-private root-key inputs (`MSRk-*`).
+  /// Pre-acquired, bounded, strictly symlink-free input descriptor consumed by Adapter B
+  /// (`NativeSwiftOfflineFirmwareParser`).
+  ///
+  /// Security invariants:
+  /// - Contains ZERO live host probes, ZERO raw `/dev/rdisk` handles, and ZERO device-private
+  ///   root-key inputs (`MSRk-*`).
+  /// - All filesystem inputs are unconditionally required to be symlink-free; approved Wi-Fi
+  ///   aliases from Recovery/macOS are carried solely as validated metadata dictionaries.
+  /// - Non-Neo Macs fail closed unless `wlanAcquisition` explicitly supplies `.found(Data)`
+  ///   or `.verifiedEmpty`.
   public struct SwiftOfflineFirmwareInputDescriptor: Equatable, Sendable {
     public let deviceClass: String
     public let boardFamily: SwiftOfflineFirmwareBoardFamily
     public let requiredNeoPeripherals: Set<SwiftNeoRequiredPeripheral>
 
-    /// Pre-acquired Recovery `usr/share/firmware` tree (`wifi/`, `bluetooth/`).
+    /// Pre-acquired symlink-free Recovery `usr/share/firmware` tree (`wifi/`, `bluetooth/`).
     public let recoveryFirmwareDirectory: URL
-    /// Optional pre-acquired installed-macOS `/usr/share/firmware/wifi` tree.
+    /// Optional approved relative Wi-Fi aliases inside `recoveryFirmwareDirectory/wifi`
+    /// (`relativeAliasPath -> relativeTargetPath`), carried as metadata rather than disk symlinks.
+    public let recoveryWiFiAliases: [String: String]
+    /// Optional pre-acquired symlink-free installed-macOS `/usr/share/firmware/wifi` tree.
     public let installedSystemWiFiDirectory: URL?
-    /// Optional pre-acquired `fud_firmware/` directory (`j*/Multitouch.im4p`).
+    /// Optional approved relative Wi-Fi aliases inside `installedSystemWiFiDirectory`.
+    public let installedSystemWiFiAliases: [String: String]
+    /// Optional pre-acquired symlink-free `fud_firmware/` directory (`j*/Multitouch.im4p`).
     public let fudFirmwareDirectory: URL?
-    /// Optional pre-acquired Recovery root containing `usr/sbin` and/or `usr/libexec` camera daemons.
+    /// Optional pre-acquired symlink-free Recovery root containing `usr/sbin` and/or `usr/libexec` camera daemons.
     public let recoveryCameraRoot: URL?
-    /// Optional pre-acquired `kernelcache` IM4P/IMG4 file (or directory containing one).
+    /// Optional pre-acquired symlink-free `kernelcache` IM4P/IMG4 file (or directory containing one).
     public let kernelcachePath: URL?
 
-    /// Pre-acquired `ioreg -a -r -p IODeviceTree -n wlan -d 1` plist bytes (ignored on `j700ap`).
-    public let wlanIORegPlist: Data?
-    /// Signals that privileged acquisition failed to query the `wlan` IORegistry node.
-    public let wlanIORegQueryFailed: Bool
+    /// Explicit 3-state result of pre-acquired `wlan` IORegistry lookup (ignored on `j700ap`).
+    public let wlanAcquisition: SwiftWLANAcquisitionState
     /// Pre-acquired ALS IORegistry plist bytes (`als` on M1–M4; `exbright` on `j700ap`).
     public let alsIORegPlist: Data?
-    /// Optional pre-acquired factory-data directory containing ONLY allowlisted records
+    /// Optional pre-acquired symlink-free factory-data directory containing ONLY allowlisted records
     /// (`HmCA*` on M1–M4; `seal-*`, `trustobject-*`, `BWC2-*` on Neo — never `MSRk-*`).
     public let factoryDataDirectory: URL?
 
-    /// Optional pre-acquired pinned 25G83 Neo radio root (`IZUBA/`, `usr/share/firmware/bluetooth/`).
+    /// Optional pre-acquired symlink-free pinned 25G83 Neo radio root (`IZUBA/`, `usr/share/firmware/bluetooth/`).
     public let neoRadioRoot: URL?
     /// Pre-acquired `/chosen` IORegistry plist bytes for Neo Bluetooth address.
     public let neoChosenIORegPlist: Data?
     /// Pre-acquired `arm-io` IORegistry plist bytes for Neo built-in Touch ID (`spi2`) check.
     public let neoArmIOIORegPlist: Data?
-    /// Pre-acquired bounded regular-file copy of the `Apple_APFS_ISC` container for Neo Mesa FSC2 carving.
+    /// Pre-acquired bounded regular-file copy of the `Apple_APFS_ISC` container for Neo Mesa FSC2/FSCl carving.
     public let neoISCContainerPath: URL?
 
     /// Policy pin configuration (defaults to `.pinned25G83`; tests may pass `.unpinnedSynthetic`).
     public let policyPinConfiguration: SwiftMT7932PolicyPinConfiguration
-    /// Enforces symlink-free verification across all pre-acquired input directories before parsing.
-    public let requireSymlinkFreeInputs: Bool
-    /// Allows strictly-confined internal symlink aliases in Wi-Fi trees (e.g. raw Recovery/macOS layouts).
-    /// Must be `false` when `requireSymlinkFreeInputs` is `true`.
-    public let allowConfinedWiFiAliases: Bool
 
     public init(
       deviceClass: String,
       boardFamily: SwiftOfflineFirmwareBoardFamily? = nil,
       requiredNeoPeripherals: Set<SwiftNeoRequiredPeripheral> = [],
       recoveryFirmwareDirectory: URL,
+      recoveryWiFiAliases: [String: String] = [:],
       installedSystemWiFiDirectory: URL? = nil,
+      installedSystemWiFiAliases: [String: String] = [:],
       fudFirmwareDirectory: URL? = nil,
       recoveryCameraRoot: URL? = nil,
       kernelcachePath: URL? = nil,
-      wlanIORegPlist: Data? = nil,
-      wlanIORegQueryFailed: Bool = false,
+      wlanAcquisition: SwiftWLANAcquisitionState = .failed(
+        "missing pre-acquired wlan IORegistry evidence"
+      ),
       alsIORegPlist: Data? = nil,
       factoryDataDirectory: URL? = nil,
       neoRadioRoot: URL? = nil,
       neoChosenIORegPlist: Data? = nil,
       neoArmIOIORegPlist: Data? = nil,
       neoISCContainerPath: URL? = nil,
-      policyPinConfiguration: SwiftMT7932PolicyPinConfiguration = .pinned25G83,
-      requireSymlinkFreeInputs: Bool = true,
-      allowConfinedWiFiAliases: Bool = false
+      policyPinConfiguration: SwiftMT7932PolicyPinConfiguration = .pinned25G83
     ) {
       self.deviceClass = deviceClass
       self.boardFamily =
         boardFamily ?? SwiftOfflineFirmwareBoardFamily.infer(fromDeviceClass: deviceClass)
       self.requiredNeoPeripherals = requiredNeoPeripherals
       self.recoveryFirmwareDirectory = recoveryFirmwareDirectory
+      self.recoveryWiFiAliases = recoveryWiFiAliases
       self.installedSystemWiFiDirectory = installedSystemWiFiDirectory
+      self.installedSystemWiFiAliases = installedSystemWiFiAliases
       self.fudFirmwareDirectory = fudFirmwareDirectory
       self.recoveryCameraRoot = recoveryCameraRoot
       self.kernelcachePath = kernelcachePath
-      self.wlanIORegPlist = wlanIORegPlist
-      self.wlanIORegQueryFailed = wlanIORegQueryFailed
+      self.wlanAcquisition = wlanAcquisition
       self.alsIORegPlist = alsIORegPlist
       self.factoryDataDirectory = factoryDataDirectory
       self.neoRadioRoot = neoRadioRoot
@@ -161,8 +186,6 @@
       self.neoArmIOIORegPlist = neoArmIOIORegPlist
       self.neoISCContainerPath = neoISCContainerPath
       self.policyPinConfiguration = policyPinConfiguration
-      self.requireSymlinkFreeInputs = requireSymlinkFreeInputs
-      self.allowConfinedWiFiAliases = allowConfinedWiFiAliases
     }
 
     public var isNeo: Bool {
@@ -204,12 +227,20 @@
   /// Self-contained pure-Swift offline firmware parser (Adapter B) designed to plug
   /// cleanly behind Phase 5B's `OfflineFirmwareParsing` seam.
   ///
-  /// Consumes pre-acquired bounded inputs, runs the target board's collectors
-  /// (`M1`, `M2`, `M3`, `M4`/`J715`, `Neo`/`J700`), enforces exact required-vs-optional
-  /// peripheral contracts, and emits the exact 5-artifact output contract into a `0700`
-  /// output directory.
+  /// Consumes pre-acquired bounded symlink-free inputs via FD-confined `openat`/`O_NOFOLLOW`,
+  /// runs the target board's collectors (`M1`, `M2`, `M3`, `M4`/`J715`, `Neo`/`J700`),
+  /// enforces exact required-vs-optional peripheral contracts, and transactionally publishes
+  /// the exact 5-artifact output contract into a private `0700` output directory.
   public struct NativeSwiftOfflineFirmwareParser: Sendable {
-    public init() {}
+    public static let maxFallbackTraversalDepth = 32
+    public static let maxFallbackTraversalEntries = 50_000
+    public static let maxFallbackTotalBytes = SwiftFirmwareArchiveBuilder.defaultMaxFallbackBytes
+
+    private let fileReader: any SwiftFirmwareFileReading
+
+    public init(fileReader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()) {
+      self.fileReader = fileReader
+    }
 
     public func parse(
       input: SwiftOfflineFirmwareInputDescriptor,
@@ -221,8 +252,6 @@
       var warnings: [SwiftOfflineFirmwareWarning] = []
       var fallbackEntries: [SwiftFallbackArchiveEntry] = []
 
-      let allowAliases = !input.requireSymlinkFreeInputs && input.allowConfinedWiFiAliases
-
       // 1. Wi-Fi (Recovery + optional installed-macOS fallback per omarchy_wifi.py)
       let recoveryWiFiDir = input.recoveryFirmwareDirectory.appendingPathComponent(
         "wifi", isDirectory: true)
@@ -231,15 +260,22 @@
         recoveryWiFiFiles = try SwiftWiFiFirmwareParser.collect(
           from: recoveryWiFiDir,
           skipUpstreamC2: false,
-          allowConfinedSymlinkAliases: allowAliases
+          aliases: input.recoveryWiFiAliases,
+          reader: fileReader
         )
       } catch {
         throw NativeSwiftOfflineFirmwareError.wifiFirmwareFailed(
           "Recovery Wi-Fi firmware collection failed: \(error)"
         )
       }
-      let recoveryWiFiMap = Dictionary(
-        uniqueKeysWithValues: recoveryWiFiFiles.map { ($0.0, $0.1.data) })
+      let recoveryWiFiMap = try uniqueFirmwareDataMap(
+        recoveryWiFiFiles,
+        duplicateError: {
+          NativeSwiftOfflineFirmwareError.wifiFirmwareFailed(
+            "duplicate normalized Recovery Wi-Fi path: \($0)"
+          )
+        }
+      )
 
       var broadcomBoard: String?
       var wifiSources: [[String: Data]] = [recoveryWiFiMap]
@@ -248,12 +284,14 @@
       var selectedWiFiSource: WiFiFirmwareSource = .recovery
 
       if !input.isNeo {
-        if input.wlanIORegQueryFailed {
+        switch input.wlanAcquisition {
+        case .failed(let reason):
           throw NativeSwiftOfflineFirmwareError.wifiFirmwareFailed(
-            "\(input.machineShortName): cannot read the device tree's wlan node"
+            "\(input.machineShortName): cannot read the device tree's wlan node: \(reason)"
           )
-        }
-        if let wlanPlist = input.wlanIORegPlist {
+        case .verifiedEmpty:
+          broadcomBoard = nil
+        case .found(let wlanPlist):
           do {
             broadcomBoard = try SwiftWiFiFirmwareParser.parseBroadcomBoard(
               fromIORegPlist: wlanPlist)
@@ -263,14 +301,23 @@
             )
           }
         }
+
         if let board = broadcomBoard, let systemWiFiDir = input.installedSystemWiFiDirectory {
           do {
             let systemFiles = try SwiftWiFiFirmwareParser.collect(
               from: systemWiFiDir,
               skipUpstreamC2: false,
-              allowConfinedSymlinkAliases: allowAliases
+              aliases: input.installedSystemWiFiAliases,
+              reader: fileReader
             )
-            let systemMap = Dictionary(uniqueKeysWithValues: systemFiles.map { ($0.0, $0.1.data) })
+            let systemMap = try uniqueFirmwareDataMap(
+              systemFiles,
+              duplicateError: {
+                NativeSwiftOfflineFirmwareError.wifiFirmwareFailed(
+                  "duplicate normalized system Wi-Fi path: \($0)"
+                )
+              }
+            )
             wifiSources.append(systemMap)
             if SwiftWiFiFirmwareParser.selectWiFiSource(
               board: board,
@@ -301,14 +348,21 @@
       do {
         bluetoothFiles = try SwiftBluetoothFirmwareParser.collect(
           from: recoveryBTDir,
-          allowConfinedSymlinks: allowAliases
+          reader: fileReader
         )
       } catch {
         throw NativeSwiftOfflineFirmwareError.bluetoothFirmwareFailed(
           "Bluetooth firmware collection failed: \(error)"
         )
       }
-      let bluetoothMap = Dictionary(uniqueKeysWithValues: bluetoothFiles.map { ($0.0, $0.1.data) })
+      let bluetoothMap = try uniqueFirmwareDataMap(
+        bluetoothFiles,
+        duplicateError: {
+          NativeSwiftOfflineFirmwareError.bluetoothFirmwareFailed(
+            "duplicate normalized Bluetooth path: \($0)"
+          )
+        }
+      )
       try addToBuilder(&builder, files: bluetoothFiles)
 
       // 3. Broadcom radio requirement enforcement (omarchy_wifi.Radios.require)
@@ -334,7 +388,7 @@
         do {
           multitouchFiles = try SwiftMultitouchFirmwareParser.collect(
             from: fudDir,
-            allowConfinedSymlinks: allowAliases
+            reader: fileReader
           )
         } catch {
           throw NativeSwiftOfflineFirmwareError.multitouchFirmwareFailed(
@@ -346,19 +400,15 @@
 
       // 5. ISP Camera (all boards: appleh13camerad + appleh16camerad across usr/sbin + usr/libexec,
       //    with Phase 0 IMX958 2224_01XX / 2226_02XX and IMX558 1925_03XX decoupled from j700ap!)
-      var foundCameraDaemons: [(name: String, url: URL)] = []
+      var foundCameraDaemons: [SwiftISPDaemonArtifact] = []
       if let cameraRoot = input.recoveryCameraRoot {
         let ispFiles: [(String, SwiftFirmwareFile)]
         do {
-          ispFiles = try SwiftISPFirmwareParser.collect(from: cameraRoot)
-          for daemonName in SwiftISPFirmwareParser.daemonNames {
-            if let daemonURL = try SwiftISPFirmwareParser.findDaemon(
-              recoveryRoot: cameraRoot,
-              daemonName: daemonName
-            ) {
-              foundCameraDaemons.append((daemonName, daemonURL))
-            }
-          }
+          ispFiles = try SwiftISPFirmwareParser.collect(from: cameraRoot, reader: fileReader)
+          foundCameraDaemons = try SwiftISPFirmwareParser.collectDaemons(
+            recoveryRoot: cameraRoot,
+            reader: fileReader
+          )
         } catch {
           throw NativeSwiftOfflineFirmwareError.cameraFirmwareFailed(
             "Camera firmware collection failed: \(error)"
@@ -389,7 +439,7 @@
       if let kernelPath = input.kernelcachePath {
         let kernelFiles: [(String, SwiftFirmwareFile)]
         do {
-          kernelFiles = try SwiftKernelFirmwareParser.collect(from: kernelPath)
+          kernelFiles = try SwiftKernelFirmwareParser.collect(from: kernelPath, reader: fileReader)
         } catch {
           throw NativeSwiftOfflineFirmwareError.kernelFirmwareFailed(
             "Kernel firmware collection failed: \(error)"
@@ -422,7 +472,8 @@
         do {
           alsOutputFiles = try SwiftALSFirmwareParser.collectLegacy(
             fromALSIORegPlist: input.alsIORegPlist,
-            factoryDataDirectory: input.factoryDataDirectory
+            factoryDataDirectory: input.factoryDataDirectory,
+            reader: fileReader
           )
         } catch {
           alsOutputFiles = []
@@ -454,17 +505,18 @@
       }
 
       // 11. Assemble deterministic fallback archive entries (`asahi/all_firmware.tar.gz`)
+      //     preserving directories, executable modes, and approved Wi-Fi alias metadata
+      //     while keeping MSRk-* strictly excluded.
       try collectFallbackArchiveEntries(
         input: input,
         selectedWiFiSource: selectedWiFiSource,
         cameraDaemons: foundCameraDaemons,
         alsFiles: alsOutputFiles,
         neoRawLSCI: neoRawLSCI,
-        allowAliases: allowAliases,
         into: &fallbackEntries
       )
 
-      // 12. Emit 5-artifact output contract into 0700 outputDirectory
+      // 12. Transactionally emit 5-artifact output contract into 0700 outputDirectory
       let artifacts: SwiftFirmwareOutputArtifacts
       do {
         artifacts = try builder.writeOutputContract(
@@ -501,36 +553,50 @@
         )
       }
 
-      if input.requireSymlinkFreeInputs {
-        let requiredDirs: [URL] = [input.recoveryFirmwareDirectory]
-        let optionalPaths: [URL?] = [
-          input.installedSystemWiFiDirectory,
-          input.fudFirmwareDirectory,
-          input.recoveryCameraRoot,
-          input.kernelcachePath,
-          input.factoryDataDirectory,
-          input.neoRadioRoot,
-          input.neoISCContainerPath,
-        ]
-        for url in requiredDirs {
-          do {
-            try SwiftBoundedFileReader.ensureNoSymlinks(in: url)
-          } catch {
-            throw NativeSwiftOfflineFirmwareError.invalidInputDescriptor(
-              "symlink-free check failed for \(url.path): \(error)"
-            )
-          }
-        }
-        for case let url? in optionalPaths {
-          do {
-            try SwiftBoundedFileReader.ensureNoSymlinks(in: url)
-          } catch {
-            throw NativeSwiftOfflineFirmwareError.invalidInputDescriptor(
-              "symlink-free check failed for \(url.path): \(error)"
-            )
-          }
+      // Unconditionally enforce symlink-free invariant on every filesystem input.
+      let requiredDirs: [URL] = [input.recoveryFirmwareDirectory]
+      let optionalPaths: [URL?] = [
+        input.installedSystemWiFiDirectory,
+        input.fudFirmwareDirectory,
+        input.recoveryCameraRoot,
+        input.kernelcachePath,
+        input.factoryDataDirectory,
+        input.neoRadioRoot,
+        input.neoISCContainerPath,
+      ]
+      for url in requiredDirs {
+        do {
+          try SwiftBoundedFileReader.ensureNoSymlinks(in: url)
+        } catch {
+          throw NativeSwiftOfflineFirmwareError.invalidInputDescriptor(
+            "symlink-free check failed for \(url.path): \(error)"
+          )
         }
       }
+      for case let url? in optionalPaths {
+        do {
+          try SwiftBoundedFileReader.ensureNoSymlinks(in: url)
+        } catch {
+          throw NativeSwiftOfflineFirmwareError.invalidInputDescriptor(
+            "symlink-free check failed for \(url.path): \(error)"
+          )
+        }
+      }
+    }
+
+    private func uniqueFirmwareDataMap(
+      _ entries: [(String, SwiftFirmwareFile)],
+      duplicateError: (String) -> NativeSwiftOfflineFirmwareError
+    ) throws -> [String: Data] {
+      var map: [String: Data] = [:]
+      map.reserveCapacity(entries.count)
+      for (name, file) in entries {
+        if map[name] != nil {
+          throw duplicateError(name)
+        }
+        map[name] = file.data
+      }
+      return map
     }
 
     private func addToBuilder(
@@ -563,7 +629,8 @@
           factoryDataDirectory: input.factoryDataDirectory,
           chosenPlistData: chosenPlist,
           includePolicy: false,
-          policyPins: input.policyPinConfiguration
+          policyPins: input.policyPinConfiguration,
+          reader: fileReader
         )
 
         var policyFiles: [String: Data] = [:]
@@ -571,7 +638,8 @@
         do {
           let derived = try SwiftMT7932FirmwareParser.deriveCountryPolicy(
             fromRoot: radioRoot,
-            pins: input.policyPinConfiguration
+            pins: input.policyPinConfiguration,
+            reader: fileReader
           )
           let missingBaseline = SwiftMT7932PolicyCompiler.requiredBaselinePolicies
             .map(\.path)
@@ -657,12 +725,12 @@
         guard let iscPath = input.neoISCContainerPath else {
           throw SwiftMesaError.containerError("missing pre-acquired ISC container image")
         }
-        guard let factoryDir = input.factoryDataDirectory else {
-          throw SwiftMesaError.invalidFactoryRecord("missing pre-acquired factory data directory")
-        }
+        // Factory data is optional for complete combined FSCl records; SwiftMesaFirmwareParser
+        // requires it only when resealing a standalone FSC2 IMG4.
         let files = try SwiftMesaFirmwareParser.collect(
           iscContainerFile: iscPath,
-          factoryDirectory: factoryDir
+          factoryDirectory: input.factoryDataDirectory,
+          reader: fileReader
         )
         guard
           files.contains(where: {
@@ -710,74 +778,136 @@
       }
     }
 
+    private struct FallbackBudget {
+      var entryCount = 0
+      var totalBytes = 0
+
+      mutating func recordEntry(bytes: Int = 0) throws {
+        entryCount += 1
+        guard entryCount <= NativeSwiftOfflineFirmwareParser.maxFallbackTraversalEntries else {
+          throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+            "fallback archive entry budget exceeded"
+          )
+        }
+        guard bytes <= NativeSwiftOfflineFirmwareParser.maxFallbackTotalBytes - totalBytes else {
+          throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+            "fallback archive byte budget exceeded"
+          )
+        }
+        totalBytes += bytes
+      }
+    }
+
     private func collectFallbackArchiveEntries(
       input: SwiftOfflineFirmwareInputDescriptor,
       selectedWiFiSource: WiFiFirmwareSource,
-      cameraDaemons: [(name: String, url: URL)],
+      cameraDaemons: [SwiftISPDaemonArtifact],
       alsFiles: [(String, SwiftFirmwareFile)],
       neoRawLSCI: Data?,
-      allowAliases: Bool,
       into entries: inout [SwiftFallbackArchiveEntry]
     ) throws {
+      var budget = FallbackBudget()
+      var seenPaths = Set<String>()
+
+      func appendUnique(_ entry: SwiftFallbackArchiveEntry) throws {
+        if case .regularFile(let data, _) = entry.kind {
+          try budget.recordEntry(bytes: data.count)
+        } else {
+          try budget.recordEntry()
+        }
+        guard seenPaths.insert(entry.path).inserted else {
+          throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+            "duplicate fallback archive path: \(entry.path)"
+          )
+        }
+        entries.append(entry)
+      }
+
       if let fudDir = input.fudFirmwareDirectory {
         try appendDirectoryTree(
           from: fudDir,
           archivePrefix: "fud_firmware",
           skipTopLevel: [],
-          allowAliases: allowAliases,
-          into: &entries
+          append: appendUnique
         )
       }
 
+      let selectedAliases: [String: String]
       if selectedWiFiSource == .system, let systemWiFi = input.installedSystemWiFiDirectory {
         try appendDirectoryTree(
           from: input.recoveryFirmwareDirectory,
           archivePrefix: "firmware",
           skipTopLevel: ["wifi"],
-          allowAliases: allowAliases,
-          into: &entries
+          append: appendUnique
         )
         try appendDirectoryTree(
           from: systemWiFi,
           archivePrefix: "firmware/wifi",
           skipTopLevel: [],
-          allowAliases: allowAliases,
-          into: &entries
+          append: appendUnique
         )
+        selectedAliases = input.installedSystemWiFiAliases
       } else {
         try appendDirectoryTree(
           from: input.recoveryFirmwareDirectory,
           archivePrefix: "firmware",
           skipTopLevel: [],
-          allowAliases: allowAliases,
-          into: &entries
+          append: appendUnique
+        )
+        selectedAliases = input.recoveryWiFiAliases
+      }
+
+      for aliasPath in selectedAliases.keys.sorted() {
+        guard let target = selectedAliases[aliasPath] else { continue }
+        let cleanAlias: String
+        do {
+          cleanAlias = try SwiftArchivePathValidator.validateMemberPath(aliasPath)
+          try SwiftArchivePathValidator.validateConfinedSymlink(
+            memberPath: cleanAlias,
+            target: target
+          )
+        } catch {
+          throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+            "invalid fallback Wi-Fi alias \(aliasPath) -> \(target): \(error)"
+          )
+        }
+        let fullArchivePath = "firmware/wifi/\(cleanAlias)"
+        try appendUnique(SwiftFallbackArchiveEntry(path: fullArchivePath, symlinkTarget: target))
+      }
+
+      for daemon in cameraDaemons {
+        try appendUnique(
+          SwiftFallbackArchiveEntry(path: daemon.name, data: daemon.data, mode: daemon.mode)
         )
       }
 
-      for (daemonName, daemonURL) in cameraDaemons {
-        let data = try SwiftBoundedFileReader.readRegularFile(at: daemonURL, followSymlinks: false)
-        entries.append(SwiftFallbackArchiveEntry(path: daemonName, data: data))
-      }
-
+      try appendUnique(SwiftFallbackArchiveEntry(directoryPath: "apple", mode: 0o755))
       for (name, file) in alsFiles {
-        entries.append(SwiftFallbackArchiveEntry(path: name, data: file.data))
+        try appendUnique(SwiftFallbackArchiveEntry(path: name, data: file.data, mode: 0o644))
       }
 
-      // Preserve only allowlisted raw ALS HmCA* factory files (NEVER MSRk-* root keys!).
+      // Preserve ONLY allowlisted raw ALS HmCA* factory files (NEVER MSRk-* root keys!).
       if !input.isNeo, let factoryDir = input.factoryDataDirectory {
-        for (_, hmca) in SwiftALSFirmwareParser.collectRawHmCA(from: factoryDir) {
-          let fileName = (hmca.name as NSString).lastPathComponent
-          entries.append(
-            SwiftFallbackArchiveEntry(
-              path: "com.apple.factorydata/\(fileName)",
-              data: hmca.data
+        let hmcaFiles = SwiftALSFirmwareParser.collectRawHmCA(from: factoryDir, reader: fileReader)
+        if !hmcaFiles.isEmpty {
+          try appendUnique(SwiftFallbackArchiveEntry(directoryPath: "com.apple.factorydata"))
+          for (_, hmca) in hmcaFiles {
+            let fileName = (hmca.name as NSString).lastPathComponent
+            try appendUnique(
+              SwiftFallbackArchiveEntry(
+                path: "com.apple.factorydata/\(fileName)",
+                data: hmca.data,
+                mode: 0o644
+              )
             )
-          )
+          }
         }
       }
 
       if let neoRawLSCI {
-        entries.append(SwiftFallbackArchiveEntry(path: "j700-exbright-LSCI.bin", data: neoRawLSCI))
+        try appendUnique(
+          SwiftFallbackArchiveEntry(path: "j700-exbright-LSCI.bin", data: neoRawLSCI, mode: 0o644)
+        )
       }
     }
 
@@ -785,55 +915,93 @@
       from root: URL,
       archivePrefix: String,
       skipTopLevel: Set<String>,
-      allowAliases: Bool,
-      into entries: inout [SwiftFallbackArchiveEntry]
+      append: (SwiftFallbackArchiveEntry) throws -> Void
     ) throws {
-      let resolvedRoot = try SwiftBoundedFileReader.realpathURL(of: root)
-      func walk(_ directory: URL, relPrefix: String, isTopLevel: Bool) throws {
+      let rootFD: Int32
+      do {
+        rootFD = try SwiftBoundedFileReader.openConfinedDirectory(at: root)
+      } catch {
+        throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+          "cannot open fallback source \(root.path): \(error)"
+        )
+      }
+      defer { close(rootFD) }
+
+      try append(SwiftFallbackArchiveEntry(directoryPath: archivePrefix, mode: 0o755))
+
+      func walkFD(_ dirFD: Int32, dirLabel: String, relPrefix: String, depth: Int) throws {
+        guard depth <= Self.maxFallbackTraversalDepth else {
+          throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+            "fallback archive directory nesting exceeds limit (\(Self.maxFallbackTraversalDepth))"
+          )
+        }
         let children: [String]
         do {
-          children = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+          children = try SwiftBoundedFileReader.listDirectoryEntries(dirFD: dirFD, label: dirLabel)
         } catch {
           throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
-            "cannot list fallback source \(directory.path): \(error)"
+            "cannot list fallback source \(dirLabel): \(error)"
           )
         }
         for name in children {
-          if isTopLevel && skipTopLevel.contains(name) {
+          if depth == 0 && skipTopLevel.contains(name) {
             continue
           }
-          // Defense-in-depth: never archive device-private MSRk records into fallback tarballs.
-          if name.hasPrefix("MSRk-") {
-            continue
-          }
-          let child = directory.appendingPathComponent(name)
-          let memberPath = "\(relPrefix)/\(name)"
-          var lst = stat()
-          guard lstat(child.path, &lst) == 0 else { continue }
-          let fmt = lst.st_mode & S_IFMT
-          if fmt == S_IFDIR {
-            try walk(child, relPrefix: memberPath, isTopLevel: false)
-          } else if fmt == S_IFREG {
-            let data = try SwiftBoundedFileReader.readRegularFile(at: child, followSymlinks: false)
-            entries.append(SwiftFallbackArchiveEntry(path: memberPath, data: data))
-          } else if fmt == S_IFLNK && allowAliases {
-            // Preserve only confined relative symlink targets.
-            var linkBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
-            let count = readlink(child.path, &linkBuf, linkBuf.count - 1)
-            guard count > 0 else { continue }
-            linkBuf[count] = 0
-            let target = SwiftBoundedFileReader.decodeCStringBuffer(linkBuf, length: count)
-            try SwiftArchivePathValidator.validateConfinedSymlink(
-              memberPath: memberPath,
-              target: target
+          let childLabel = "\(dirLabel)/\(name)"
+          let archivePath = "\(relPrefix)/\(name)"
+          var st = stat()
+          guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+              "cannot stat fallback entry \(childLabel)"
             )
-            // Verify target does not escape resolvedRoot.
-            _ = try SwiftBoundedFileReader.resolveConfined(child, within: resolvedRoot)
-            entries.append(SwiftFallbackArchiveEntry(path: memberPath, symlinkTarget: target))
+          }
+          let fmt = st.st_mode & S_IFMT
+          if fmt == S_IFDIR {
+            try append(SwiftFallbackArchiveEntry(directoryPath: archivePath, mode: 0o755))
+            let subFD: Int32
+            do {
+              subFD = try SwiftBoundedFileReader.openConfinedSubdir(
+                dirFD: dirFD,
+                name: name,
+                label: childLabel
+              )
+            } catch {
+              throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+                "cannot open fallback directory \(childLabel): \(error)"
+              )
+            }
+            defer { close(subFD) }
+            try walkFD(subFD, dirLabel: childLabel, relPrefix: archivePath, depth: depth + 1)
+          } else if fmt == S_IFREG {
+            let data: Data
+            do {
+              data = try SwiftBoundedFileReader.readRegularFileAt(
+                dirFD: dirFD,
+                name: name,
+                logicalPath: childLabel,
+                reader: fileReader
+              )
+            } catch {
+              throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+                "cannot read fallback file \(childLabel): \(error)"
+              )
+            }
+            let normalizedMode: UInt32 = (st.st_mode & 0o111) != 0 ? 0o755 : 0o644
+            try append(
+              SwiftFallbackArchiveEntry(path: archivePath, data: data, mode: normalizedMode))
+          } else if fmt == S_IFLNK {
+            throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+              "symlink forbidden in fallback source tree: \(childLabel)"
+            )
+          } else {
+            throw NativeSwiftOfflineFirmwareError.archiveEmissionFailed(
+              "non-regular file forbidden in fallback source tree: \(childLabel)"
+            )
           }
         }
       }
-      try walk(resolvedRoot, relPrefix: archivePrefix, isTopLevel: true)
+
+      try walkFD(rootFD, dirLabel: root.path, relPrefix: archivePrefix, depth: 0)
     }
   }
 #endif

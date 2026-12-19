@@ -24,6 +24,53 @@
     case ioFailed(String)
   }
 
+  // MARK: - Injectable Confined File Reader (FD-Relative openat + O_NOFOLLOW)
+
+  /// Abstraction over regular file reads so callers and unit tests can audit every
+  /// opened path (e.g. proving zero `MSRk-*` opens at runtime).
+  public protocol SwiftFirmwareFileReading: Sendable {
+    func readRegularFile(at url: URL, maxBytes: Int, followSymlinks: Bool) throws -> Data
+    func readRegularFile(
+      inDirectoryFD dirFD: Int32,
+      name: String,
+      logicalPath: String,
+      maxBytes: Int
+    ) throws -> Data
+  }
+
+  /// Default descriptor-confined file reader using `O_NOFOLLOW` and `openat`.
+  public struct SwiftConfinedFileReader: SwiftFirmwareFileReading, Sendable {
+    public static let defaultMaxFileBytes = 64 * 1024 * 1024
+
+    public init() {}
+
+    public func readRegularFile(
+      at url: URL,
+      maxBytes: Int = SwiftConfinedFileReader.defaultMaxFileBytes,
+      followSymlinks: Bool = false
+    ) throws -> Data {
+      try SwiftBoundedFileReader.readRegularFileDirect(
+        at: url,
+        maxBytes: maxBytes,
+        followSymlinks: followSymlinks
+      )
+    }
+
+    public func readRegularFile(
+      inDirectoryFD dirFD: Int32,
+      name: String,
+      logicalPath: String,
+      maxBytes: Int = SwiftConfinedFileReader.defaultMaxFileBytes
+    ) throws -> Data {
+      try SwiftBoundedFileReader.readRegularFileAtDirect(
+        dirFD: dirFD,
+        name: name,
+        logicalPath: logicalPath,
+        maxBytes: maxBytes
+      )
+    }
+  }
+
   // MARK: - ASN.1 DER Decoder & Encoder (port of asahi_firmware/asn1.py + strict DER bounds)
 
   public enum ASN1TagClass: UInt8, Equatable, Hashable, Sendable {
@@ -152,7 +199,7 @@
           if octetsRead == 1 && strictDERLength && nextByte == 0x80 {
             throw SwiftFirmwareCoreError.invalidASN1("non-minimal high-tag-number DER tag")
           }
-          if octetsRead > 9 {
+          if tagNumber > (UInt64.max >> 7) || octetsRead > 9 {
             throw SwiftFirmwareCoreError.invalidASN1("DER tag number overflow")
           }
           tagNumber = (tagNumber << 7) | UInt64(nextByte & 0x7F)
@@ -328,13 +375,21 @@
       return text
     }
 
-    public static func decodeBoolean(in data: Data, element: ASN1Element) throws -> Bool {
+    public static func decodeBoolean(
+      in data: Data,
+      element: ASN1Element,
+      strictDER: Bool = true
+    ) throws -> Bool {
       guard element.tag.isUniversal(.boolean, constructed: false),
         element.contentLength == 1
       else {
         throw SwiftFirmwareCoreError.invalidASN1("invalid DER BOOLEAN")
       }
-      return data[data.startIndex + element.contentStart] != 0
+      let raw = data[data.startIndex + element.contentStart]
+      if strictDER && raw != 0x00 && raw != 0xFF {
+        throw SwiftFirmwareCoreError.invalidASN1("non-canonical DER BOOLEAN byte \(raw)")
+      }
+      return raw != 0
     }
 
     public static func decodeNull(in data: Data, element: ASN1Element) throws {
@@ -356,11 +411,20 @@
       guard unusedBits <= 7 else {
         throw SwiftFirmwareCoreError.invalidASN1("invalid DER BIT STRING unused bits")
       }
+      if element.contentLength == 1 {
+        guard unusedBits == 0 else {
+          throw SwiftFirmwareCoreError.invalidASN1("empty DER BIT STRING has non-zero unused bits")
+        }
+        return Data()
+      }
       if unusedBits == 0 {
         return data.subdata(in: (base + element.contentStart + 1)..<(base + element.end))
       }
       var remaining = Array(data[(base + element.contentStart + 1)..<(base + element.end)])
       let bitmask = UInt8((1 << unusedBits) - 1)
+      guard (remaining[remaining.count - 1] & bitmask) == 0 else {
+        throw SwiftFirmwareCoreError.invalidASN1("non-canonical DER BIT STRING trailing bits")
+      }
       var removedBits: UInt8 = 0
       for index in remaining.indices {
         let byte = remaining[index]
@@ -370,6 +434,7 @@
       return Data(remaining)
     }
 
+    /// Decodes a DER Object Identifier following X.690 §8.19 (handles arc 2 second component >= 40).
     public static func decodeObjectIdentifier(in data: Data, element: ASN1Element) throws -> String
     {
       guard element.tag.isUniversal(.objectIdentifier, constructed: false),
@@ -397,11 +462,21 @@
           inArc = false
         }
       }
-      guard !inArc, !arcs.isEmpty, arcs[0] <= 1599 else {
+      guard !inArc, !arcs.isEmpty else {
         throw SwiftFirmwareCoreError.invalidASN1("malformed DER OID")
       }
-      let first = arcs[0] / 40
-      let second = arcs[0] % 40
+      let first: UInt64
+      let second: UInt64
+      if arcs[0] < 40 {
+        first = 0
+        second = arcs[0]
+      } else if arcs[0] < 80 {
+        first = 1
+        second = arcs[0] - 40
+      } else {
+        first = 2
+        second = arcs[0] - 80
+      }
       return ([first, second] + arcs.dropFirst()).map(String.init).joined(separator: ".")
     }
 
@@ -499,7 +574,7 @@
     }
   }
 
-  // MARK: - Apple IMG4 / IM4P Unwrapper (Uncompressed, complzss LZSS, Darwin LZFSE)
+  // MARK: - Apple IMG4 / IM4P Unwrapper (Uncompressed, complzss LZSS, Streaming Darwin LZFSE)
 
   public enum IMG4PayloadExtractor {
     public static let defaultMaxOutputBytes = 256 * 1024 * 1024
@@ -522,13 +597,14 @@
     }
 
     /// Extracts raw payload bytes from either a standalone IM4P or an IMG4 container.
-    /// Supports uncompressed payloads, Apple `complzss` LZSS payloads, and Darwin LZFSE
-    /// (`bvx2`/`bvxn`/`bvx-`/`bvx1`) payloads both with explicit IM4P compression info
-    /// and standalone framed LZFSE streams.
+    /// Enforces `maxOutputBytes` across uncompressed, `complzss` LZSS, and streaming LZFSE paths.
     public static func extract(
       from data: Data,
       maxOutputBytes: Int = defaultMaxOutputBytes
     ) throws -> ExtractedPayload {
+      guard maxOutputBytes >= 0 else {
+        throw SwiftFirmwareCoreError.outputLimitExceeded(maxOutputBytes)
+      }
       let outer = try ASN1DERDecoder.decodeElement(in: data, at: 0)
       guard outer.tag.isUniversal(.sequence, constructed: true), outer.end == data.count else {
         throw SwiftFirmwareCoreError.invalidIMG4("outer envelope is not a complete DER SEQUENCE")
@@ -596,6 +672,9 @@
             )
             return ExtractedPayload(type: payloadType, description: description, data: decoded)
           }
+          guard payloadBytes.count <= maxOutputBytes else {
+            throw SwiftFirmwareCoreError.outputLimitExceeded(maxOutputBytes)
+          }
           guard payloadBytes.count == expectedSize else {
             throw SwiftFirmwareCoreError.invalidIMG4("uncompressed IM4P size mismatch")
           }
@@ -620,6 +699,9 @@
         return ExtractedPayload(type: payloadType, description: description, data: framedLZFSE)
       }
 
+      guard payloadBytes.count <= maxOutputBytes else {
+        throw SwiftFirmwareCoreError.outputLimitExceeded(maxOutputBytes)
+      }
       return ExtractedPayload(type: payloadType, description: description, data: payloadBytes)
     }
 
@@ -628,6 +710,8 @@
     }
 
     /// Exact port of Apple XNU `complzss` (0x180 header + Haruhiko Okumura 4096-byte ring LZSS).
+    /// Accepts Apple `prelinkVersion` 0 and 1, checks exact compressed extent consumption,
+    /// enforces `maxOutputBytes`, and verifies Adler-32.
     public static func decompressComplzss(
       _ rawData: Data,
       expectedSize: Int? = nil,
@@ -642,7 +726,7 @@
       let compressedSize = Int(readBigEndianUInt32(data, at: 16))
       let version = readBigEndianUInt32(data, at: 20)
 
-      guard version == 1 else {
+      guard version == 0 || version == 1 else {
         throw SwiftFirmwareCoreError.invalidLZSS("unsupported complzss version \(version)")
       }
       if let expectedSize, expectedSize != uncompressedSize {
@@ -656,7 +740,7 @@
       }
 
       var output = [UInt8]()
-      output.reserveCapacity(uncompressedSize)
+      output.reserveCapacity(min(uncompressedSize, 65536))
       var ring = [UInt8](repeating: 0x20, count: lzssRingSize + lzssMaxMatch - 1)
       var ringPos = lzssRingSize - lzssMaxMatch
       var src = complzssHeaderSize
@@ -699,6 +783,11 @@
         }
       }
 
+      guard src == srcEnd else {
+        throw SwiftFirmwareCoreError.invalidLZSS(
+          "complzss stream left \(srcEnd - src) unconsumed compressed bytes"
+        )
+      }
       guard output.count == uncompressedSize else {
         throw SwiftFirmwareCoreError.invalidLZSS(
           "complzss decoded \(output.count) bytes, expected \(uncompressedSize)"
@@ -712,8 +801,8 @@
       return result
     }
 
-    /// Deterministic Apple `complzss` encoder (emits literal + ring-buffer backreferences).
-    public static func compressComplzss(_ input: Data) -> Data {
+    /// Deterministic Apple `complzss` encoder emitting literal + non-overlapping ring backreferences.
+    public static func compressComplzss(_ input: Data, version: UInt32 = 1) -> Data {
       let bytes = Array(input)
       var ring = [UInt8](repeating: 0x20, count: lzssRingSize)
       var ringPos = lzssRingSize - lzssMaxMatch
@@ -736,16 +825,12 @@
             let searchWindow = min(256, lzssRingSize - 1)
             for distance in 1...searchWindow {
               let pos = (ringPos - distance) & (lzssRingSize - 1)
+              // Stop before overlapping ringPos to keep simple greedy search strictly non-overlapping.
+              let maxNonOverlap = min(maxCandidateLen, distance)
               var matched = 0
-              while matched < maxCandidateLen
+              while matched < maxNonOverlap
                 && ring[(pos + matched) & (lzssRingSize - 1)] == bytes[cursor + matched]
               {
-                // Avoid overlapping newly written bytes during simple greedy encode.
-                if ((pos + matched) & (lzssRingSize - 1))
-                  == ((ringPos + matched) & (lzssRingSize - 1))
-                {
-                  break
-                }
                 matched += 1
               }
               if matched > bestLen {
@@ -785,7 +870,7 @@
       writeBigEndianUInt32(adler32(input), to: &header, at: 8)
       writeBigEndianUInt32(UInt32(bytes.count), to: &header, at: 12)
       writeBigEndianUInt32(UInt32(compressed.count), to: &header, at: 16)
-      writeBigEndianUInt32(1, to: &header, at: 20)
+      writeBigEndianUInt32(version, to: &header, at: 20)
       header.append(contentsOf: compressed)
       return header
     }
@@ -800,9 +885,9 @@
       return (s2 << 16) | s1
     }
 
-    /// Decodes an LZFSE buffer (`bvx2`/`bvxn`/`bvx-`/`bvx1`..`bvx$`) via Darwin `Compression`.
-    /// Pre-validates every LZFSE block header before allocating the output buffer so untrusted
-    /// IM4P length claims cannot trigger large allocations on tiny/malformed payloads.
+    /// Decodes an LZFSE buffer (`bvx2`/`bvxn`/`bvx-`/`bvx1`..`bvx$`) via streaming Darwin `Compression`.
+    /// Validates block headers first and streams in bounded 64 KiB chunks so untrusted inputs
+    /// cannot trigger unchecked single-shot allocations.
     public static func decompressLZFSE(
       _ rawData: Data,
       expectedSize: Int,
@@ -827,34 +912,73 @@
           "LZFSE stream declares \(declaredSize) bytes, expected \(expectedSize)"
         )
       }
-      var output = Data(count: expectedSize + 1)
-      let capacity = output.count
-      let decodedCount: Int = output.withUnsafeMutableBytes { outBuf in
-        data.withUnsafeBytes { inBuf in
-          guard let outBase = outBuf.bindMemory(to: UInt8.self).baseAddress,
-            let inBase = inBuf.bindMemory(to: UInt8.self).baseAddress
-          else {
-            return 0
-          }
-          return compression_decode_buffer(
-            outBase,
-            capacity,
-            inBase,
-            data.count,
-            nil,
-            COMPRESSION_LZFSE
-          )
-        }
+
+      let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+      defer { streamPtr.deallocate() }
+      memset(streamPtr, 0, MemoryLayout<compression_stream>.size)
+
+      guard
+        compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE)
+          == COMPRESSION_STATUS_OK
+      else {
+        throw SwiftFirmwareCoreError.invalidLZFSE("compression_stream_init failed")
       }
-      guard decodedCount == expectedSize else {
+      defer { compression_stream_destroy(streamPtr) }
+
+      let chunkSize = 65536
+      var chunk = [UInt8](repeating: 0, count: chunkSize)
+      var output = Data()
+      output.reserveCapacity(min(expectedSize, chunkSize))
+
+      var finalStatus: compression_status = COMPRESSION_STATUS_OK
+      var overflow = false
+      var remainingInput = 0
+
+      data.withUnsafeBytes { rawIn in
+        guard let inBase = rawIn.bindMemory(to: UInt8.self).baseAddress else {
+          finalStatus = COMPRESSION_STATUS_ERROR
+          return
+        }
+        streamPtr.pointee.src_ptr = inBase
+        streamPtr.pointee.src_size = data.count
+
+        repeat {
+          let produced: Int = chunk.withUnsafeMutableBufferPointer { outBuf in
+            streamPtr.pointee.dst_ptr = outBuf.baseAddress!
+            streamPtr.pointee.dst_size = chunkSize
+            finalStatus = compression_stream_process(
+              streamPtr,
+              Int32(COMPRESSION_STREAM_FINALIZE.rawValue)
+            )
+            return chunkSize - streamPtr.pointee.dst_size
+          }
+          if produced > 0 {
+            if output.count + produced > expectedSize || output.count + produced > maxOutputBytes {
+              overflow = true
+              return
+            }
+            output.append(contentsOf: chunk[0..<produced])
+          }
+        } while finalStatus == COMPRESSION_STATUS_OK
+
+        remainingInput = streamPtr.pointee.src_size
+      }
+
+      if overflow {
+        throw SwiftFirmwareCoreError.outputLimitExceeded(expectedSize)
+      }
+      guard finalStatus == COMPRESSION_STATUS_END, remainingInput == 0 else {
+        throw SwiftFirmwareCoreError.invalidLZFSE("LZFSE streaming decode did not reach clean EOF")
+      }
+      guard output.count == expectedSize else {
         throw SwiftFirmwareCoreError.invalidLZFSE(
-          "LZFSE decoded \(decodedCount) bytes, expected \(expectedSize)"
+          "LZFSE decoded \(output.count) bytes, expected \(expectedSize)"
         )
       }
-      return output.prefix(expectedSize)
+      return output
     }
 
-    /// Encodes bytes as an LZFSE stream via Darwin `Compression` (used by tests and round-trips).
+    /// Encodes bytes as an LZFSE stream via Darwin `Compression`.
     public static func compressLZFSE(_ data: Data) throws -> Data {
       if data.isEmpty {
         return Data("bvx$".utf8)
@@ -890,6 +1014,9 @@
     ) throws -> Int {
       var offset = 0
       var totalRaw = 0
+      var expansionWork = 0
+      let maxExpansionWork = max(512 * 1024 * 1024, maxOutputBytes * 4)
+
       while offset + 4 <= data.count {
         let magic = data.subdata(in: offset..<(offset + 4))
         if magic == Data("bvx$".utf8) {
@@ -908,6 +1035,7 @@
         totalRaw += rawBytes
         let headerSize: Int
         let payloadSize: Int
+        var matches = 0
         if magic == Data("bvx-".utf8) {
           headerSize = 8
           payloadSize = rawBytes
@@ -922,6 +1050,7 @@
             throw SwiftFirmwareCoreError.invalidLZFSE("truncated bvx1 header")
           }
           headerSize = 772
+          matches = Int(readLittleEndianUInt32(data, at: offset + 16))
           let litSize = Int(readLittleEndianUInt32(data, at: offset + 20))
           let lmdSize = Int(readLittleEndianUInt32(data, at: offset + 24))
           payloadSize = litSize + lmdSize
@@ -936,14 +1065,18 @@
             throw SwiftFirmwareCoreError.invalidLZFSE("invalid bvx2 header length")
           }
           headerSize = headerLen
+          matches = Int((v0 >> 40) & 0xFFFFF)
           payloadSize = Int((v0 >> 20) & 0xFFFFF) + Int((v1 >> 40) & 0xFFFFF)
         } else {
           throw SwiftFirmwareCoreError.invalidLZFSE("unsupported LZFSE block magic")
         }
-        guard headerSize <= data.count - offset,
+        expansionWork += rawBytes + matches * (315 + 2359)
+        guard expansionWork <= maxExpansionWork,
+          headerSize <= data.count - offset,
           payloadSize <= data.count - offset - headerSize
         else {
-          throw SwiftFirmwareCoreError.invalidLZFSE("LZFSE block exceeds buffer")
+          throw SwiftFirmwareCoreError.invalidLZFSE(
+            "LZFSE block bounds or expansion budget exceeded")
         }
         offset += headerSize + payloadSize
       }
@@ -1108,7 +1241,9 @@
           paxRecords.append(Self.makePAXRecord(key: "size", value: String(size)))
         }
         let paxHeaderName = Self.truncateASCII(
-          "PaxHeaders/" + String(path.prefix(80)), maxBytes: 100)
+          "PaxHeaders/" + String(path.prefix(80)),
+          maxBytes: 100
+        )
         let paxHeader = Self.makeUSTARHeader(
           name: paxHeaderName,
           mode: 0o644,
@@ -1185,7 +1320,6 @@
       }
       writeBytes(Array("ustar\0".utf8), into: &header, offset: 257)
       writeBytes(Array("00".utf8), into: &header, offset: 263)
-      // uname (265..296) and gname (297..328) left NUL-filled
       writeOctal(0, width: 8, into: &header, offset: 329)  // devmajor
       writeOctal(0, width: 8, into: &header, offset: 337)  // devminor
 
@@ -1307,6 +1441,9 @@
           buffer.replaceSubrange(patchOffset..<(patchOffset + 8), with: hexNlink)
         }
       } else {
+        guard nextInode < UInt32.max else {
+          throw SwiftFirmwareCoreError.outputLimitExceeded(Int(UInt32.max))
+        }
         inode = nextInode
         nextInode += 1
         nlink[inode] = 1
@@ -1356,12 +1493,14 @@
     }
   }
 
-  // MARK: - Deterministic GZIP Codec (zlib)
+  // MARK: - Deterministic GZIP Codec (zlib, lifetime-safe gz_header + chunked >4 GiB avail_in)
 
   public enum SwiftDeterministicGzip {
     public static let defaultMaxDecompressedBytes = 256 * 1024 * 1024
+    private static let maxZlibInputChunk = 1 << 30  // 1 GiB (< UInt32.max)
 
     /// Deterministic RFC 1952 gzip compression (mtime=0, OS=Unix, no filename/comment).
+    /// Keeps `gz_header` alive across `deflate()` via explicit `withUnsafeMutablePointer`.
     public static func compress(_ data: Data, level: Int32 = Z_DEFAULT_COMPRESSION) throws -> Data {
       var stream = z_stream()
       let initStatus = deflateInit2_(
@@ -1382,37 +1521,74 @@
       var header = gz_header()
       header.time = 0
       header.os = 3  // Unix
-      let headerStatus = deflateSetHeader(&stream, &header)
-      guard headerStatus == Z_OK else {
-        throw SwiftFirmwareCoreError.gzipFailed("deflateSetHeader failed (\(headerStatus))")
-      }
 
       let chunkSize = 65536
       var output = Data()
       var chunk = [UInt8](repeating: 0, count: chunkSize)
 
-      let status: Int32 = data.withUnsafeBytes { rawInput in
-        let inputBase = rawInput.bindMemory(to: Bytef.self).baseAddress
-        stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inputBase)
-        stream.avail_in = uInt(data.count)
+      let finalStatus: Int32 = try withUnsafeMutablePointer(to: &header) { headerPtr in
+        let headerStatus = deflateSetHeader(&stream, headerPtr)
+        guard headerStatus == Z_OK else {
+          throw SwiftFirmwareCoreError.gzipFailed("deflateSetHeader failed (\(headerStatus))")
+        }
 
-        var ret: Int32 = Z_OK
-        repeat {
-          let produced: Int = chunk.withUnsafeMutableBufferPointer { outBuf in
-            stream.next_out = outBuf.baseAddress
-            stream.avail_out = uInt(chunkSize)
-            ret = deflate(&stream, Z_FINISH)
-            return chunkSize - Int(stream.avail_out)
+        return data.withUnsafeBytes { rawInput in
+          let inputBase = rawInput.bindMemory(to: Bytef.self).baseAddress
+          var consumed = 0
+          let totalInput = data.count
+
+          while consumed < totalInput {
+            let take = min(maxZlibInputChunk, totalInput - consumed)
+            let isLastSlice = (consumed + take) == totalInput
+            let flushMode: Int32 = isLastSlice ? Z_FINISH : Z_NO_FLUSH
+            stream.next_in = UnsafeMutablePointer<Bytef>(
+              mutating: inputBase?.advanced(by: consumed))
+            stream.avail_in = uInt(take)
+
+            var ret: Int32 = Z_OK
+            repeat {
+              let produced: Int = chunk.withUnsafeMutableBufferPointer { outBuf in
+                stream.next_out = outBuf.baseAddress
+                stream.avail_out = uInt(chunkSize)
+                ret = deflate(&stream, flushMode)
+                return chunkSize - Int(stream.avail_out)
+              }
+              if produced > 0 {
+                output.append(contentsOf: chunk[0..<produced])
+              }
+            } while ret == Z_OK && (isLastSlice || stream.avail_in > 0 || stream.avail_out == 0)
+
+            consumed += take
+            if isLastSlice {
+              return ret
+            }
+            if ret != Z_OK {
+              return ret
+            }
           }
-          if produced > 0 {
-            output.append(contentsOf: chunk[0..<produced])
-          }
-        } while ret == Z_OK
-        return ret
+
+          // Empty input path: flush gzip header + empty stream + trailer.
+          stream.next_in = nil
+          stream.avail_in = 0
+          var ret: Int32 = Z_OK
+          repeat {
+            let produced: Int = chunk.withUnsafeMutableBufferPointer { outBuf in
+              stream.next_out = outBuf.baseAddress
+              stream.avail_out = uInt(chunkSize)
+              ret = deflate(&stream, Z_FINISH)
+              return chunkSize - Int(stream.avail_out)
+            }
+            if produced > 0 {
+              output.append(contentsOf: chunk[0..<produced])
+            }
+          } while ret == Z_OK
+          return ret
+        }
       }
 
-      guard status == Z_STREAM_END else {
-        throw SwiftFirmwareCoreError.gzipFailed("deflate did not reach Z_STREAM_END (\(status))")
+      guard finalStatus == Z_STREAM_END else {
+        throw SwiftFirmwareCoreError.gzipFailed(
+          "deflate did not reach Z_STREAM_END (\(finalStatus))")
       }
       return output
     }
@@ -1443,25 +1619,32 @@
       var overflow = false
       let status: Int32 = data.withUnsafeBytes { rawInput in
         let inputBase = rawInput.bindMemory(to: Bytef.self).baseAddress
-        stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inputBase)
-        stream.avail_in = uInt(data.count)
-
+        var consumed = 0
         var ret: Int32 = Z_OK
-        repeat {
-          let produced: Int = chunk.withUnsafeMutableBufferPointer { outBuf in
-            stream.next_out = outBuf.baseAddress
-            stream.avail_out = uInt(chunkSize)
-            ret = inflate(&stream, Z_NO_FLUSH)
-            return chunkSize - Int(stream.avail_out)
-          }
-          if produced > 0 {
-            if output.count + produced > maxOutputBytes {
-              overflow = true
-              return Z_BUF_ERROR
+        while consumed < data.count {
+          let take = min(maxZlibInputChunk, data.count - consumed)
+          stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inputBase?.advanced(by: consumed))
+          stream.avail_in = uInt(take)
+          repeat {
+            let produced: Int = chunk.withUnsafeMutableBufferPointer { outBuf in
+              stream.next_out = outBuf.baseAddress
+              stream.avail_out = uInt(chunkSize)
+              ret = inflate(&stream, Z_NO_FLUSH)
+              return chunkSize - Int(stream.avail_out)
             }
-            output.append(contentsOf: chunk[0..<produced])
+            if produced > 0 {
+              if output.count + produced > maxOutputBytes {
+                overflow = true
+                return Z_BUF_ERROR
+              }
+              output.append(contentsOf: chunk[0..<produced])
+            }
+          } while ret == Z_OK && (stream.avail_in > 0 || stream.avail_out == 0)
+          consumed += take
+          if ret != Z_OK {
+            break
           }
-        } while ret == Z_OK
+        }
         return ret
       }
 
@@ -1478,8 +1661,12 @@
   // MARK: - Archive Path Safety Validator
 
   public enum SwiftArchivePathValidator {
+    public static let maxPathBytes = 1024
+    public static let maxComponentBytes = 255
+
     public static func validateMemberPath(_ raw: String) throws -> String {
       guard !raw.isEmpty,
+        raw.utf8.count <= maxPathBytes,
         !raw.contains("\0"),
         !raw.contains("\\"),
         !raw.hasPrefix("/")
@@ -1491,15 +1678,30 @@
         throw SwiftFirmwareCoreError.invalidArchivePath(raw)
       }
       for part in parts {
-        if part.isEmpty || part == "." || part == ".." {
+        if part.isEmpty || part == "." || part == ".." || part.utf8.count > maxComponentBytes {
           throw SwiftFirmwareCoreError.invalidArchivePath(raw)
         }
       }
       return raw
     }
 
+    /// Strict validator for `vendorfw` manifest paths: rejects ASCII whitespace and control
+    /// characters so space- and newline-delimited `manifest.txt` lines stay unambiguous.
+    public static func validateVendorFirmwarePath(_ raw: String) throws -> String {
+      let clean = try validateMemberPath(raw)
+      for byte in clean.utf8 {
+        if byte <= 0x20 || byte >= 0x7F {
+          throw SwiftFirmwareCoreError.invalidArchivePath(
+            "vendorfw path contains whitespace or non-printable ASCII: \(raw)"
+          )
+        }
+      }
+      return clean
+    }
+
     public static func validateConfinedSymlink(memberPath: String, target: String) throws {
       guard !target.isEmpty,
+        target.utf8.count <= maxPathBytes,
         !target.contains("\0"),
         !target.contains("\\"),
         !target.hasPrefix("/")
@@ -1529,6 +1731,7 @@
   // MARK: - 5-Artifact Firmware Archive Builder (port of asahi_firmware/core.py:FWPackage)
 
   public enum SwiftFallbackArchiveEntryKind: Equatable, Sendable {
+    case directory(mode: UInt32)
     case regularFile(Data, mode: UInt32)
     case symlink(target: String)
   }
@@ -1536,6 +1739,11 @@
   public struct SwiftFallbackArchiveEntry: Equatable, Sendable {
     public let path: String
     public let kind: SwiftFallbackArchiveEntryKind
+
+    public init(directoryPath: String, mode: UInt32 = 0o755) {
+      self.path = directoryPath
+      self.kind = .directory(mode: mode)
+    }
 
     public init(path: String, data: Data, mode: UInt32 = 0o644) {
       self.path = path
@@ -1583,9 +1791,11 @@
   /// 2. `vendorfw/firmware.cpio` (newc `070701` with patched `(ino, nlink)` + `vendorfw/.vendorfw.manifest` + `TRAILER!!!`)
   /// 3. `vendorfw/manifest.txt` (`FILE`/`LINK` lines)
   /// 4. Optional `vendorfw/u-boot/asmedia/asm2214a-apple.bin`
-  /// 5. `asahi/all_firmware.tar.gz` (deterministic gzipped fallback tar)
+  /// 5. `asahi/all_firmware.tar.gz` (deterministic gzipped fallback tar preserving dirs & modes)
   public struct SwiftFirmwareArchiveBuilder: Sendable {
     public static let ubootFiles: Set<String> = ["asmedia/asm2214a-apple.bin"]
+    public static let defaultMaxFallbackBytes = 512 * 1024 * 1024
+    public static let defaultMaxFallbackEntries = 100_000
 
     private var tarWriter = SwiftTarArchiveWriter()
     private var cpioWriter = SwiftCPIOWriter()
@@ -1601,7 +1811,7 @@
     }
 
     public mutating func addFile(name: String, file: SwiftFirmwareFile) throws {
-      let cleanName = try SwiftArchivePathValidator.validateMemberPath(name)
+      let cleanName = try SwiftArchivePathValidator.validateVendorFirmwarePath(name)
       guard !seenNames.contains(cleanName) else {
         throw SwiftFirmwareCoreError.duplicateArchiveEntry(cleanName)
       }
@@ -1662,23 +1872,62 @@
     }
 
     public static func buildFallbackArchive(
-      entries: [SwiftFallbackArchiveEntry]
+      entries: [SwiftFallbackArchiveEntry],
+      maxTotalBytes: Int = defaultMaxFallbackBytes,
+      maxEntries: Int = defaultMaxFallbackEntries
     ) throws -> Data {
       guard !entries.isEmpty else {
         throw SwiftFirmwareCoreError.emptyArchive("all_firmware.tar.gz has no entries")
       }
+      guard entries.count <= maxEntries else {
+        throw SwiftFirmwareCoreError.outputLimitExceeded(maxEntries)
+      }
       var seen = Set<String>()
+      var emittedDirs = Set<String>()
       var writer = SwiftTarArchiveWriter()
       var regularCount = 0
-      for entry in entries.sorted(by: { $0.path < $1.path }) {
+      var totalBytes = 0
+
+      // Sort deterministically; emit directory entries before children.
+      let sortedEntries = entries.sorted { lhs, rhs in
+        if lhs.path != rhs.path {
+          return lhs.path < rhs.path
+        }
+        let lhsDir = if case .directory = lhs.kind { true } else { false }
+        let rhsDir = if case .directory = rhs.kind { true } else { false }
+        return lhsDir && !rhsDir
+      }
+
+      for entry in sortedEntries {
         let cleanPath = try SwiftArchivePathValidator.validateMemberPath(entry.path)
         guard !seen.contains(cleanPath) else {
           throw SwiftFirmwareCoreError.duplicateArchiveEntry(cleanPath)
         }
         seen.insert(cleanPath)
+
+        // Ensure parent directory entries exist in deterministic order.
+        let components = cleanPath.split(separator: "/").dropLast()
+        var prefix = ""
+        for comp in components {
+          prefix = prefix.isEmpty ? String(comp) : "\(prefix)/\(comp)"
+          if !emittedDirs.contains(prefix) && !seen.contains(prefix) {
+            emittedDirs.insert(prefix)
+            try writer.addDirectory(path: prefix, mode: 0o755)
+          }
+        }
+
         switch entry.kind {
+        case .directory(let mode):
+          if !emittedDirs.contains(cleanPath) {
+            emittedDirs.insert(cleanPath)
+            try writer.addDirectory(path: cleanPath, mode: mode & 0o777)
+          }
         case .regularFile(let data, let mode):
-          try writer.addRegularFile(path: cleanPath, data: data, mode: mode)
+          guard data.count <= maxTotalBytes - totalBytes else {
+            throw SwiftFirmwareCoreError.outputLimitExceeded(maxTotalBytes)
+          }
+          totalBytes += data.count
+          try writer.addRegularFile(path: cleanPath, data: data, mode: mode & 0o777)
           regularCount += 1
         case .symlink(let target):
           try writer.addSymlink(path: cleanPath, target: target)
@@ -1690,8 +1939,12 @@
       return try SwiftDeterministicGzip.compress(writer.finalize())
     }
 
-    /// Writes the exact 5-artifact contract into `outputDirectory` (creating it `0700`,
-    /// rejecting any symlinks along destination slots).
+    /// Transactionally writes the exact 5-artifact contract into `outputDirectory` (`0700`),
+    /// using FD-confined `mkdirat`/`openat` + `O_NOFOLLOW` + `fsync`.
+    ///
+    /// Fails closed if `outputDirectory` is a symlink or already contains stale entries
+    /// (preventing stale `vendorfw/u-boot/asmedia/asm2214a-apple.bin` or mixed artifacts).
+    /// Cleans up its private staging tree on any error.
     public func writeOutputContract(
       to outputDirectory: URL,
       fallbackEntries: [SwiftFallbackArchiveEntry]
@@ -1699,46 +1952,172 @@
       let vendorArtifacts = try buildVendorArtifacts()
       let fallbackTarGz = try Self.buildFallbackArchive(entries: fallbackEntries)
 
-      let fm = FileManager.default
-      try Self.ensurePrivateDirectory(outputDirectory, fileManager: fm)
+      let parentURL = outputDirectory.deletingLastPathComponent()
+      let targetName = outputDirectory.lastPathComponent
+      guard !targetName.isEmpty, targetName != ".", targetName != ".." else {
+        throw SwiftFirmwareCoreError.ioFailed(
+          "invalid output directory name: \(outputDirectory.path)")
+      }
 
-      let vendorfwDir = outputDirectory.appendingPathComponent("vendorfw", isDirectory: true)
-      let asahiDir = outputDirectory.appendingPathComponent("asahi", isDirectory: true)
-      try Self.ensurePrivateDirectory(vendorfwDir, fileManager: fm)
-      try Self.ensurePrivateDirectory(asahiDir, fileManager: fm)
+      // Open parent directory without trailing symlink follow; create intermediate parents if absent.
+      if !FileManager.default.fileExists(atPath: parentURL.path) {
+        do {
+          try FileManager.default.createDirectory(
+            at: parentURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+          )
+        } catch {
+          throw SwiftFirmwareCoreError.ioFailed(
+            "failed to create parent directory \(parentURL.path): \(error)"
+          )
+        }
+      }
 
-      let tarSummary = try Self.writePrivateFile(
+      let parentFD = open(parentURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      guard parentFD >= 0 else {
+        throw SwiftFirmwareCoreError.ioFailed(
+          "cannot open output parent \(parentURL.path) (errno \(errno))"
+        )
+      }
+      defer { close(parentFD) }
+
+      // Determine whether outputDirectory already exists.
+      var existingStat = stat()
+      let targetExists = fstatat(parentFD, targetName, &existingStat, AT_SYMLINK_NOFOLLOW) == 0
+      if targetExists {
+        guard (existingStat.st_mode & S_IFMT) == S_IFDIR else {
+          throw SwiftFirmwareCoreError.ioFailed(
+            "output directory slot is not a real directory: \(outputDirectory.path)"
+          )
+        }
+        // Fail closed on non-empty outputDirectory to prevent stale/mixed artifacts!
+        let existingFD = openat(
+          parentFD, targetName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard existingFD >= 0 else {
+          throw SwiftFirmwareCoreError.ioFailed(
+            "cannot open existing output directory \(outputDirectory.path) (errno \(errno))"
+          )
+        }
+        let isEmpty = try Self.directoryIsEmpty(dirFD: existingFD)
+        close(existingFD)
+        guard isEmpty else {
+          throw SwiftFirmwareCoreError.ioFailed(
+            "output directory is not empty (refusing to mix with stale artifacts): \(outputDirectory.path)"
+          )
+        }
+      }
+
+      // Stage all artifacts inside a private 0700 sibling directory first.
+      let stagingName = ".\(targetName).staging-\(UUID().uuidString)"
+      guard mkdirat(parentFD, stagingName, 0o700) == 0 else {
+        throw SwiftFirmwareCoreError.ioFailed(
+          "failed to create staging directory \(stagingName) (errno \(errno))"
+        )
+      }
+      var stagingCommitted = false
+      defer {
+        if !stagingCommitted {
+          Self.removeTreeAt(parentFD: parentFD, name: stagingName)
+        }
+      }
+
+      let stagingFD = openat(
+        parentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard stagingFD >= 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("failed to open staging directory (errno \(errno))")
+      }
+      defer { close(stagingFD) }
+      guard fchmod(stagingFD, 0o700) == 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("failed to chmod 0700 staging directory")
+      }
+
+      let vendorFD = try Self.createAndOpenSubdir(parentFD: stagingFD, name: "vendorfw")
+      defer { close(vendorFD) }
+      let asahiFD = try Self.createAndOpenSubdir(parentFD: stagingFD, name: "asahi")
+      defer { close(asahiFD) }
+
+      let tarSummary = try Self.writePrivateFileAt(
         vendorArtifacts.firmwareTar,
-        to: vendorfwDir.appendingPathComponent("firmware.tar"),
+        dirFD: vendorFD,
+        name: "firmware.tar",
         relativePath: "vendorfw/firmware.tar"
       )
-      let cpioSummary = try Self.writePrivateFile(
+      let cpioSummary = try Self.writePrivateFileAt(
         vendorArtifacts.firmwareCpio,
-        to: vendorfwDir.appendingPathComponent("firmware.cpio"),
+        dirFD: vendorFD,
+        name: "firmware.cpio",
         relativePath: "vendorfw/firmware.cpio"
       )
-      let manifestSummary = try Self.writePrivateFile(
+      let manifestSummary = try Self.writePrivateFileAt(
         vendorArtifacts.manifestText,
-        to: vendorfwDir.appendingPathComponent("manifest.txt"),
+        dirFD: vendorFD,
+        name: "manifest.txt",
         relativePath: "vendorfw/manifest.txt"
       )
-      let fallbackSummary = try Self.writePrivateFile(
+      let fallbackSummary = try Self.writePrivateFileAt(
         fallbackTarGz,
-        to: asahiDir.appendingPathComponent("all_firmware.tar.gz"),
+        dirFD: asahiFD,
+        name: "all_firmware.tar.gz",
         relativePath: "asahi/all_firmware.tar.gz"
       )
 
       var asmediaSummary: SwiftFirmwareArtifactSummary?
       if let asmediaBytes = vendorArtifacts.ubootFiles["asmedia/asm2214a-apple.bin"] {
-        let ubootDir = vendorfwDir.appendingPathComponent("u-boot", isDirectory: true)
-        let asmediaDir = ubootDir.appendingPathComponent("asmedia", isDirectory: true)
-        try Self.ensurePrivateDirectory(ubootDir, fileManager: fm)
-        try Self.ensurePrivateDirectory(asmediaDir, fileManager: fm)
-        asmediaSummary = try Self.writePrivateFile(
+        let ubootFD = try Self.createAndOpenSubdir(parentFD: vendorFD, name: "u-boot")
+        defer { close(ubootFD) }
+        let asmediaFD = try Self.createAndOpenSubdir(parentFD: ubootFD, name: "asmedia")
+        defer { close(asmediaFD) }
+        asmediaSummary = try Self.writePrivateFileAt(
           asmediaBytes,
-          to: asmediaDir.appendingPathComponent("asm2214a-apple.bin"),
+          dirFD: asmediaFD,
+          name: "asm2214a-apple.bin",
           relativePath: "vendorfw/u-boot/asmedia/asm2214a-apple.bin"
         )
+        _ = fsync(asmediaFD)
+        _ = fsync(ubootFD)
+      }
+      _ = fsync(vendorFD)
+      _ = fsync(asahiFD)
+      _ = fsync(stagingFD)
+
+      // Publish transactionally!
+      if !targetExists {
+        guard renameat(parentFD, stagingName, parentFD, targetName) == 0 else {
+          throw SwiftFirmwareCoreError.ioFailed(
+            "failed to publish output directory \(targetName) (errno \(errno))"
+          )
+        }
+        stagingCommitted = true
+        _ = fsync(parentFD)
+      } else {
+        let targetFD = openat(
+          parentFD, targetName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard targetFD >= 0 else {
+          throw SwiftFirmwareCoreError.ioFailed(
+            "failed to reopen existing output directory \(targetName) (errno \(errno))"
+          )
+        }
+        defer { close(targetFD) }
+        guard fchmod(targetFD, 0o700) == 0 else {
+          throw SwiftFirmwareCoreError.ioFailed("failed to chmod 0700 output directory")
+        }
+        guard renameat(stagingFD, "vendorfw", targetFD, "vendorfw") == 0 else {
+          throw SwiftFirmwareCoreError.ioFailed(
+            "failed to publish vendorfw into output directory (errno \(errno))"
+          )
+        }
+        if renameat(stagingFD, "asahi", targetFD, "asahi") != 0 {
+          let err = errno
+          Self.removeTreeAt(parentFD: targetFD, name: "vendorfw")
+          throw SwiftFirmwareCoreError.ioFailed(
+            "failed to publish asahi into output directory (errno \(err))"
+          )
+        }
+        _ = fsync(targetFD)
+        _ = fsync(parentFD)
+        Self.removeTreeAt(parentFD: parentFD, name: stagingName)
+        stagingCommitted = true
       }
 
       return SwiftFirmwareOutputArtifacts(
@@ -1752,53 +2131,30 @@
       )
     }
 
-    private static func ensurePrivateDirectory(
-      _ directory: URL,
-      fileManager: FileManager
-    ) throws {
-      let path = directory.path
-      var st = stat()
-      if lstat(path, &st) == 0 {
-        guard (st.st_mode & S_IFMT) == S_IFDIR else {
-          throw SwiftFirmwareCoreError.ioFailed("output directory slot is not a directory: \(path)")
-        }
-        guard chmod(path, 0o700) == 0 else {
-          throw SwiftFirmwareCoreError.ioFailed("failed to chmod 0700 \(path)")
-        }
-        return
+    private static func createAndOpenSubdir(parentFD: Int32, name: String) throws -> Int32 {
+      guard mkdirat(parentFD, name, 0o700) == 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("mkdirat \(name) failed (errno \(errno))")
       }
-      do {
-        try fileManager.createDirectory(
-          at: directory,
-          withIntermediateDirectories: true,
-          attributes: [.posixPermissions: 0o700]
-        )
-      } catch {
-        throw SwiftFirmwareCoreError.ioFailed("failed to create directory \(path): \(error)")
+      let fd = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard fd >= 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("openat \(name) failed (errno \(errno))")
       }
-      guard chmod(path, 0o700) == 0 else {
-        throw SwiftFirmwareCoreError.ioFailed("failed to set 0700 on \(path)")
+      guard fchmod(fd, 0o700) == 0 else {
+        close(fd)
+        throw SwiftFirmwareCoreError.ioFailed("fchmod 0700 \(name) failed")
       }
+      return fd
     }
 
-    private static func writePrivateFile(
+    private static func writePrivateFileAt(
       _ data: Data,
-      to url: URL,
+      dirFD: Int32,
+      name: String,
       relativePath: String
     ) throws -> SwiftFirmwareArtifactSummary {
-      let path = url.path
-      var st = stat()
-      if lstat(path, &st) == 0 {
-        guard (st.st_mode & S_IFMT) == S_IFREG else {
-          throw SwiftFirmwareCoreError.ioFailed("destination slot is not a regular file: \(path)")
-        }
-        if unlink(path) != 0 {
-          throw SwiftFirmwareCoreError.ioFailed("failed to unlink existing file \(path)")
-        }
-      }
-      let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      let fd = openat(dirFD, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
       guard fd >= 0 else {
-        throw SwiftFirmwareCoreError.ioFailed("failed to create \(path) (errno \(errno))")
+        throw SwiftFirmwareCoreError.ioFailed("openat \(relativePath) failed (errno \(errno))")
       }
       defer { close(fd) }
 
@@ -1808,13 +2164,16 @@
         while written < rawBuffer.count {
           let step = Darwin.write(fd, base.advanced(by: written), rawBuffer.count - written)
           if step < 0 {
-            if errno == EINTR {
-              continue
-            }
-            throw SwiftFirmwareCoreError.ioFailed("write failed for \(path) (errno \(errno))")
+            if errno == EINTR { continue }
+            throw SwiftFirmwareCoreError.ioFailed(
+              "write failed for \(relativePath) (errno \(errno))"
+            )
           }
           written += step
         }
+      }
+      guard fsync(fd) == 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("fsync failed for \(relativePath) (errno \(errno))")
       }
       let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
       return SwiftFirmwareArtifactSummary(
@@ -1823,9 +2182,57 @@
         sha256: digest
       )
     }
+
+    private static func directoryIsEmpty(dirFD: Int32) throws -> Bool {
+      let dupFD = dup(dirFD)
+      guard dupFD >= 0, let dir = fdopendir(dupFD) else {
+        if dupFD >= 0 { close(dupFD) }
+        throw SwiftFirmwareCoreError.ioFailed("fdopendir failed (errno \(errno))")
+      }
+      defer { closedir(dir) }
+      while true {
+        errno = 0
+        guard let entry = readdir(dir) else {
+          if errno != 0 {
+            throw SwiftFirmwareCoreError.ioFailed("readdir failed (errno \(errno))")
+          }
+          return true
+        }
+        let name = SwiftBoundedFileReader.decodeDirentName(entry.pointee)
+        if name != "." && name != ".." {
+          return false
+        }
+      }
+    }
+
+    private static func removeTreeAt(parentFD: Int32, name: String) {
+      var st = stat()
+      guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return }
+      if (st.st_mode & S_IFMT) != S_IFDIR {
+        _ = unlinkat(parentFD, name, 0)
+        return
+      }
+      let subFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      if subFD >= 0 {
+        let dupFD = dup(subFD)
+        if dupFD >= 0, let dir = fdopendir(dupFD) {
+          defer { closedir(dir) }
+          while let entry = readdir(dir) {
+            let childName = SwiftBoundedFileReader.decodeDirentName(entry.pointee)
+            if childName != "." && childName != ".." {
+              removeTreeAt(parentFD: subFD, name: childName)
+            }
+          }
+        } else if dupFD >= 0 {
+          close(dupFD)
+        }
+        close(subFD)
+      }
+      _ = unlinkat(parentFD, name, AT_REMOVEDIR)
+    }
   }
 
-  // MARK: - Internal Endian & File Reading Helpers
+  // MARK: - Internal Endian & FD-Confined File Reading Helpers
 
   @inline(__always)
   func readBigEndianUInt32(_ data: Data, at offset: Int) -> UInt32 {
@@ -1916,11 +2323,36 @@
     data.append(UInt8(value & 0xFF))
   }
 
-  /// Bounded, symlink-safe regular file reader used across all pure-Swift firmware parsers.
+  /// Bounded, FD-confined, symlink-safe file reader used across all pure-Swift firmware parsers.
   enum SwiftBoundedFileReader {
     static let defaultMaxFileBytes = 64 * 1024 * 1024
+    static let defaultReader: any SwiftFirmwareFileReading = SwiftConfinedFileReader()
 
     static func readRegularFile(
+      at url: URL,
+      maxBytes: Int = defaultMaxFileBytes,
+      followSymlinks: Bool = false,
+      reader: any SwiftFirmwareFileReading = defaultReader
+    ) throws -> Data {
+      try reader.readRegularFile(at: url, maxBytes: maxBytes, followSymlinks: followSymlinks)
+    }
+
+    static func readRegularFileAt(
+      dirFD: Int32,
+      name: String,
+      logicalPath: String,
+      maxBytes: Int = defaultMaxFileBytes,
+      reader: any SwiftFirmwareFileReading = defaultReader
+    ) throws -> Data {
+      try reader.readRegularFile(
+        inDirectoryFD: dirFD,
+        name: name,
+        logicalPath: logicalPath,
+        maxBytes: maxBytes
+      )
+    }
+
+    static func readRegularFileDirect(
       at url: URL,
       maxBytes: Int = defaultMaxFileBytes,
       followSymlinks: Bool = false
@@ -1931,13 +2363,34 @@
         throw SwiftFirmwareCoreError.ioFailed("cannot open \(url.path) (errno \(errno))")
       }
       defer { close(fd) }
+      return try readBoundedFromFD(fd, label: url.path, maxBytes: maxBytes)
+    }
 
+    static func readRegularFileAtDirect(
+      dirFD: Int32,
+      name: String,
+      logicalPath: String,
+      maxBytes: Int = defaultMaxFileBytes
+    ) throws -> Data {
+      let fd = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      guard fd >= 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("cannot openat \(logicalPath) (errno \(errno))")
+      }
+      defer { close(fd) }
+      return try readBoundedFromFD(fd, label: logicalPath, maxBytes: maxBytes)
+    }
+
+    private static func readBoundedFromFD(
+      _ fd: Int32,
+      label: String,
+      maxBytes: Int
+    ) throws -> Data {
       var st = stat()
       guard fstat(fd, &st) == 0 else {
-        throw SwiftFirmwareCoreError.ioFailed("cannot stat \(url.path) (errno \(errno))")
+        throw SwiftFirmwareCoreError.ioFailed("cannot stat \(label) (errno \(errno))")
       }
       guard (st.st_mode & S_IFMT) == S_IFREG else {
-        throw SwiftFirmwareCoreError.ioFailed("not a regular file: \(url.path)")
+        throw SwiftFirmwareCoreError.ioFailed("not a regular file: \(label)")
       }
       if st.st_size < 0 || st.st_size > Int64(maxBytes) {
         throw SwiftFirmwareCoreError.outputLimitExceeded(maxBytes)
@@ -1949,10 +2402,8 @@
       while true {
         let count = Darwin.read(fd, &chunk, chunk.count)
         if count < 0 {
-          if errno == EINTR {
-            continue
-          }
-          throw SwiftFirmwareCoreError.ioFailed("read failed for \(url.path) (errno \(errno))")
+          if errno == EINTR { continue }
+          throw SwiftFirmwareCoreError.ioFailed("read failed for \(label) (errno \(errno))")
         }
         if count == 0 {
           break
@@ -1963,6 +2414,55 @@
         result.append(contentsOf: chunk[0..<count])
       }
       return result
+    }
+
+    static func openConfinedDirectory(at url: URL) throws -> Int32 {
+      let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard fd >= 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("cannot open directory \(url.path) (errno \(errno))")
+      }
+      return fd
+    }
+
+    static func openConfinedSubdir(dirFD: Int32, name: String, label: String) throws -> Int32 {
+      let fd = openat(dirFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard fd >= 0 else {
+        throw SwiftFirmwareCoreError.ioFailed("cannot openat subdir \(label) (errno \(errno))")
+      }
+      return fd
+    }
+
+    static func listDirectoryEntries(dirFD: Int32, label: String) throws -> [String] {
+      let dupFD = dup(dirFD)
+      guard dupFD >= 0, let dir = fdopendir(dupFD) else {
+        if dupFD >= 0 { close(dupFD) }
+        throw SwiftFirmwareCoreError.ioFailed("fdopendir failed for \(label) (errno \(errno))")
+      }
+      defer { closedir(dir) }
+      var names: [String] = []
+      while true {
+        errno = 0
+        guard let entry = readdir(dir) else {
+          if errno != 0 {
+            throw SwiftFirmwareCoreError.ioFailed("readdir failed for \(label) (errno \(errno))")
+          }
+          break
+        }
+        let name = decodeDirentName(entry.pointee)
+        if name != "." && name != ".." {
+          names.append(name)
+        }
+      }
+      return names.sorted()
+    }
+
+    static func decodeDirentName(_ entry: dirent) -> String {
+      var nameCopy = entry.d_name
+      let maxLen = Int(entry.d_namlen)
+      return withUnsafeBytes(of: &nameCopy) { raw in
+        let bytes = raw.prefix(maxLen)
+        return String(decoding: bytes, as: UTF8.self)
+      }
     }
 
     /// Resolves `candidate` strictly inside `resolvedRoot`, rejecting escaping symlinks.
@@ -1982,7 +2482,6 @@
       let rootPath = normalizePOSIXPath(resolvedRoot.path)
       let rootPrefix = rootPath == "/" ? "/" : rootPath + "/"
 
-      // Resolve realpath for existing target; if ENOENT (dangling symlink), check lexical target.
       var resolvedBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
       if realpath(candidate.path, &resolvedBuf) != nil {
         let resolvedStr = normalizePOSIXPath(decodeCStringBuffer(resolvedBuf))
@@ -1994,8 +2493,6 @@
       }
 
       if errno == ENOENT || errno == ENOTDIR {
-        // Dangling symlink chain: resolve parent via realpath first, then follow readlink() hops
-        // lexically so escaping targets pointing to nonexistent outside paths fail closed.
         let resolvedLexical = try resolveLexicalSymlinkChain(candidate.path)
         guard resolvedLexical == rootPath || resolvedLexical.hasPrefix(rootPrefix) else {
           throw SwiftFirmwareCoreError.invalidArchivePath(
@@ -2009,7 +2506,7 @@
         "realpath failed for \(candidate.path) (errno \(errno))")
     }
 
-    private static func normalizePOSIXPath(_ raw: String) -> String {
+    static func normalizePOSIXPath(_ raw: String) -> String {
       let isAbs = raw.hasPrefix("/")
       var stack: [Substring] = []
       for part in raw.split(separator: "/") {
@@ -2078,58 +2575,69 @@
       return String(decoding: buffer.prefix(count).map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
-    static func ensureNoSymlinks(in root: URL, maxEntries: Int = 50_000) throws {
+    /// Descriptor-relative recursive verification that `root` contains zero symlinks,
+    /// special files, or unbounded nesting.
+    static func ensureNoSymlinks(
+      in root: URL,
+      maxEntries: Int = 50_000,
+      maxDepth: Int = 32
+    ) throws {
       var rootStat = stat()
       guard lstat(root.path, &rootStat) == 0 else {
         throw SwiftFirmwareCoreError.ioFailed("missing input path: \(root.path)")
       }
-      if (rootStat.st_mode & S_IFMT) == S_IFLNK {
+      let rootFmt = rootStat.st_mode & S_IFMT
+      if rootFmt == S_IFLNK {
         throw SwiftFirmwareCoreError.invalidArchivePath(
-          "input root must not be a symlink: \(root.path)")
+          "input root must not be a symlink: \(root.path)"
+        )
       }
-      guard (rootStat.st_mode & S_IFMT) == S_IFDIR else {
-        guard (rootStat.st_mode & S_IFMT) == S_IFREG else {
-          throw SwiftFirmwareCoreError.invalidArchivePath(
-            "input path must be regular file or directory: \(root.path)"
-          )
-        }
+      if rootFmt == S_IFREG {
         return
       }
+      guard rootFmt == S_IFDIR else {
+        throw SwiftFirmwareCoreError.invalidArchivePath(
+          "input path must be regular file or directory: \(root.path)"
+        )
+      }
+
       var visited = 0
-      var queue = [root]
-      while !queue.isEmpty {
-        let current = queue.removeFirst()
-        let entries: [String]
-        do {
-          entries = try FileManager.default.contentsOfDirectory(atPath: current.path).sorted()
-        } catch {
-          throw SwiftFirmwareCoreError.ioFailed("cannot list \(current.path): \(error)")
+      func walkFD(_ dirFD: Int32, pathLabel: String, depth: Int) throws {
+        guard depth <= maxDepth else {
+          throw SwiftFirmwareCoreError.outputLimitExceeded(maxDepth)
         }
+        let entries = try listDirectoryEntries(dirFD: dirFD, label: pathLabel)
         for name in entries {
           visited += 1
           guard visited <= maxEntries else {
             throw SwiftFirmwareCoreError.outputLimitExceeded(maxEntries)
           }
-          let child = current.appendingPathComponent(name)
+          let childLabel = "\(pathLabel)/\(name)"
           var st = stat()
-          guard lstat(child.path, &st) == 0 else {
-            throw SwiftFirmwareCoreError.ioFailed("cannot lstat \(child.path)")
+          guard fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw SwiftFirmwareCoreError.ioFailed("cannot fstatat \(childLabel)")
           }
           let fmt = st.st_mode & S_IFMT
           if fmt == S_IFLNK {
             throw SwiftFirmwareCoreError.invalidArchivePath(
-              "symlink forbidden in pre-acquired input tree: \(child.path)"
+              "symlink forbidden in pre-acquired input tree: \(childLabel)"
             )
           }
           if fmt == S_IFDIR {
-            queue.append(child)
+            let subFD = try openConfinedSubdir(dirFD: dirFD, name: name, label: childLabel)
+            defer { close(subFD) }
+            try walkFD(subFD, pathLabel: childLabel, depth: depth + 1)
           } else if fmt != S_IFREG {
             throw SwiftFirmwareCoreError.invalidArchivePath(
-              "non-regular file forbidden in pre-acquired input tree: \(child.path)"
+              "non-regular file forbidden in pre-acquired input tree: \(childLabel)"
             )
           }
         }
       }
+
+      let rootFD = try openConfinedDirectory(at: root)
+      defer { close(rootFD) }
+      try walkFD(rootFD, pathLabel: root.path, depth: 0)
     }
   }
 #endif
