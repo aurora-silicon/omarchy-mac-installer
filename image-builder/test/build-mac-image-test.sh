@@ -589,14 +589,15 @@ mkdir -p "$target/var/lib/omarchy"
 if activate 2>/dev/null; then fail "a gate set before the boot setup is refused"; fi
 pass "the Limine gate must not be set before the boot setup runs"
 
-# The UKI carries what the image's limine-entry-tool composes from the
-# defaults and its drop-ins, in the tool's order.
+# The UKI carries what mkinitcpio embeds from the image's limine-entry-tool
+# (runs of ASCII spaces squeezed by `tr -s '\n' ' '`, repeated words kept).
 boot_layout dispatcher entry
-uki_cmdline="root=UUID=$ROOT_UUID rw quiet b=2 a=1" entry_tool_output=$'root=UUID='"$ROOT_UUID"$' rw quiet b=2 a=1\n'
-activate || fail "a UKI with limine-entry-tool's command line passes"
-[[ $(<"$work/limine-cmdline") == "root=UUID=$ROOT_UUID rw quiet b=2 a=1" && ! -e $target/boot/efi/limine-cmdline ]] ||
+uki_cmdline="root=UUID=$ROOT_UUID rw quiet b=2 a=1 quiet" entry_tool_output=$'root=UUID='"$ROOT_UUID"$' rw quiet  b=2  a=1  quiet\n'
+activate || fail "a UKI with mkinitcpio-squeezed limine-entry-tool command line passes"
+[[ $(<"$work/limine-cmdline") == "root=UUID=$ROOT_UUID rw quiet  b=2  a=1  quiet" && ! -e $target/boot/efi/limine-cmdline ]] ||
   fail "the tool's command line stays in the builder's work directory" "$(<"$work/limine-cmdline")"
 for case in "order:root=UUID=$ROOT_UUID rw quiet a=1 b=2:0" "missing:root=UUID=$ROOT_UUID rw quiet b=2:0" \
+  "deduped:root=UUID=$ROOT_UUID rw quiet b=2 a=1 quiet:0" \
   "failed:root=UUID=$ROOT_UUID rw quiet b=2 a=1:1" "empty::0"; do
   IFS=: read -r name output status <<<"$case"
   boot_layout dispatcher entry
