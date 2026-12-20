@@ -311,7 +311,7 @@
           } content: {
             Panel {
               VStack(alignment: .leading, spacing: Space.s) {
-                TimelineView(.periodic(from: startDate, by: 0.05)) { context in
+                TimelineView(.periodic(from: startDate, by: 1)) { context in
                   ProgressTrack(fraction: nil, reduceMotionOverride: false)
                     .onGeometryChange(for: CGRect.self) {
                       $0.frame(in: .named("harness"))
@@ -392,19 +392,28 @@
         return Double(firstAccent + lastAccent) / (2 * scaleX)
       }
 
-      func collectDistinctPillCenters(targetCount: Int = 3, maxSteps: Int = 45) -> Set<Int> {
-        var centers = Set<Int>()
+      /// Collects rendered accent pill X centers bucketed by `state.outerTickCount`
+      /// and returns the highest number of distinct pill positions observed within
+      /// a single unchanged outer 1-second tick (proving the inner animation drives
+      /// movement on its own without help from outer timeline updates).
+      func collectDistinctPillCentersBetweenOuterTicks(
+        targetCount: Int = 4, maxSteps: Int = 45
+      ) -> Int {
+        var perTick = [Int: Set<Int>]()
         for _ in 0..<maxSteps {
+          let tick = state.outerTickCount
           if let cx = sampleRenderedAccentPillCenterX() {
-            centers.insert(Int(cx.rounded()))
+            perTick[tick, default: []].insert(Int(cx.rounded()))
+            if (perTick[tick]?.count ?? 0) >= targetCount {
+              return perTick[tick]?.count ?? 0
+            }
           }
-          if centers.count >= targetCount { break }
           RunLoop.main.run(until: Date().addingTimeInterval(0.03))
         }
-        return centers
+        return perTick.values.map(\.count).max() ?? 0
       }
 
-      func pump(until condition: () -> Bool, maxSteps: Int = 40) {
+      func pump(until condition: () -> Bool, maxSteps: Int = 80) {
         for _ in 0..<maxSteps {
           hosting.layoutSubtreeIfNeeded()
           hosting.displayIfNeeded()
@@ -413,43 +422,49 @@
         }
       }
 
-      // 1. Before expansion: confirm layout & real painted accent pill sweeps across distinct X positions.
+      // 1. Before expansion: confirm layout & real painted accent pill sweeps across distinct X
+      //    positions strictly between outer 1-second timeline ticks.
       pump(until: { state.trackFrame.width > 300 && state.disclosureHeight > 0 })
       let collapsedTrackWidth = state.trackFrame.width
       let collapsedDisclosureHeight = state.disclosureHeight
       XCTAssertGreaterThan(collapsedTrackWidth, 300)
       XCTAssertEqual(state.trackFrame.height, 14, accuracy: 1)
-      let beforeCenters = collectDistinctPillCenters()
+      let beforeMoves = collectDistinctPillCentersBetweenOuterTicks()
       XCTAssertGreaterThanOrEqual(
-        beforeCenters.count, 3,
-        "Rendered indeterminate pill should paint and sweep before expanding activity")
+        beforeMoves, 4,
+        "Rendered indeterminate pill should paint and sweep between 1s outer ticks before expanding activity"
+      )
 
       // 2. Expand "View activity" inside an animated SwiftUI transaction (without replacing rootView),
-      //    confirm the disclosure visibly expanded and outer TimelineView ticks continue, then assert
-      //    the real rendered accent pill continues moving across distinct X positions.
+      //    confirm the disclosure visibly expanded and an outer 1-second TimelineView tick fires,
+      //    then assert the real rendered accent pill keeps moving between outer 1-second ticks.
       let ticksBeforeExpand = state.outerTickCount
       withAnimation(.easeInOut(duration: 0.12)) {
         state.expanded = true
       }
-      pump(until: {
-        state.disclosureHeight > collapsedDisclosureHeight + 80
-          && state.outerTickCount > ticksBeforeExpand
-      })
+      pump(
+        until: {
+          state.disclosureHeight > collapsedDisclosureHeight + 80
+            && state.outerTickCount > ticksBeforeExpand
+        },
+        maxSteps: 90
+      )
       XCTAssertGreaterThan(
         state.disclosureHeight, collapsedDisclosureHeight + 80,
         "Expanded activity disclosure should visibly grow")
       XCTAssertGreaterThan(
-        state.outerTickCount, ticksBeforeExpand, "Outer periodic timeline should keep ticking")
+        state.outerTickCount, ticksBeforeExpand, "Outer 1-second periodic timeline should tick")
 
-      let expandedCenters = collectDistinctPillCenters()
+      let expandedMoves = collectDistinctPillCentersBetweenOuterTicks()
       XCTAssertEqual(state.trackFrame.width, collapsedTrackWidth, accuracy: 1)
       XCTAssertEqual(state.trackFrame.height, 14, accuracy: 1)
       XCTAssertGreaterThanOrEqual(
-        expandedCenters.count, 3,
-        "Rendered indeterminate pill must keep sweeping after expanding View activity")
+        expandedMoves, 4,
+        "Rendered indeterminate pill must keep sweeping between 1s outer ticks after expanding View activity"
+      )
 
       // 3. Collapse "View activity" inside an animated transaction, assert it returns to collapsed
-      //    height, and assert the rendered accent pill still sweeps afterward.
+      //    height, and assert the rendered accent pill still sweeps between outer 1-second ticks.
       withAnimation(.easeInOut(duration: 0.12)) {
         state.expanded = false
       }
@@ -458,12 +473,13 @@
         state.disclosureHeight, collapsedDisclosureHeight, accuracy: 2,
         "Activity disclosure should return to its collapsed height")
 
-      let collapsedCenters = collectDistinctPillCenters()
+      let collapsedMoves = collectDistinctPillCentersBetweenOuterTicks()
       XCTAssertEqual(state.trackFrame.width, collapsedTrackWidth, accuracy: 1)
       XCTAssertEqual(state.trackFrame.height, 14, accuracy: 1)
       XCTAssertGreaterThanOrEqual(
-        collapsedCenters.count, 3,
-        "Rendered indeterminate pill must keep sweeping after collapsing View activity")
+        collapsedMoves, 4,
+        "Rendered indeterminate pill must keep sweeping between 1s outer ticks after collapsing View activity"
+      )
     }
   }
 
