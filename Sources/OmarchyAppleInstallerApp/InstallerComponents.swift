@@ -245,7 +245,13 @@ struct ProgressTrack: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let fraction: Double?
   var controlSize: ControlSize = .regular
-  @State private var sweep = false
+  var reduceMotionOverride: Bool? = nil
+
+  private var effectiveReduceMotion: Bool {
+    reduceMotionOverride ?? reduceMotion
+  }
+
+  static let indeterminateHalfCycleDuration: TimeInterval = 1.15
 
   private var barHeight: CGFloat {
     switch controlSize {
@@ -254,32 +260,88 @@ struct ProgressTrack: View {
     }
   }
 
+  /// Pure cosine ease-in-out bounce in `[0, 1]` driven directly by time rather
+  /// than a stateful `.repeatForever` SwiftUI transaction, avoiding stale
+  /// animation state when nearby disclosures expand, the track resizes, or the
+  /// bar toggles between determinate and indeterminate modes.
+  static func indeterminateNormalizedOffset(
+    at date: Date,
+    halfCycleDuration: TimeInterval = indeterminateHalfCycleDuration
+  ) -> Double {
+    let timestamp = date.timeIntervalSinceReferenceDate
+    guard halfCycleDuration.isFinite, halfCycleDuration > 0, timestamp.isFinite else {
+      return 0.5
+    }
+    let fullCycle = halfCycleDuration * 2
+    let remainder = timestamp.truncatingRemainder(dividingBy: fullCycle)
+    let elapsed = remainder < 0 ? remainder + fullCycle : remainder
+    let linearPhase =
+      elapsed <= halfCycleDuration
+      ? elapsed / halfCycleDuration
+      : (fullCycle - elapsed) / halfCycleDuration
+    return 0.5 * (1 - cos(.pi * linearPhase))
+  }
+
+  static func indeterminatePillRect(
+    in size: CGSize,
+    barHeight: CGFloat,
+    normalizedOffset: Double
+  ) -> CGRect {
+    let width = max(0, size.width)
+    let height = max(0, size.height)
+    guard width > 0, height > 0 else { return .zero }
+    let pillWidth = min(width, max(barHeight * 3, width * 0.34))
+    let travel = max(0, width - pillWidth)
+    let clampedOffset = normalizedOffset.isFinite ? min(1, max(0, normalizedOffset)) : 0.5
+    return CGRect(
+      x: travel * clampedOffset,
+      y: 0,
+      width: pillWidth,
+      height: height
+    )
+  }
+
   var body: some View {
-    GeometryReader { geometry in
-      let width = max(0, geometry.size.width)
-      ZStack(alignment: .leading) {
-        Capsule()
-          .fill(OmarchyTheme.track)
-        if let fraction {
+    ZStack(alignment: .leading) {
+      Capsule()
+        .fill(OmarchyTheme.track)
+      if let fraction {
+        GeometryReader { geometry in
+          let width = max(0, geometry.size.width)
           let clamped = min(1, max(0, fraction))
           Capsule()
             .fill(OmarchyTheme.accent)
-            .frame(width: clamped > 0 ? max(barHeight, width * clamped) : 0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: clamped)
-        } else {
-          let pillWidth = max(barHeight * 3, width * 0.34)
-          let travel = max(0, width - pillWidth)
+            .frame(width: clamped > 0 ? min(width, max(barHeight, width * clamped)) : 0)
+            .animation(effectiveReduceMotion ? nil : .easeOut(duration: 0.22), value: clamped)
+        }
+      } else if effectiveReduceMotion {
+        GeometryReader { geometry in
+          let rect = Self.indeterminatePillRect(
+            in: geometry.size,
+            barHeight: barHeight,
+            normalizedOffset: 0.5
+          )
           Capsule()
             .fill(OmarchyTheme.accent)
-            .frame(width: pillWidth)
-            .offset(x: reduceMotion ? travel / 2 : (sweep ? travel : 0))
-            .animation(
-              reduceMotion
-                ? nil : .easeInOut(duration: 1.15).repeatForever(autoreverses: true),
-              value: sweep
+            .frame(width: rect.width)
+            .offset(x: rect.minX)
+        }
+      } else {
+        TimelineView(.animation) { context in
+          let position = Self.indeterminateNormalizedOffset(at: context.date)
+          let height = barHeight
+          Canvas { graphics, size in
+            let rect = Self.indeterminatePillRect(
+              in: size,
+              barHeight: height,
+              normalizedOffset: position
             )
-            .onAppear { sweep = !reduceMotion }
-            .onChange(of: reduceMotion) { _, reduced in sweep = !reduced }
+            guard rect.width > 0, rect.height > 0 else { return }
+            graphics.fill(
+              Path(roundedRect: rect, cornerRadius: rect.height / 2),
+              with: .color(OmarchyTheme.accent)
+            )
+          }
         }
       }
     }
