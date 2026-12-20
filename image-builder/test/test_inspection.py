@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -514,10 +515,11 @@ class InspectionTest(unittest.TestCase):
                 self.limine_cmdline(extend, f"{base} b=2 a=1", two, menu_cmdline=base)
 
     def test_limine_menu_command_line_is_the_form_limine_entry_tool_writes(self):
-        """Omarchy's drop-in leads its values with a space and repeats words: the
-        UKI keeps the composed line as is (limine-entry-tool 1.40.0's output for
-        these files); --add-uki writes the menu's cmdline: without repeated words
-        or extra spaces."""
+        """Omarchy's drop-in leads its values with a space and repeats words:
+        limine-entry-tool --get-cmdline keeps double spaces and repeats;
+        mkinitcpio's `tr -s '\\n' ' '` squeezes runs of ASCII spaces in the
+        UKI's .cmdline while keeping repeats; --add-uki writes the menu's
+        cmdline: without repeated words or extra spaces."""
         limine = inspection.limine
         base = self.inspect()["uki"]["cmdline"]
         drop_in = {"etc/limine-entry-tool.d/omarchy-defaults.conf":
@@ -526,35 +528,82 @@ class InspectionTest(unittest.TestCase):
                    '# Unpack synchronously.\nKERNEL_CMDLINE[default]+=" initramfs_async=0"\n'}
         defaults = f'KERNEL_CMDLINE[default]+="{base}"\n'
         raw = f"{base}  initramfs_async=0  quiet splash loglevel=0 systemd.show_status=false"
+        embedded = f"{base} initramfs_async=0 quiet splash loglevel=0 systemd.show_status=false"
         cleaned = f"{base} initramfs_async=0 systemd.show_status=false"
         for name, menu in (("the menu's form", cleaned), ("no menu override", None)):
             with self.subTest(name):
                 self.setUp()
-                sections = self.limine_cmdline(defaults, raw, drop_in, menu_cmdline=menu)
-                self.assertEqual(sections[".cmdline"], raw.encode() + b" \n\0")
+                sections = self.limine_cmdline(defaults, embedded, drop_in, menu_cmdline=menu)
+                self.assertEqual(sections[".cmdline"], embedded.encode() + b" \n\0")
+                self.assertEqual(limine.composed_cmdline(self.root, "linux-aurora"), raw)
+                limine.check_built_cmdline(self.root / "boot/efi/EFI/Linux/omarchy_linux-aurora.efi", raw)
                 self.assertEqual(self.inspect()["checks"]["limine-uki"]["result"], "passed")
-        for name, menu in (("the UKI's raw line", raw), ("a word missing", cleaned.replace(" initramfs_async=0", "")),
+        for name, bad_uki in (("unsqueezed spaces in UKI", raw), ("deduplicated words in UKI", cleaned)):
+            with self.subTest(name):
+                self.setUp()
+                with self.assertRaisesRegex(limine.ContractError, "drop-ins"):
+                    self.limine_cmdline(defaults, bad_uki, drop_in, menu_cmdline=cleaned)
+        for name, menu in (("the UKI's embedded line", embedded), ("the raw composed line", raw),
+                           ("a word missing", cleaned.replace(" initramfs_async=0", "")),
                            ("an extra word", cleaned + " nomodeset"), ("another order", f"initramfs_async=0 {base}")):
             with self.subTest(name):
                 self.setUp()
                 with self.assertRaisesRegex(limine.ContractError, "overrides the verified"):
-                    self.limine_cmdline(defaults, raw, drop_in, menu_cmdline=menu)
+                    self.limine_cmdline(defaults, embedded, drop_in, menu_cmdline=menu)
+        with self.subTest("a trailing space from an empty drop-in is squeezed into the trailing separator"):
+            self.setUp()
+            empty_drop_in = {"etc/limine-entry-tool.d/10-empty.conf": 'KERNEL_CMDLINE[default]+=""\n'}
+            sections = self.limine_cmdline(defaults, base, empty_drop_in, menu_cmdline=base)
+            self.assertEqual(limine.composed_cmdline(self.root, "linux-aurora"), f"{base} ")
+            self.assertEqual(sections[".cmdline"], base.encode() + b" \n\0")
+            limine.check_built_cmdline(self.root / "boot/efi/EFI/Linux/omarchy_linux-aurora.efi", f"{base} ")
+            self.assertEqual(self.inspect()["checks"]["limine-uki"]["result"], "passed")
         with self.subTest("a repeated root, which the menu's form would hide"):
             self.setUp()
             root = next(word for word in base.split() if word.startswith("root="))
             repeated = {"etc/limine-entry-tool.d/10-root.conf": f'KERNEL_CMDLINE[default]+=" {root}"\n'}
             with self.assertRaisesRegex(limine.ContractError, "unsafe"):
-                self.limine_cmdline(defaults, f"{base}  {root}", repeated, menu_cmdline=base)
+                self.limine_cmdline(defaults, f"{base} {root}", repeated, menu_cmdline=base)
+        self.assertEqual(limine.embedded_cmdline(raw), embedded)
         self.assertEqual(limine.menu_cmdline(raw), cleaned)
+        self.assertEqual(limine.menu_cmdline(embedded), cleaned)
 
     def test_built_command_line_is_limine_entry_tools(self):
         limine = inspection.limine
         uki = self.root / "boot/efi/EFI/Linux/omarchy_linux-aurora.efi"
         line = limine.pe_sections(uki)[".cmdline"][:-3].decode()
         limine.check_built_cmdline(uki, line)
-        for expected in ("", line + " a=1", line.replace(" splash", ""), line + "\nother"):
-            with self.subTest(expected=expected), self.assertRaises(limine.ContractError):
+        limine.check_built_cmdline(uki, line.replace(" ", "  ", 2) + "   ")
+        for expected in ("", "   ", f"#{line}", line + "\nother", line + "\r", line + "\0"):
+            with self.subTest(malformed=expected), self.assertRaisesRegex(limine.ContractError, "no single command line"):
                 limine.check_built_cmdline(uki, expected)
+        for expected in (line + " a=1", line.replace(" splash", ""), line.replace(" ", "\t", 1)):
+            with self.subTest(mismatch=expected), self.assertRaisesRegex(limine.ContractError, "not limine-entry-tool's"):
+                limine.check_built_cmdline(uki, expected)
+        # CLI preserves raw bytes so CR/CRLF is refused rather than translated by read_text().
+        with tempfile.TemporaryDirectory() as directory:
+            cli = Path(__file__).resolve().parent.parent / "builder/apple_limine.py"
+            expected_file = Path(directory) / "cmdline"
+            expected_file.write_bytes(line.replace(" ", "  ", 1).encode() + b"\n")
+            subprocess.run([sys.executable, str(cli), "built-cmdline", str(uki), str(expected_file)], check=True)
+            expected_file.write_bytes(line.encode() + b"\r\n")
+            result = subprocess.run([sys.executable, str(cli), "built-cmdline", str(uki), str(expected_file)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no single command line", result.stderr)
+        # Match mkinitcpio's `grep -ha -- '^[^#]' | tr -s '\n' ' '` and `printf '%s\n\0'`
+        # across leading, internal, trailing spaces and tabs.
+        for sample in (
+            line,
+            f"  {line.replace(' ', '   ')}  ",
+            f"{line} ",
+            f"{line}\tfoo=1  bar=2",
+        ):
+            with self.subTest(sample=sample):
+                mkinitcpio_bytes = subprocess.check_output(
+                    ["/bin/sh", "-c", r'printf "%s\n\0" "$(printf "%s\n" "$1" | grep -ha -- "^[^#]" | tr -s "\n" " ")"',
+                     "_", sample])
+                self.assertEqual(limine.embedded_cmdline(sample).encode() + limine.UKI_CMDLINE_END, mkinitcpio_bytes)
 
     def test_embedded_initramfs_without_the_boot_packages_hooks(self):
         limine = inspection.limine
