@@ -229,8 +229,9 @@ struct RecoveryHandoffView: View {
 
   /// The art's width on a window with room for it.
   static let artWidth: CGFloat = 470
-  /// From the dialog's bottom edge to the window's: above the footer.
-  static let dialogBottom = Space.xxl * 3
+  /// From the dialog's bottom edge to the window's: above the footer, whose
+  /// credit row makes it a little taller in the Omarchy flavour.
+  static let dialogBottom = Space.xxl * 3 + Space.xs
   /// The room the page keeps between its content and the footer: the dialog
   /// at its tallest (a name that takes two lines) and the gap above it.
   static let dialogRoom: CGFloat = 172

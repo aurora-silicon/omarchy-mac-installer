@@ -65,11 +65,13 @@ jobs:
           set -euo pipefail
           xcrun swift test 2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-debug.log"
       - name: Run release Swift tests
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           xcrun swift test --configuration release -Xswiftc -enable-testing 2>&1 |
             tee "$RUNNER_TEMP/installer-ci/swift-release.log"
       - name: Render the Omarchy screens
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           source Packaging/identity.conf
