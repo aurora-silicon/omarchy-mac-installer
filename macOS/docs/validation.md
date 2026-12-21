@@ -10,7 +10,7 @@ The Linux source checks are `bash test/all`. They compile the build- and CI-only
 
 ## Continuous integration
 
-[Native installer checks](../../.github/workflows/native-checks.yml) runs the portable checks on Ubuntu and strict Swift formatting, Debug/Release tests, preview assembly and code-identity fixtures on an ARM Mac. The workflow records its source revision and tool versions and retains failure logs with the run.
+[Native installer checks](../../.github/workflows/checks.yml) runs the portable checks on Ubuntu and strict Swift formatting, Debug/Release tests, preview assembly and code-identity fixtures on an ARM Mac. The workflow records its source revision and tool versions and retains failure logs with the run.
 
 The read-only live physical-Mac inspection test skips `VirtualMac` hosts. Hosted CI cannot qualify a real Mac's disk, Recovery environment or hardware. Current device qualification is recorded in [aurora-distributions](https://github.com/aurora-silicon/aurora-distributions).
 
@@ -59,6 +59,6 @@ These steps require no helper registration, real machine-owner credentials, prod
 
 ## Before packaging or installation
 
-Use the [native DMG workflow](native-dmg-release.md) with matching signed schema-5 catalogs. No inspection engine archive or Python runtime is required or accepted. Record the exact source revision, catalog revisions, test logs and signing/package results for the candidate.
+Use the [release workflow](mac-app-release.md) with matching signed schema-5 catalogs. No inspection engine archive or Python runtime is required or accepted. Record the exact source revision, catalog revisions, test logs and signing/package results for the candidate.
 
 Physical installation needs its own backup, recovery, image/package revision and authorization record. Qualification covers installation, Recovery boot, first boot, updates and encrypted-install behavior on the assembled stack. Passing source checks does not satisfy those checks.

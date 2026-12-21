@@ -6,7 +6,6 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 output="${1:-$root/build-aurora-preview}"
-runner="${XCODEBUILDMCP:-xcodebuildmcp}"
 flavour="${AURORA_FLAVOUR:-omarchy}"
 configuration=debug
 [[ "${AURORA_PLAYGROUND:-}" != "1" ]] || configuration=release
@@ -30,7 +29,11 @@ case "$flavour" in
 esac
 [[ -f $icon ]] || { echo "Missing app icon: $icon" >&2; exit 1; }
 export AURORA_FLAVOUR="$flavour"
-"$runner" swift-package build --package-path "$root" --configuration "$configuration"
+if [[ -n ${XCODEBUILDMCP:-} ]]; then
+  "$XCODEBUILDMCP" swift-package build --package-path "$root" --configuration "$configuration"
+else
+  xcrun swift build --package-path "$root" --configuration "$configuration"
+fi
 binary="$(cd "$root" && xcrun swift build --configuration "$configuration" --show-bin-path)/AuroraAppleInstallerApp"
 app="$output/$name.app"
 [[ ! -e $app ]] || { echo "Output already exists: $app" >&2; exit 1; }

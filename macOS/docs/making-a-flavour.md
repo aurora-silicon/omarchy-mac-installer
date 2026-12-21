@@ -1,6 +1,6 @@
 # Making a flavour
 
-A flavour is one front end of the installer: the same app, engine, flow and components, with its own name, colours, type, artwork and a little configuration. **Aurora Installer** (the main product: Omarchy featured first, when the build carries it, alongside Fedora Remix, Arch Linux ARM, NixOS, and Debian) is the default build; **Omarchy Mac Installer** is an Omarchy-only flavour built from the same codebase.
+A flavour is one front end of the installer: the same app, engine, flow and components, with its own name, colours, type, artwork and a little configuration. **Omarchy Mac Installer**, which offers Omarchy only, is this repository's default build. **Aurora Installer** (Omarchy featured first, when the build carries it, alongside Fedora Remix, Arch Linux ARM, NixOS and Debian) is built from the same codebase.
 
 A flavour never forks a screen or the engine. If a flavour seems to need a different screen, change the shared screen so both can use it, or add a seam to `FlavourArtwork`.
 
@@ -23,9 +23,9 @@ Targets are `InstallTarget` values, not distributions. `DistributionDescriptor` 
 
 ## Choosing a flavour at build time
 
-`AURORA_FLAVOUR=omarchy` in the environment of `swift build` defines `AURORA_FLAVOUR_OMARCHY` (see `Package.swift`) and also `AURORA_ENABLE_OMARCHY`. Unset or any other value builds Aurora. `InstallerFlavour.current` reads the define; previews and the screenshot tests set `\.installerFlavour` to draw either flavour.
+`AURORA_FLAVOUR` in the environment of `swift build` picks the flavour. Unset or `omarchy` defines `AURORA_FLAVOUR_OMARCHY` (see `Package.swift`) and also `AURORA_ENABLE_OMARCHY`; `aurora` builds Aurora. `InstallerFlavour.current` reads the define; previews and the screenshot tests set `\.installerFlavour` to draw either flavour.
 
-`Packaging/build-aurora-preview.sh` honours the same variable: it names the app (`Aurora Installer` or `Omarchy Mac Installer`), its bundle id and executable, and copies the flavour's icon and PNGs.
+`Packaging/build-aurora-preview.sh` honours the same variable: it names the app (`Omarchy Installer` or `Aurora Installer`), its bundle id and executable, and copies the flavour's icon and PNGs.
 
 ## Playground builds
 

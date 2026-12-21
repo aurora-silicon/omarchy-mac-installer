@@ -2,7 +2,17 @@
 
 All notable changes to Omarchy Mac Installer are documented in this file.
 Future `vX.Y.Z` app releases automatically pull their matching section from here
-into the GitHub Release notes (`Packaging/release/publish-app`).
+into the GitHub Release notes (`macOS/Packaging/release/publish-app`).
+
+## 2.5.0
+
+Not released. The version is a placeholder.
+
+- **New app and engine:** The app is now built from the Aurora Installer source with its Omarchy front end. The disk, image, firmware and Recovery stages run in a built-in Swift engine; the Python engine and its download are gone.
+- **Shorter waits:** Files download while the disk is being prepared, and downloads are checked as they arrive.
+- **Encryption shortcut:** Encryption stays on by default. Command-E turns it off or on.
+- **Languages:** The Omarchy screens use Omarchy's own translations.
+- **Catalogs:** The app reads schema-5 catalogs. It does not read the schema-4 catalogs that 2.4.2 uses.
 
 ## 2.4.2
 
