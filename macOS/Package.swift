@@ -9,19 +9,19 @@ let localPayloadTestSettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_LOCAL_PAYLOAD_TEST_BUILD"] == "1"
   ? [.define("AURORA_LOCAL_PAYLOAD_TEST_BUILD", .when(configuration: .debug))] : []
 
+/// Which front end the app builds as. This repository builds the Omarchy Mac
+/// Installer; `AURORA_FLAVOUR=aurora` builds the Aurora Installer instead. See
+/// docs/making-a-flavour.md.
+let omarchyFlavour = ProcessInfo.processInfo.environment["AURORA_FLAVOUR", default: "omarchy"] == "omarchy"
+
 /// Omarchy is enabled by default; pass `AURORA_ENABLE_OMARCHY=0` (with a
 /// non-Omarchy flavour) to opt out explicitly.
 let omarchySettings: [SwiftSetting] =
-  ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0"
-    || ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "omarchy"
+  ProcessInfo.processInfo.environment["AURORA_ENABLE_OMARCHY"] != "0" || omarchyFlavour
   ? [.define("AURORA_ENABLE_OMARCHY")] : []
 
-/// Which front end the app builds as: `AURORA_FLAVOUR=omarchy` builds the
-/// Omarchy Mac Installer; anything else, or unset, the Aurora Installer. See
-/// docs/making-a-flavour.md.
 let flavourSettings: [SwiftSetting] =
-  ProcessInfo.processInfo.environment["AURORA_FLAVOUR"] == "omarchy"
-  ? [.define("AURORA_FLAVOUR_OMARCHY")] : []
+  omarchyFlavour ? [.define("AURORA_FLAVOUR_OMARCHY")] : []
 
 /// A playable build: `AURORA_PLAYGROUND=1` compiles the simulation into a
 /// release build and starts in it. Never set for a shipping release.

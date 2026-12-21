@@ -15,7 +15,7 @@
         "CFBundleExecutable": "OmarchyRecovery",
         "CFBundleIdentifier": "org.example.native-recovery.fixture",
         "CFBundlePackageType": "APPL",
-        "CFBundleDisplayName": InstallerProductIdentity.appName,
+        "CFBundleDisplayName": InstallerProductIdentity.recoveryAppName,
         "OmarchyRecoveryBuildMode": "recovery",
         "OmarchyRecoveryDataLayout": "external-install-data-v1",
       ]

@@ -29,9 +29,14 @@ def check_bundled_default(catalog, default_channel, name):
 
 
 def prepare(source, output, sealed=False, signing_team=None, stable_release_tag=None):
-    omarchy = os.environ.get("AURORA_ENABLE_OMARCHY", "0")
+    flavour = os.environ.get("AURORA_FLAVOUR", "omarchy")
+    if flavour not in ("aurora", "omarchy"):
+        raise ValueError("AURORA_FLAVOUR must be aurora or omarchy")
+    omarchy = os.environ.get("AURORA_ENABLE_OMARCHY", "1" if flavour == "omarchy" else "0")
     if omarchy not in ("0", "1"):
         raise ValueError("AURORA_ENABLE_OMARCHY must be 0 or 1")
+    if flavour == "omarchy" and omarchy != "1":
+        raise ValueError("the Omarchy flavour requires AURORA_ENABLE_OMARCHY=1")
     has_debian = any((source / profile).exists() or (source / profile).is_symlink()
                      for profile in DEBIAN_PROFILES)
     has_ubuntu = any((source / profile).exists() or (source / profile).is_symlink()
@@ -39,6 +44,11 @@ def prepare(source, output, sealed=False, signing_team=None, stable_release_tag=
     profiles = (PROFILES + ((OMARCHY_PROFILE,) if omarchy == "1" else ())
                 + (DEBIAN_PROFILES if has_debian else ())
                 + (UBUNTU_PROFILES if has_ubuntu else ()))
+    bundled_default = "fedora-gnome"
+    if flavour == "omarchy":
+        # One system, so one profile: the app carries nothing it can't offer.
+        profiles = (OMARCHY_PROFILE,)
+        bundled_default = OMARCHY_PROFILE
     if signing_team is not None and not re.fullmatch(r"[A-Z0-9]{10}", signing_team):
         raise ValueError("invalid release signing team")
     if stable_release_tag is not None and INSTALLER_RELEASE_TAG.fullmatch(stable_release_tag) is None:
@@ -156,6 +166,12 @@ def prepare(source, output, sealed=False, signing_team=None, stable_release_tag=
             raise ValueError("Edge is never the bundled default; all four channel endpoints are required")
         if stable_release_tag is not None:
             descriptor["default_channel"] = "stable"
+        if flavour == "omarchy":
+            # The delivery's descriptors name the Aurora Installer's helper.
+            # Its signed catalogs don't name one, so this app names its own.
+            descriptor["helper_mach_service_name"] = identity["INSTALLER_HELPER_IDENTIFIER"]
+            descriptor["helper_code_signing_requirement"] = (
+                f'identifier "{identity["INSTALLER_HELPER_IDENTIFIER"]}"')
         if signing_team is None:
             return (json.dumps(descriptor, indent=2) + "\n").encode()
         helper = identity["INSTALLER_HELPER_IDENTIFIER"]
@@ -176,7 +192,7 @@ def prepare(source, output, sealed=False, signing_team=None, stable_release_tag=
     for profile, data in documents.items():
         check_bundled_default(json.loads(data["catalog.json"]),
                               json.loads(descriptors[profile]).get("default_channel"), profile)
-    check_bundled_default(json.loads(documents["fedora-gnome"]["catalog.json"]),
+    check_bundled_default(json.loads(documents[bundled_default]["catalog.json"]),
                           json.loads(root_descriptor).get("default_channel"), "release.json")
     # Nothing is emitted until every requested profile has verified.
     output.mkdir(parents=True)
@@ -198,7 +214,7 @@ def prepare(source, output, sealed=False, signing_team=None, stable_release_tag=
     shutil.copyfile(ROOT / "Release/trust-root.ed25519.pub", output / "trust-root.ed25519.pub")
     if sealed:
         for name in ("catalog.json", "catalog.json.sig"):
-            (output / name).write_bytes(documents["fedora-gnome"][name])
+            (output / name).write_bytes(documents[bundled_default][name])
     (output / "profile-manifest.json").write_text(json.dumps({
         "schema": 1, "sealed": sealed, "profiles": {
             profile: {"catalog_sha256": hashlib.sha256(data["catalog.json"]).hexdigest(),

@@ -16,6 +16,6 @@
     }
   },
   "trust_root_fingerprint": "sha256:5e510a663c3765a9a6ffe78085f330f9ba83a11cbd4621385791ec4e98aee5ed",
-  "helper_mach_service_name": "org.aurorasilicon.installer.helper",
-  "helper_code_signing_requirement": "identifier \"org.aurorasilicon.installer.helper\""
+  "helper_mach_service_name": "org.omarchy.installer.helper",
+  "helper_code_signing_requirement": "anchor apple generic and identifier \"org.omarchy.installer.helper\" and certificate leaf[subject.OU] = \"T2C384FJBD\""
 }

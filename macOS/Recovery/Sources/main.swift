@@ -788,13 +788,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       menu.addItem(item)
       return result
     }
-    let application = submenu("Aurora Installer")
+    let application = submenu(RecoveryBranding.productName)
     application.addItem(
-      withTitle: "About Aurora Installer",
+      withTitle: "About \(RecoveryBranding.productName)",
       action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
     application.addItem(.separator())
     application.addItem(
-      withTitle: "Hide Aurora Installer", action: #selector(NSApplication.hide(_:)),
+      withTitle: "Hide \(RecoveryBranding.productName)", action: #selector(NSApplication.hide(_:)),
       keyEquivalent: "h")
     let hideOthers = application.addItem(
       withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)),
@@ -805,7 +805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       keyEquivalent: "")
     application.addItem(.separator())
     application.addItem(
-      withTitle: "Quit Aurora Installer", action: #selector(NSApplication.terminate(_:)),
+      withTitle: "Quit \(RecoveryBranding.productName)", action: #selector(NSApplication.terminate(_:)),
       keyEquivalent: "q")
 
     let edit = submenu("Edit")
@@ -952,7 +952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   @objc private func showPreviewHelp(_ sender: Any?) {
     let alert = NSAlert()
-    alert.messageText = "Aurora Installer"
+    alert.messageText = RecoveryBranding.productName
     alert.informativeText =
       RecoveryActions.inRecovery
       ? "Install or restore Aurora startup software. The aura command is available in Recovery Terminal after opening this app."

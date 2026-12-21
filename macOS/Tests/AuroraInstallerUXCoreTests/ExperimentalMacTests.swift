@@ -34,7 +34,7 @@
       )
       XCTAssertEqual(
         PlainLanguage.experimentalIssuesURL.absoluteString,
-        "https://github.com/aurora-silicon/aurora-installer/issues")
+        "https://github.com/omacom/omarchy-mac-installer/issues")
       // No hardware details and no recovery steps in the box.
       for word in ["Always Use", "Erase Linux", "touchscreen", "GPU", "Wi-Fi", "27.2", "#"] {
         XCTAssertFalse(PlainLanguage.experimentalNote.contains(word), word)

@@ -70,7 +70,7 @@
       "Support for this Mac is experimental and may be untested. Please report bugs or successes on GitHub Issues."
     public static let experimentalIssuesLink = "GitHub Issues"
     public static let experimentalIssuesURL = URL(
-      string: "https://github.com/aurora-silicon/aurora-installer/issues")!
+      string: "https://github.com/omacom/omarchy-mac-installer/issues")!
     /// The plan checkbox's own second line on an experimental Mac. Ticking
     /// the box acknowledges both lines.
     public static let planExperimentalAcknowledgement =

@@ -462,7 +462,7 @@
         info?[PublishedContractNames.recoveryDataLayoutKey] as? String
           == "external-install-data-v1",
         info?["CFBundleExecutable"] as? String == PublishedContractNames.recoveryExecutableName,
-        info?["CFBundleDisplayName"] as? String == InstallerProductIdentity.appName
+        info?["CFBundleDisplayName"] as? String == InstallerProductIdentity.recoveryAppName
       else { throw NativeRecoveryTemplateError.invalidIdentity }
       guard lstat(executable.path, &status) == 0, status.st_mode & 0o111 != 0,
         files[PublishedContractNames.recoveryExecutablePath] != nil

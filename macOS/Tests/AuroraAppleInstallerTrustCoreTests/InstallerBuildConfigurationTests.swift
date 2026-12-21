@@ -28,6 +28,9 @@
       let helper = entries["INSTALLER_HELPER_IDENTIFIER"]
 
       XCTAssertEqual(InstallerProductIdentity.appName, entries["INSTALLER_APP_NAME"])
+      XCTAssertEqual(
+        InstallerProductIdentity.recoveryAppBundleName,
+        (entries["INSTALLER_RECOVERY_APP_NAME"] ?? "") + ".app")
       XCTAssertEqual(InstallerProductIdentity.appIdentifier, app)
       XCTAssertEqual(InstallerProductIdentity.helperMachServiceName, helper)
       XCTAssertEqual(

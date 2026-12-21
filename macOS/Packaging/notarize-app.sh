@@ -61,7 +61,7 @@ unexpected_engine=$(/usr/bin/find "$app_path" \( -name '*.py' -o -name '*.pyc' -
 [[ -z $unexpected_engine ]] || fail "release app contains Python or an engine archive: $unexpected_engine"
 decoder="$app_path/Contents/Helpers/omarchy-restore-image"
 verify_release_code "$decoder" "$INSTALLER_RESTORE_IMAGE_IDENTIFIER"
-recovery="$app_path/Contents/Resources/RecoveryTemplate/$INSTALLER_APP_NAME.app"
+recovery="$app_path/Contents/Resources/RecoveryTemplate/$INSTALLER_RECOVERY_APP_NAME.app"
 recovery_identifier=$(plutil -extract CFBundleIdentifier raw -o - "$recovery/Contents/Info.plist")
 verify_release_code "$recovery" "$recovery_identifier"
 

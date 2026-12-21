@@ -95,7 +95,7 @@
         try PropertyListSerialization.data(
           fromPropertyList: [
             "CFBundleExecutable": "OmarchyRecovery",
-            "CFBundleDisplayName": InstallerProductIdentity.appName,
+            "CFBundleDisplayName": InstallerProductIdentity.recoveryAppName,
             "OmarchyRecoveryBuildMode": "recovery",
             "OmarchyRecoveryDataLayout": "external-install-data-v1",
           ], format: .xml, options: 0

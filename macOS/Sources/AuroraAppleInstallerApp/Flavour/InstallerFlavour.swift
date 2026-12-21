@@ -346,13 +346,14 @@ extension InstallerFlavour {
     palette: .omarchy,
     tagline: "Beautiful, Fun & Agentic Linux by DHH",
     website: url("https://omarchy.org"),
-    sourceCode: url("https://github.com/aurora-silicon/aurora-installer"),
+    sourceCode: url("https://github.com/omacom/omarchy-mac-installer"),
     credit: "Made with ♥ by Omarchy Team M & The Community",
     aboutLinks: [
-      FlavourLink(title: "GitHub", url: url("https://github.com/aurora-silicon/omarchy-mac")),
+      FlavourLink(
+        title: "GitHub", url: url("https://github.com/omacom/omarchy-mac-installer")),
       FlavourLink(
         title: "Licences",
-        url: url("https://github.com/aurora-silicon/omarchy-mac/blob/main/LICENSE")),
+        url: url("https://github.com/omacom/omarchy-mac-installer/blob/main/LICENSE")),
     ],
     targetOrder: ["omarchy"],
     alternates: [],

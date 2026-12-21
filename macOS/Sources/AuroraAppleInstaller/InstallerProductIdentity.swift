@@ -4,7 +4,10 @@ import Foundation
 /// AuroraInstallerIdentityPlugin.
 public enum InstallerProductIdentity {
   public static let appName = InstallerBuildConfiguration.appName
-  public static let recoveryAppBundleName = appName + ".app"
+  /// The Recovery app's name is a contract with published images and existing
+  /// installations, so it is configured apart from the app's own name.
+  public static let recoveryAppName = InstallerBuildConfiguration.recoveryAppName
+  public static let recoveryAppBundleName = recoveryAppName + ".app"
   public static let installedRecoveryTemplateDirectory =
     "/Library/PrivilegedHelperTools/" + helperIdentifier + ".RecoveryTemplate"
   /// The name the app had before the rename; package-installed copies may

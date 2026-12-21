@@ -22,7 +22,8 @@ class NotaryPreflightTests(unittest.TestCase):
         self.app = self.root / (identity["INSTALLER_APP_NAME"] + ".app")
         self.helper = self.app / "Contents/Library/LaunchServices" / identity["INSTALLER_HELPER_IDENTIFIER"]
         self.decoder = self.app / "Contents/Helpers/omarchy-restore-image"
-        self.recovery = self.app / "Contents/Resources/RecoveryTemplate" / self.app.name
+        self.recovery = self.app / "Contents/Resources/RecoveryTemplate" / (
+            identity["INSTALLER_RECOVERY_APP_NAME"] + ".app")
         self.recovery.mkdir(parents=True)
         for path in (self.helper, self.decoder):
             path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,13 +1,13 @@
 #!/bin/bash
 # Builds an ad-hoc signed preview app that starts in the simulation.
-# AURORA_FLAVOUR=aurora (default) or omarchy picks the front end;
+# AURORA_FLAVOUR=omarchy (default) or aurora picks the front end;
 # AURORA_PLAYGROUND=1 builds the release configuration with the simulation
 # compiled in (see docs/making-a-flavour.md). Both are read by Package.swift.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 output="${1:-$root/build-aurora-preview}"
 runner="${XCODEBUILDMCP:-xcodebuildmcp}"
-flavour="${AURORA_FLAVOUR:-aurora}"
+flavour="${AURORA_FLAVOUR:-omarchy}"
 configuration=debug
 [[ "${AURORA_PLAYGROUND:-}" != "1" ]] || configuration=release
 case "$flavour" in
@@ -18,8 +18,8 @@ case "$flavour" in
     icon="$root/Packaging/AuroraInstaller.icns"
     ;;
   omarchy)
-    name="Omarchy Mac Installer"
-    bundle_id=org.aurorasilicon.omarchy-installer.preview
+    name="Omarchy Installer"
+    bundle_id=org.omarchy.installer.preview
     executable=OmarchyMacInstallerPreview
     icon="$root/Resources/Flavours/Omarchy/OmarchyInstaller.icns"
     ;;

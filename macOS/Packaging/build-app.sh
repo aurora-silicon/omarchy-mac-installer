@@ -35,7 +35,7 @@ export CARGO_BUILD_JOBS="$build_jobs"
 # Resources/Flavours/Omarchy/ (including THIRD_PARTY_NOTICES-Omarchy.txt) is
 # bundled in both flavours because Aurora compiles the shared Omarchy views and
 # bundles OmarchyI18n.
-export AURORA_FLAVOUR="${AURORA_FLAVOUR:-aurora}"
+export AURORA_FLAVOUR="${AURORA_FLAVOUR:-omarchy}"
 omarchy_flavour_resources="$package_directory/Resources/Flavours/Omarchy"
 case $AURORA_FLAVOUR in
   aurora)
@@ -53,7 +53,9 @@ esac
 [[ -f $app_icon ]] || fail "flavour icon is missing: $app_icon"
 app_icon_name="$(basename "$app_icon" .icns)"
 
-export AURORA_ENABLE_OMARCHY="${AURORA_ENABLE_OMARCHY-0}"
+default_enable_omarchy=0
+[[ $AURORA_FLAVOUR != "omarchy" ]] || default_enable_omarchy=1
+export AURORA_ENABLE_OMARCHY="${AURORA_ENABLE_OMARCHY-$default_enable_omarchy}"
 [[ $AURORA_ENABLE_OMARCHY == "0" || $AURORA_ENABLE_OMARCHY == "1" ]] \
   || fail "AURORA_ENABLE_OMARCHY must be 0 or 1"
 
@@ -277,7 +279,7 @@ final_app="$output_directory/$app_name"
 recovery_template="${AURORA_RECOVERY_TEMPLATE:-}"
 if [[ -z $recovery_template ]]; then
   "$package_directory/Recovery/build-recovery.sh" "$output_directory/recovery-template"
-  recovery_template="$output_directory/recovery-template/Aurora Installer.app"
+  recovery_template="$output_directory/recovery-template/$INSTALLER_RECOVERY_APP_NAME.app"
 fi
 [[ -d $recovery_template && ! -L $recovery_template ]] || fail "native Recovery template is missing"
 [[ $(/usr/bin/plutil -extract OmarchyRecoveryBuildMode raw -o - "$recovery_template/Contents/Info.plist") == recovery ]] \
@@ -388,11 +390,11 @@ fi
 install -m 0444 "$package_directory/Design/Assets/MacBookPowerButton.png" "$resources/MacBookPowerButton.png"
 install -m 0444 "$package_directory/Design/Assets/MacDesktopPowerButton.png" "$resources/MacDesktopPowerButton.png"
 mkdir -p "$resources/RecoveryTemplate"
-/usr/bin/ditto "$recovery_template" "$resources/RecoveryTemplate/Aurora Installer.app"
-strip_installed_swift "$resources/RecoveryTemplate/Aurora Installer.app/Contents/MacOS/OmarchyRecovery"
+/usr/bin/ditto "$recovery_template" "$resources/RecoveryTemplate/$INSTALLER_RECOVERY_APP_NAME.app"
+strip_installed_swift "$resources/RecoveryTemplate/$INSTALLER_RECOVERY_APP_NAME.app/Contents/MacOS/OmarchyRecovery"
 codesign --force --sign "$signing_identity" "${timestamp_arguments[@]}" \
-  --options runtime "$resources/RecoveryTemplate/Aurora Installer.app"
-[[ $("$resources/RecoveryTemplate/Aurora Installer.app/Contents/MacOS/OmarchyRecovery" --build-mode) == recovery ]] \
+  --options runtime "$resources/RecoveryTemplate/$INSTALLER_RECOVERY_APP_NAME.app"
+[[ $("$resources/RecoveryTemplate/$INSTALLER_RECOVERY_APP_NAME.app/Contents/MacOS/OmarchyRecovery" --build-mode) == recovery ]] \
   || fail "stripped Recovery template no longer reports Recovery mode"
 if [[ $sealed_catalog_available == "true" ]]; then
   install -m 0444 "$sealed_catalog" "$resources/Release/catalog.json"
@@ -462,7 +464,7 @@ else
   restore_image_requirement="anchor apple generic and identifier \"$restore_image_identifier\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"$team_identifier\""
 fi
 codesign --verify --strict -R="$restore_image_requirement" "$restore_image_path"
-recovery_hash=$(codesign --display --verbose=4 "$resources/RecoveryTemplate/$INSTALLER_APP_NAME.app" 2>&1 | sed -n 's/^CDHash=//p')
+recovery_hash=$(codesign --display --verbose=4 "$resources/RecoveryTemplate/$INSTALLER_RECOVERY_APP_NAME.app" 2>&1 | sed -n 's/^CDHash=//p')
 [[ $recovery_hash =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || fail "cannot identify the signed Recovery template"
 plutil -lint "$contents/Info.plist" >/dev/null
 chmod 0644 "$contents/Info.plist"
