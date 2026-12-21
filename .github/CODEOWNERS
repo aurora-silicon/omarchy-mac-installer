@@ -3,5 +3,15 @@
 
 # Workflows, signing keys and release configuration (and this file) need Core or an Owner.
 /.github/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/Packaging/identity.conf @aurora-silicon/core @RyanTheTide @DjDeveloperr
 /Packaging/release/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
 /Release/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/image-builder/bin/mac-release-guard @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/image-builder/builder/candidate-trust/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/image-builder/builder/keys/ @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/image-builder/builder/lab-catalog-key.ed25519.pub @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/scripts/catalog-signing.swift @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/scripts/catalog_release.py @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/scripts/publish-channels @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/scripts/publish-m1-release @aurora-silicon/core @RyanTheTide @DjDeveloperr
+/scripts/supported_models.py @aurora-silicon/core @RyanTheTide @DjDeveloperr
