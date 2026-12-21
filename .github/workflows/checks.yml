@@ -1,0 +1,78 @@
+name: Installer checks
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Superseded PR runs can stop; each push/manual run keeps its own evidence.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: macOS
+
+jobs:
+  portable:
+    name: Portable checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Run portable suite
+        run: bash ./test/all
+
+  macos:
+    name: macOS checks
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Record source and tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/installer-ci"
+          { git rev-parse HEAD; sw_vers; uname -m; xcodebuild -version; xcrun swift --version; } |
+            tee "$RUNNER_TEMP/installer-ci/toolchain.txt"
+      - name: Check Swift formatting
+        run: |
+          xcrun swift-format lint --strict --recursive Package.swift Sources Plugins Tests \
+            Recovery/Package.swift Recovery/Sources Recovery/Tests
+      - name: Build and test Recovery
+        run: |
+          set -euo pipefail
+          bash Recovery/build-recovery.sh "$RUNNER_TEMP/recovery-template" 2>&1 |
+            tee "$RUNNER_TEMP/installer-ci/recovery.log"
+      # The product: Omarchy's front end, which is Package.swift's default.
+      - name: Run debug Swift tests
+        run: |
+          set -euo pipefail
+          xcrun swift test 2>&1 | tee "$RUNNER_TEMP/installer-ci/swift-debug.log"
+      - name: Run release Swift tests
+        run: |
+          set -euo pipefail
+          xcrun swift test --configuration release -Xswiftc -enable-testing 2>&1 |
+            tee "$RUNNER_TEMP/installer-ci/swift-release.log"
+      - name: Save macOS evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: macos-evidence
+          path: ${{ runner.temp }}/installer-ci/
+          retention-days: 14

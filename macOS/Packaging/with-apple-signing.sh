@@ -7,7 +7,10 @@ fail() { echo "apple-signing: $*" >&2; exit 1; }
 (( $# > 0 )) || fail 'a command is required'
 : "${RUNNER_TEMP:?}" "${APPLE_CERTIFICATE_P12_BASE64:?}" "${APPLE_CERTIFICATE_PASSWORD:?}"
 [[ ${APPLE_TEAM_ID:-} =~ ^[A-Z0-9]{10}$ ]] || fail 'invalid team identifier'
-[[ ${APPLE_SIGNING_IDENTITY:-} =~ ^[A-Fa-f0-9]{40}$ ]] || fail 'invalid certificate fingerprint'
+# Without a fingerprint, the certificate must hold exactly one Developer ID
+# Application identity of the team.
+[[ -z ${APPLE_SIGNING_IDENTITY:-} || $APPLE_SIGNING_IDENTITY =~ ^[A-Fa-f0-9]{40}$ ]] \
+  || fail 'invalid certificate fingerprint'
 keychain_timeout=${AURORA_SIGNING_KEYCHAIN_TIMEOUT:-1200}
 [[ $keychain_timeout =~ ^[1-9][0-9]{0,3}$ ]] && (( keychain_timeout <= 7200 )) \
   || fail 'invalid signing keychain timeout'
@@ -61,6 +64,12 @@ security import "$scratch/signing.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PAS
   -t cert -f pkcs12 -T /usr/bin/codesign -T /usr/bin/security >/dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
 security list-keychains -d user -s "$keychain" "${previous[@]}"
+if [[ -z ${APPLE_SIGNING_IDENTITY:-} ]]; then
+  APPLE_SIGNING_IDENTITY=$(security find-identity -v -p codesigning "$keychain" \
+    | grep -F '"Developer ID Application: ' | grep -F "($APPLE_TEAM_ID)\"" | awk '{print $2}' || true)
+  [[ $APPLE_SIGNING_IDENTITY =~ ^[A-Fa-f0-9]{40}$ ]] \
+    || fail 'the certificate needs exactly one Developer ID Application identity of the team'
+fi
 security find-identity -v -p codesigning "$keychain" | grep -Fi "$APPLE_SIGNING_IDENTITY" >/dev/null \
   || fail 'the configured signing identity is unavailable'
 export AURORA_SIGNING_KEYCHAIN="$keychain"

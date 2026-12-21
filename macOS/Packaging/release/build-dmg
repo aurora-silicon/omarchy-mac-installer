@@ -1,0 +1,94 @@
+#!/bin/bash
+# Build the Omarchy Installer app from this checkout and put it in a .dmg
+# beside an /Applications link.
+#
+# Usage: build-dmg --profiles DIRECTORY --version VERSION --build-number NUMBER
+#                  --output NEW_DIRECTORY
+#
+# DIRECTORY is site/installer/Profiles of an aurora-distributions checkout at
+# the commit in Release/profiles-revision. Needs openssl 3 on PATH.
+#
+# With no signing identity the app and the disk image are ad hoc signed, for
+# testing the app's own screens: the image is named -adhoc-test, Gatekeeper
+# refuses it and the app cannot start its helper, so it never installs.
+# Inside with-apple-signing.sh and with-apple-notary.sh (see
+# .github/workflows/mac-app-release.yml) the app and the image are signed with
+# the Developer ID, notarized and stapled.
+#
+# Writes DIRECTORY/<file stem>-<version>[-adhoc-test].dmg and .dmg.sha256.
+set -euo pipefail
+
+fail() {
+  echo "build-dmg: $*" >&2
+  exit 1
+}
+
+usage() {
+  fail "usage: build-dmg --profiles DIRECTORY --version VERSION --build-number NUMBER --output NEW_DIRECTORY"
+}
+
+profiles="" version="" build_number="" output=""
+while (( $# > 0 )); do
+  case $1 in
+    --profiles) profiles=${2:-}; shift 2 || usage ;;
+    --version) version=${2:-}; shift 2 || usage ;;
+    --build-number) build_number=${2:-}; shift 2 || usage ;;
+    --output) output=${2:-}; shift 2 || usage ;;
+    *) usage ;;
+  esac
+done
+[[ -n $profiles && -n $version && -n $build_number && -n $output ]] || usage
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || fail "requires macOS on Apple silicon"
+[[ -d $profiles/omarchy-hyprland ]] || fail "no omarchy-hyprland profile in $profiles"
+[[ $output == /* && ! -e $output ]] || fail "the output must be a new absolute path"
+
+packaging_directory=$(cd "$(dirname "$0")/.." && pwd -P)
+package_directory=$(cd "$packaging_directory/.." && pwd -P)
+source "$packaging_directory/identity.conf"
+export AURORA_FLAVOUR=omarchy AURORA_ENABLE_OMARCHY=1
+export AURORA_APP_VERSION=$version AURORA_APP_BUILD_NUMBER=$build_number
+identity=${AURORA_APP_SIGNING_IDENTITY:--}
+
+mkdir -p "$output"
+work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/omarchy-build-dmg.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+release_arguments=(--profiles "$profiles" --output "$work/release")
+if [[ $identity != "-" ]]; then
+  [[ ${AURORA_TEAM_ID:-} == "$INSTALLER_TEAM_ID" ]] ||
+    fail "the signing team ${AURORA_TEAM_ID:-(none)} is not identity.conf's $INSTALLER_TEAM_ID"
+  release_arguments+=(--signing-team "$AURORA_TEAM_ID")
+fi
+python3 "$package_directory/scripts/prepare-distribution-release.py" "${release_arguments[@]}"
+
+bash "$package_directory/Recovery/build-recovery.sh" "$work/recovery-template"
+export AURORA_RECOVERY_TEMPLATE="$work/recovery-template/$INSTALLER_RECOVERY_APP_NAME.app"
+bash "$packaging_directory/build-app.sh" "$work/release" "$work/app"
+app="$work/app/$INSTALLER_APP_NAME.app"
+
+# The app is Omarchy's and only Omarchy's.
+info() { /usr/bin/plutil -extract "$1" raw -o - "$app/Contents/Info.plist"; }
+[[ $(info CFBundleIdentifier) == "$INSTALLER_APP_IDENTIFIER" ]] || fail "unexpected app identifier"
+[[ $(info CFBundleIconFile) == OmarchyInstaller ]] || fail "the app does not carry Omarchy's icon"
+[[ $(ls "$app/Contents/Resources/Release/Profiles") == omarchy-hyprland ]] ||
+  fail "the app carries another system's profile"
+python3 "$packaging_directory/check-local-payload-policy.py" --expected disabled "$app"
+bash "$packaging_directory/check-download-size.sh" "$app"
+
+if [[ $identity != "-" ]]; then
+  dmg="$output/$INSTALLER_FILE_STEM-$version.dmg"
+  bash "$packaging_directory/notarize-app.sh" "$app"
+  bash "$packaging_directory/make-download-dmg.sh" "$app" "$dmg"
+else
+  dmg="$output/$INSTALLER_FILE_STEM-$version-adhoc-test.dmg"
+  codesign --verify --deep --strict "$app"
+  mkdir "$work/content"
+  /usr/bin/ditto "$app" "$work/content/$INSTALLER_APP_NAME.app"
+  ln -s /Applications "$work/content/Applications"
+  hdiutil create -quiet -fs HFS+ -format UDZO -volname "$INSTALLER_APP_NAME (ad hoc test)" \
+    -srcfolder "$work/content" "$dmg"
+  codesign --sign - --identifier "$INSTALLER_APP_IDENTIFIER.diskimage" "$dmg"
+  hdiutil verify -quiet "$dmg"
+fi
+(cd "$output" && /usr/bin/shasum -a 256 "${dmg##*/}" >"${dmg##*/}.sha256")
+cat "$dmg.sha256"

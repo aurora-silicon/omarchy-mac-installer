@@ -1,0 +1,237 @@
+name: Mac app release
+
+# A pushed v<version> tag builds the installer app, signs it with the Developer
+# ID in the macos-release environment, notarizes and staples it into a .dmg,
+# and leaves the .dmg on a draft release v<version> that is never marked
+# latest. A dispatch defaults to an ad hoc dry run that needs no secrets and
+# publishes nothing. macOS/Packaging/release/plan decides and refuses
+# everything else; pull requests never trigger this workflow.
+#
+# Only the sign job can read the certificate and notary key. It installs
+# nothing and runs only this commit's scripts and Apple's tools.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build, sign and package only; publish nothing
+        type: boolean
+        default: true
+      signing:
+        description: ad-hoc needs no secrets; developer-id waits for macos-release approval (main or a v* tag)
+        type: choice
+        options: [ad-hoc, developer-id]
+        default: ad-hoc
+      version:
+        description: App version (X.Y.Z) for a run that is not on a v* tag; the catalogs need 0.1.0 or later
+        type: string
+        default: 2.5.0
+
+permissions: {}
+
+concurrency:
+  # Two runs for one ref never race for the same release.
+  group: mac-app-release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+    working-directory: macOS
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      dry-run: ${{ steps.plan.outputs.dry_run }}
+      signing: ${{ steps.plan.outputs.signing }}
+      version: ${{ steps.plan.outputs.version }}
+      build-number: ${{ steps.plan.outputs.build_number }}
+      profiles-revision: ${{ steps.profiles.outputs.revision }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          SIGNING: ${{ inputs.signing }}
+          VERSION: ${{ inputs.version }}
+        run: bash Packaging/release/plan | tee -a "$GITHUB_OUTPUT"
+      - id: profiles
+        name: Read the pinned Omarchy profile
+        run: |
+          revision=$(<Release/profiles-revision)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" | tee -a "$GITHUB_OUTPUT"
+      - name: A release is a commit on main
+        if: steps.plan.outputs.dry_run == 'false'
+        run: |
+          # main takes only reviewed pull requests that passed the installer checks.
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            { echo "$GITHUB_REF names $GITHUB_SHA, which is not on main" >&2; exit 1; }
+      - name: Test the release scripts
+        run: bash test/shell.d/apple-installer-release-test.sh
+
+  build-ad-hoc:
+    name: Build the ad hoc test image (dry run)
+    needs: plan
+    if: needs.plan.outputs.signing == 'ad-hoc'
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: aurora-silicon/aurora-distributions
+          ref: ${{ needs.plan.outputs.profiles-revision }}
+          path: delivery
+          sparse-checkout: site/installer/Profiles/omarchy-hyprland
+          persist-credentials: false
+      - name: Build
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUILD_NUMBER: ${{ needs.plan.outputs.build-number }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
+          { git rev-parse HEAD; sw_vers; uname -m; xcodebuild -version; xcrun swift --version; openssl version; }
+          bash Packaging/release/build-dmg --profiles "$GITHUB_WORKSPACE/delivery/site/installer/Profiles" \
+            --version "$VERSION" --build-number "$BUILD_NUMBER" --output "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: omarchy-installer-adhoc-test-dmg
+          path: ${{ runner.temp }}/out/
+          retention-days: 14
+          if-no-files-found: error
+      - name: Open the app from the image
+        run: |
+          set -euo pipefail
+          source Packaging/identity.conf
+          mkdir "$RUNNER_TEMP/smoke" "$RUNNER_TEMP/mount"
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/mount" "$RUNNER_TEMP/out/"*.dmg
+          ditto "$RUNNER_TEMP/mount/$INSTALLER_APP_NAME.app" "$RUNNER_TEMP/smoke/$INSTALLER_APP_NAME.app"
+          hdiutil detach -quiet "$RUNNER_TEMP/mount"
+          app="$RUNNER_TEMP/smoke/$INSTALLER_APP_NAME.app"
+          open "$app"
+          sleep 20
+          pgrep -fl "$app/Contents/MacOS/"
+          screencapture -x "$RUNNER_TEMP/smoke/opened.png"
+          sleep 5
+          pgrep -f "$app/Contents/MacOS/" >/dev/null
+          pkill -f "$app/Contents/MacOS/"
+          rm -rf "$app"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: opened-app
+          path: ${{ runner.temp }}/smoke/
+          retention-days: 14
+          if-no-files-found: error
+
+  sign:
+    name: Build, sign with the Developer ID and notarize
+    needs: plan
+    if: needs.plan.outputs.signing == 'developer-id'
+    runs-on: macos-26
+    timeout-minutes: 150
+    environment: macos-release
+    permissions:
+      contents: read
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      AURORA_SIGNING_KEYCHAIN_TIMEOUT: '7200'
+    outputs:
+      dmg-sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: aurora-silicon/aurora-distributions
+          ref: ${{ needs.plan.outputs.profiles-revision }}
+          path: delivery
+          sparse-checkout: site/installer/Profiles/omarchy-hyprland
+          persist-credentials: false
+      - id: package
+        name: Build, sign, notarize, staple and package
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUILD_NUMBER: ${{ needs.plan.outputs.build-number }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.NOTARY_API_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/openssl@3/bin:$PATH"
+          source Packaging/identity.conf
+          export APPLE_TEAM_ID=$INSTALLER_TEAM_ID
+          bash Packaging/with-apple-signing.sh bash Packaging/with-apple-notary.sh \
+            bash Packaging/release/build-dmg --profiles "$GITHUB_WORKSPACE/delivery/site/installer/Profiles" \
+            --version "$VERSION" --build-number "$BUILD_NUMBER" --output "$RUNNER_TEMP/out"
+          echo "sha256=$(cut -d' ' -f1 "$RUNNER_TEMP/out/"*.dmg.sha256)" | tee -a "$GITHUB_OUTPUT"
+      # A notarized dmg leaves this job only for a release, and only for the
+      # publish job; a signed dry run keeps the checksum.
+      - if: needs.plan.outputs.dry-run == 'false'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: signed-dmg
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Attest and publish the draft release
+    needs: [plan, sign]
+    if: needs.plan.outputs.dry-run == 'false' && needs.plan.outputs.signing == 'developer-id' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: signed-dmg
+          path: ${{ runner.temp }}/out
+      - name: Check the signed dmg
+        env:
+          DMG_SHA256: ${{ needs.sign.outputs.dmg-sha256 }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          source Packaging/identity.conf
+          dmg="$RUNNER_TEMP/out/$INSTALLER_FILE_STEM-$VERSION.dmg"
+          echo "$DMG_SHA256  $dmg" | shasum -a 256 -c -
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+          echo "DMG=$dmg" >>"$GITHUB_ENV"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.DMG }}
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: bash Packaging/release/publish-app --target github-release --version "$VERSION" "$DMG" "$DMG.sha256"

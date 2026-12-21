@@ -15,6 +15,8 @@ jobs:
       XCODEBUILDMCP_SENTRY_DISABLED: 'true'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
       - name: Install pinned native build driver
         run: |
           set -euo pipefail
@@ -46,7 +48,7 @@ jobs:
       - name: Render actual native components in both appearances
         run: |
           set -euo pipefail
-          app="$RUNNER_TEMP/preview/Aurora Installer.app"
+          app="$RUNNER_TEMP/preview/Omarchy Installer.app"
           for screen in chooser loading preparing download prefetch existing allocation install; do
             for appearance in light dark; do
               output="$RUNNER_TEMP/evidence/$screen-$appearance.png"
@@ -59,7 +61,7 @@ jobs:
       - name: Render the Developer mode badge in both appearances
         run: |
           set -euo pipefail
-          app="$RUNNER_TEMP/preview/Aurora Installer.app"
+          app="$RUNNER_TEMP/preview/Omarchy Installer.app"
           for appearance in light dark; do
             output="$RUNNER_TEMP/evidence/chooser-developer-mode-$appearance.png"
             arguments=(--simulate --preview-screen=chooser --preview-developer-mode "--snapshot=$output" --quit-after-snapshot)
@@ -70,7 +72,7 @@ jobs:
       - name: Render the whole flow offscreen
         run: |
           set -euo pipefail
-          app="$RUNNER_TEMP/preview/Aurora Installer.app"
+          app="$RUNNER_TEMP/preview/Omarchy Installer.app"
           open -W "$app" --args "--render-flow=$RUNNER_TEMP/evidence/flow"
           ls "$RUNNER_TEMP/evidence/flow"
       - name: Require clean source formatting
@@ -84,9 +86,9 @@ jobs:
           retention-days: 14
       - name: Preserve the interactive preview executable modes
         run: |
-          tar -czf "$RUNNER_TEMP/aurora-ui-preview.tar.gz" -C "$RUNNER_TEMP/preview" 'Aurora Installer.app'
+          tar -czf "$RUNNER_TEMP/omarchy-ui-preview.tar.gz" -C "$RUNNER_TEMP/preview" 'Omarchy Installer.app'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: aurora-ui-preview
-          path: ${{ runner.temp }}/aurora-ui-preview.tar.gz
+          name: omarchy-ui-preview
+          path: ${{ runner.temp }}/omarchy-ui-preview.tar.gz
           retention-days: 14
