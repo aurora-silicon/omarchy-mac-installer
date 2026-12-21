@@ -62,6 +62,13 @@ The workflow keeps your `v*` tag trigger, `macos-release` environment, draft pre
 
 The certificate must belong to team `T2C384FJBD`, which `identity.conf` already names. One thing is looser than your current workflow: the sign job also compiles the app, so the certificate is on the runner during the build. [Release builds](macOS/docs/mac-app-release.md) has the details.
 
+## Tested
+
+At `d59f4a92`, on a hosted macOS 26 runner:
+
+- [All checks pass](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/50803385721): 1,999 debug and 1,977 release XCTest tests, 15 and 13 of them skipped, plus the Recovery build, formatting and portable checks. The run also has screenshots of the simulated flow.
+- [The ad hoc DMG builds](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/50803390181), and the app in it opens on the Omarchy welcome screen. That was a virtual Mac.
+
 ## Not tested
 
 - No install has been run with this build. The ad hoc image can't start its helper, so that needs a signed build and a spare Mac.
@@ -72,6 +79,7 @@ The certificate must belong to team `T2C384FJBD`, which `identity.conf` already 
 ## Smaller questions
 
 - **Name:** the app is "Omarchy Installer", but its window says "Omarchy Mac Installer". Which one?
+- **Startup name:** new installs appear as "Aurora Omarchy" in Startup Options. Should that be "Omarchy"?
 - **Recovery:** the Recovery app is still called "Aurora Installer", because published images and existing installs look for that name. Renaming it needs matching images.
 - **Credit:** every screen has a "Powered by Aurora" mark. Keep it?
 - **Version:** 2.5.0 is a placeholder.
