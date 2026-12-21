@@ -1,0 +1,38 @@
+[Unit]
+Description=Move Aurora's partitions into the space macOS had (after Recovery removed macOS)
+Documentation=https://github.com/aurora-silicon/aurora-distributions/blob/main/docs/whole-disk.md
+# Runs before any local file system is mounted, so the EFI partition and
+# /boot are unmounted while they are copied. Recovery's record
+# (aurora/whole-disk/removed.json) is on the EFI partition itself, so no
+# ConditionPathExists can see it: the tool reads the GPT first and mounts
+# the EFI partition (read-only, at a private directory) only when a free
+# extent of 1 GiB or more lies before /boot. Otherwise it does nothing.
+# If a partition's table entry was switched but the kernel couldn't follow,
+# the tool restarts the Mac (--reboot-on-stale) instead of letting /boot or
+# the EFI partition be mounted from the old place; starting reboot.target
+# cancels the pending mounts and the next start reads the table afresh.
+# Any other failure leaves the disk consistent and the boot goes on.
+# An encrypted root is copied whole, as it is on the disk, with the file
+# system frozen, and the Mac restarts right after its table entry moves.
+# ExecStopPost thaws the root should the tool be killed before that.
+DefaultDependencies=no
+# "|" makes the pair triggering: the unit runs when either name exists. A
+# further "|" Condition would join this OR; a plain one must hold as well.
+# LEGACY-ASAHI(2027-02-28): aura before the rename writes only asahi,.
+ConditionPathExists=|/proc/device-tree/chosen/aurora,efi-system-partition
+ConditionPathExists=|/proc/device-tree/chosen/asahi,efi-system-partition
+Wants=local-fs-pre.target
+After=systemd-udev-trigger.service systemd-remount-fs.service
+Before=local-fs-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/aurora-whole-disk move --yes --reboot-on-stale
+ExecStopPost=-/usr/bin/aurora-whole-disk thaw
+PrivateMounts=yes
+TimeoutStartSec=6h
+StandardOutput=journal+console
+
+[Install]
+WantedBy=sysinit.target

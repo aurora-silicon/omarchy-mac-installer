@@ -1,0 +1,563 @@
+name: Build native installer release
+on:
+  workflow_dispatch:
+    inputs:
+      profiles-revision:
+        description: Immutable aurora-distributions commit with matching signed catalogs
+        required: true
+      test-local-payloads:
+        description: Test DMG with local payload cache, CI artifact only; publish-release must be false
+        type: boolean
+        default: false
+        required: true
+      version:
+        description: Installer marketing version
+        default: '0.2.0'
+        required: true
+      release-tag:
+        description: Immutable installer release tag (vX.Y.Z, vX.Y.Z-rc.N, vX.Y.Z-beta.N, or vX.Y.Z-alpha.N)
+        default: 'v0.2.0-alpha.1'
+        required: true
+      stable-release-tag:
+        description: Published installer tag for the signed Stable catalogs to use as the app default
+        default: ''
+        required: false
+      publish-release:
+        description: Publish a GitHub release after building; disable for a signed local rebuild
+        type: boolean
+        default: true
+        required: true
+      flavour:
+        description: Installer flavour (aurora = all distributions; omarchy = Omarchy only). Not aurora needs publish-release false
+        type: choice
+        options: [aurora, omarchy]
+        default: aurora
+        required: true
+      playground:
+        description: Play build that starts in simulation, with a Use Real Disk toggle; CI artifact only, publish-release must be false
+        type: boolean
+        default: false
+        required: true
+      notes_path:
+        description: Repo-relative Markdown release notes file (required when publish-release is true)
+        default: ''
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: native-installer-dmg-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'aurora-silicon/aurora-installer'
+    # The signing and notary secrets live in this environment. Its protection
+    # rules (required reviewers) gate every run, whichever branch is dispatched.
+    environment: apple-signing
+    runs-on: macos-26
+    timeout-minutes: 90
+    outputs:
+      omarchy: ${{ steps.catalogs.outputs.omarchy }}
+      ubuntu: ${{ steps.catalogs.outputs.ubuntu }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      XCODEBUILDMCP_SENTRY_DISABLED: 'true'
+      AURORA_DEVELOPER_BUILD: ${{ inputs.test-local-payloads && '1' || '0' }}
+      # AURORA_ENABLE_OMARCHY is set by the catalog step: 1 exactly when the
+      # profiles revision publishes omarchy-hyprland and this build bundles it.
+      AURORA_FLAVOUR: ${{ inputs.flavour }}
+      AURORA_PLAYGROUND: ${{ inputs.playground && '1' || '0' }}
+      AURORA_LOCAL_PAYLOAD_TEST_BUILD: ${{ inputs.test-local-payloads && '1' || '0' }}
+      AURORA_SIGNING_KEYCHAIN_TIMEOUT: '5400'
+    defaults:
+      run:
+        shell: bash
+        working-directory: macOS
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Validate immutable inputs
+        env:
+          PROFILES_REVISION: ${{ inputs.profiles-revision }}
+          APP_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          STABLE_RELEASE_TAG: ${{ inputs.stable-release-tag }}
+          LOCAL_PAYLOAD_TEST: ${{ inputs.test-local-payloads }}
+          PUBLISH_RELEASE: ${{ inputs.publish-release }}
+          FLAVOUR: ${{ inputs.flavour }}
+          PLAYGROUND: ${{ inputs.playground }}
+          NOTES_PATH: ${{ inputs.notes_path }}
+        run: |
+          set -euo pipefail
+          if [[ $LOCAL_PAYLOAD_TEST == true && $PUBLISH_RELEASE == true ]]; then
+            echo 'Local payload test builds are CI artifacts only and cannot be published.' >&2
+            exit 1
+          fi
+          if [[ (${PLAYGROUND:-false} == true || ${FLAVOUR:-aurora} != aurora) && $PUBLISH_RELEASE == true ]]; then
+            echo 'Play builds and non-Aurora flavours are CI artifacts only and cannot be published.' >&2
+            exit 1
+          fi
+          [[ $PROFILES_REVISION =~ ^[0-9a-f]{40}$ ]]
+          [[ $APP_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|beta|rc)\.[1-9][0-9]*)?$ ]]
+          [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+          [[ -z $STABLE_RELEASE_TAG || $STABLE_RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[1-9][0-9]*)?$ ]]
+          [[ $(uname -m) == arm64 ]]
+          python3 - <<'PYNOTES'
+          import os, sys
+          from pathlib import Path
+
+          publish = os.environ.get('PUBLISH_RELEASE', '') == 'true'
+          raw = os.environ.get('NOTES_PATH', '')
+          if not raw.strip():
+              if publish:
+                  sys.exit('publish-release requires a non-empty repo-relative notes_path.')
+              sys.exit(0)
+          if raw != raw.strip() or '\x00' in raw or '\\' in raw or raw.startswith('/'):
+              sys.exit(f'notes_path must be a clean repo-relative POSIX path: {raw!r}')
+          parts = raw.split('/')
+          if any(part in ('', '.', '..') for part in parts):
+              sys.exit(f'notes_path must not traverse or escape the repository: {raw!r}')
+          root = Path(os.environ.get('GITHUB_WORKSPACE') or os.getcwd()).resolve()
+          candidate = root
+          for part in parts:
+              candidate = candidate / part
+              if candidate.is_symlink():
+                  sys.exit(f'notes_path must not follow symlinks: {raw!r}')
+          if not candidate.is_file():
+              sys.exit(f'notes_path does not exist or is not a regular file: {raw!r}')
+          try:
+              candidate.resolve().relative_to(root)
+          except ValueError:
+              sys.exit(f'notes_path resolves outside the repository: {raw!r}')
+          if candidate.stat().st_size > 1 << 20:
+              sys.exit(f'notes_path exceeds 1 MiB limit: {raw!r}')
+          if not candidate.read_text(encoding='utf-8').strip():
+              sys.exit(f'notes_path must not be empty: {raw!r}')
+          PYNOTES
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: aurora-silicon/aurora-distributions
+          ref: ${{ inputs.profiles-revision }}
+          path: delivery
+          sparse-checkout: |
+            keys
+            site/installer/Profiles
+          persist-credentials: false
+      - name: Load the current signed distribution catalogs
+        id: catalogs
+        env:
+          STABLE_RELEASE_TAG: ${{ inputs.stable-release-tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! -x /opt/homebrew/opt/openssl@3/bin/openssl ]]; then brew install openssl@3; fi
+          directory="$RUNNER_TEMP/alpha-catalogs"
+          mkdir -p "$directory"
+          python3 - "$directory" <<'PYKEY'
+          from pathlib import Path
+          import sys
+          public=Path('Release/trust-root.ed25519.pub').read_bytes()
+          assert len(public)==32
+          (Path(sys.argv[1])/'public.der').write_bytes(bytes.fromhex('302a300506032b6570032100')+public)
+          PYKEY
+          python3 - "$directory" <<'PYCATALOGS'
+          from pathlib import Path
+          import os,shutil,sys
+          root=Path(sys.argv[1]);source=Path(os.environ['GITHUB_WORKSPACE'])/'delivery/site/installer/Profiles'
+          expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
+          opt_in={'omarchy-hyprland'} | {f'ubuntu-{s}' for s in ('gnome','minimal')}
+          assert expected <= {p.name for p in source.iterdir()} <= expected | opt_in
+          # Omarchy ships whenever this revision publishes its profile, with the
+          # same checks as every other profile. The app enables Omarchy exactly
+          # then: an Omarchy it can't install must never be offered.
+          omarchy=(source/'omarchy-hyprland').exists() or (source/'omarchy-hyprland').is_symlink()
+          assert omarchy or os.environ['AURORA_FLAVOUR']!='omarchy','the Omarchy flavour needs omarchy-hyprland at this profiles revision'
+          # Ubuntu ships the same way, both profiles or none: an app without
+          # them hides Ubuntu.
+          ubuntu_profiles={f'ubuntu-{s}' for s in ('gnome','minimal')}
+          ubuntu=any((source/p).exists() or (source/p).is_symlink() for p in ubuntu_profiles)
+          for profile in sorted(expected|({'omarchy-hyprland'} if omarchy else set())|(ubuntu_profiles if ubuntu else set())):
+              destination=root/'Profiles'/profile
+              destination.mkdir(parents=True)
+              for name in ('release.json','trust-root.ed25519.pub','catalog.json','catalog.json.sig'):
+                  original=source/profile/name
+                  assert original.is_file() and not original.is_symlink() and original.stat().st_size<=1<<20
+                  shutil.copyfile(original,destination/name)
+              if os.environ['STABLE_RELEASE_TAG']:
+                  stable=destination/'channels/stable'
+                  stable.mkdir(parents=True)
+                  original_stable=source/profile/'channels/stable'
+                  assert original_stable.is_dir() and not original_stable.is_symlink() and not original_stable.parent.is_symlink()
+                  for name,limit in (('catalog.json',1<<20),('catalog.json.sig',64),('catalog.signed.json',1500000)):
+                      original=original_stable/name
+                      assert original.is_file() and not original.is_symlink() and original.stat().st_size<=limit
+                      shutil.copyfile(original,stable/name)
+              # Each fetched channel's signed catalog, for its build floor (see
+              # prepare-distribution-release.py); an absent one gets no floor.
+              for channel in ('stable','rc','edge-alpha'):
+                  original=source/profile/'channels'/channel/'catalog.signed.json'
+                  if not original.exists() and not original.is_symlink():
+                      continue
+                  if channel=='stable' and os.environ['STABLE_RELEASE_TAG']:
+                      continue  # Copied above with its detached catalog.
+                  assert not any(p.is_symlink() for p in (original,original.parent,original.parent.parent))
+                  assert original.is_file() and original.stat().st_size<=1572864
+                  (destination/'channels'/channel).mkdir(parents=True)
+                  shutil.copyfile(original,destination/'channels'/channel/'catalog.signed.json')
+          with open(os.environ['GITHUB_ENV'],'a') as environment:
+              environment.write(f'AURORA_ENABLE_OMARCHY={int(omarchy)}\nAURORA_BUNDLE_UBUNTU={int(ubuntu)}\n')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+              output.write(f'omarchy={str(omarchy).lower()}\nubuntu={str(ubuntu).lower()}\n')
+          print('Omarchy', 'bundled' if omarchy else 'not published at this revision')
+          print('Ubuntu', 'bundled' if ubuntu else 'not published at this revision')
+          PYCATALOGS
+      - name: Require catalogs paired with this execution contract
+        env:
+          APP_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          LOCAL_PAYLOAD_TEST: ${{ inputs.test-local-payloads }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/alpha-catalogs/Profiles" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          profiles=Path(sys.argv[1])
+          delivery=Path(os.environ['GITHUB_WORKSPACE'])/'delivery/site/installer/Profiles'
+          expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
+          if os.environ['AURORA_ENABLE_OMARCHY']=='1':
+              expected.add('omarchy-hyprland')
+          if os.environ['AURORA_BUNDLE_UBUNTU']=='1':
+              expected|={'ubuntu-gnome','ubuntu-minimal'}
+          assert {p.name for p in profiles.iterdir()} == expected
+          schemas=set()
+          models_by_profile={}
+          for profile in profiles.iterdir():
+              catalog=json.loads((profile/'catalog.json').read_text())
+              enabled=[m for m in catalog['models'] if m['status']=='enabled']
+              assert enabled, profile.name
+              schemas.add(catalog['schemaVersion'])
+              models_by_profile[profile.name]={m['deviceIdentifier'] for m in enabled}
+              assert all(m['installationProfile']==profile.name for m in enabled)
+              # The installer runs only its built-in native engine: schema 5, no engine pins.
+              assert catalog['schemaVersion']==5, profile.name
+              for model in enabled:
+                  assert all(key not in model for key in ('engineVersion','engineDigest',
+                      'engineArtifact','repairManifestDigest','repairManifestArtifact')), profile.name
+              installer=catalog['installer']
+              if os.environ['LOCAL_PAYLOAD_TEST']=='true':
+                  # Sealed Testing ships inside this app: bind it to this release.
+                  assert installer['minimumVersion']==os.environ['APP_VERSION']
+                  assert installer['latestVersion']==os.environ['APP_VERSION']
+                  assert installer['downloadURL'].endswith('/releases/tag/'+os.environ['RELEASE_TAG'])
+              else:
+                  # Nightly is fetched at install time; the app only has to be
+                  # new enough for the delivery it will read.
+                  version=lambda v: tuple(map(int,v.split('.')))
+                  assert version(installer['minimumVersion'])<=version(os.environ['APP_VERSION']),profile.name
+                  # The Testing floor comes from this delivery, so it must be what
+                  # the feed serves now: no stale profiles-revision, and the base
+                  # catalog must be the Testing envelope the app will fetch.
+                  import base64,urllib.request
+                  base=(profile/'catalog.json').read_bytes()
+                  envelope=delivery/profile.name/'channels/testing/catalog.signed.json'
+                  assert base64.b64decode(json.loads(envelope.read_bytes())['catalog'])==base,profile.name
+                  url=json.loads((profile/'release.json').read_text())['channels']['testing']['catalog_url']
+                  with urllib.request.urlopen(url,timeout=60) as response:
+                      live=json.loads(base64.b64decode(json.loads(response.read(1572864))['catalog']))
+                  assert live['sequence']==catalog['sequence'],(profile.name,live['sequence'],catalog['sequence'])
+          assert len(schemas)==1 and len(set(map(frozenset,models_by_profile.values())))==1
+          keys=Path(os.environ['GITHUB_WORKSPACE'])/'delivery/keys'
+
+          def models_in(path):
+              identifiers=json.loads(path.read_text())['supported']
+              assert len(identifiers)==len(set(identifiers)), path
+              return set(identifiers)
+
+          published=models_in(keys/'supported-models.json')
+          assert published in (models_in(keys/'supported-models-58.json'),
+                               models_in(keys/'supported-models-65.json'))
+          assert 'apple,j700' in published and published<=models_in(Path('scripts/supported-models.json'))
+          assert all(models==published for models in models_by_profile.values())
+          PY
+      - name: Install the pinned native build driver
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/evidence" "$RUNNER_TEMP/download"
+          if [[ ! -x /opt/homebrew/bin/bash ]]; then brew install bash; fi
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          if [[ ! -x /opt/homebrew/opt/openssl@3/bin/openssl ]]; then brew install openssl@3; fi
+          echo /opt/homebrew/opt/openssl@3/bin >> "$GITHUB_PATH"
+          { git rev-parse HEAD; sw_vers; uname -m; xcodebuild -version; xcrun swift --version; } > "$RUNNER_TEMP/evidence/toolchain.txt"
+          cd "$RUNNER_TEMP/tools"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/getsentry/XcodeBuildMCP/releases/download/v2.7.0/xcodebuildmcp-2.7.0-darwin-arm64.tar.gz -o tool.tar.gz
+          echo 'bd724a2c0e6ffe027b3f46257e66d626149a64cd045f4867124bd683b3cf081a  tool.tar.gz' | shasum -a 256 -c -
+          tar -xzf tool.tar.gz
+          rm tool.tar.gz
+          echo "$PWD/xcodebuildmcp-2.7.0-darwin-arm64/bin" >> "$GITHUB_PATH"
+      - name: Qualify the immutable native candidate
+        run: |
+          set -euo pipefail
+          xcrun swift-format lint --strict --recursive Package.swift Sources Plugins Tests Recovery/Package.swift Recovery/Sources Recovery/Tests
+          configuration=release
+          if [[ $AURORA_LOCAL_PAYLOAD_TEST_BUILD == 1 ]]; then configuration=debug; fi
+          profile_tests=InstallationSelectionTests
+          # A release that bundles Omarchy also proves its payload contract.
+          if [[ $AURORA_ENABLE_OMARCHY == 1 ]]; then
+            profile_tests+='|NativePayloadPreflightTests.testOmarchy'
+          fi
+          xcodebuildmcp swift-package test --package-path "$PWD" --configuration release \
+            --filter "$profile_tests" 2>&1 | tee "$RUNNER_TEMP/evidence/release-profile-tests.log"
+          # Release builds must ignore the local payload opt-in.
+          AURORA_LOCAL_PAYLOAD_TEST_BUILD=1 xcodebuildmcp swift-package test \
+            --package-path "$PWD" --configuration release --filter 'VerifiedArtifactStagerTests.testLocal' \
+            2>&1 | tee "$RUNNER_TEMP/evidence/local-source-release.log"
+          if [[ $configuration == debug ]]; then
+            xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug \
+              --filter 'VerifiedArtifactStagerTests.testLocal' \
+              2>&1 | tee "$RUNNER_TEMP/evidence/local-source-test.log"
+          fi
+          xcodebuildmcp swift-package build --package-path "$PWD" --configuration "$configuration" 2>&1 | tee "$RUNNER_TEMP/evidence/build.log"
+          bash Recovery/build-recovery.sh "$RUNNER_TEMP/recovery-template" 2>&1 | tee "$RUNNER_TEMP/evidence/recovery.log"
+      - name: Select DMG artifact
+        id: dmg
+        env:
+          APP_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          suffix=
+          if [[ $AURORA_FLAVOUR == omarchy ]]; then suffix+=-omarchy; fi
+          if [[ $AURORA_PLAYGROUND == 1 ]]; then suffix+=-playground; fi
+          if [[ $AURORA_LOCAL_PAYLOAD_TEST_BUILD == 1 ]]; then suffix+=-local-test; fi
+          artifact=notarized-installer-dmg
+          if [[ -n $suffix ]]; then artifact="test${suffix}-installer-dmg"; fi
+          if [[ $suffix == -local-test ]]; then artifact=test-local-payload-installer-dmg; fi
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "filename=Aurora-Installer-$APP_VERSION$suffix.dmg" >> "$GITHUB_OUTPUT"
+      - name: Sign, notarize and package the tiny application
+        env:
+          DMG_FILENAME: ${{ steps.dmg.outputs.filename }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          AURORA_APP_VERSION: ${{ inputs.version }}
+          STABLE_RELEASE_TAG: ${{ inputs.stable-release-tag }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/package.sh" <<'PACKAGE'
+          #!/bin/bash
+          set -euo pipefail
+          source Packaging/identity.conf
+          release_args=(--profiles "$RUNNER_TEMP/alpha-catalogs/Profiles"
+                        --output "$RUNNER_TEMP/release" --signing-team "$AURORA_TEAM_ID")
+          # Only Stable is pinned to a release: its sealed catalogs make the app
+          # reproducible. Nightly and Edge are read from their signed feeds at
+          # install time, never older than the floor recorded here. A local
+          # payload test build seals its Testing catalog (developer builds).
+          if [[ -n "$STABLE_RELEASE_TAG" ]]; then
+            release_args+=(--sealed --stable-release-tag "$STABLE_RELEASE_TAG")
+          elif [[ $AURORA_LOCAL_PAYLOAD_TEST_BUILD == 1 ]]; then
+            release_args+=(--sealed)
+          fi
+          python3 scripts/prepare-distribution-release.py "${release_args[@]}"
+          export AURORA_APP_BUILD_NUMBER=$(date -u +%y%m%d%H%M)
+          export AURORA_RECOVERY_TEMPLATE="$RUNNER_TEMP/recovery-template/$INSTALLER_APP_NAME.app"
+          bash Packaging/build-app.sh "$RUNNER_TEMP/release" "$RUNNER_TEMP/application"
+          app="$RUNNER_TEMP/application/$INSTALLER_APP_NAME.app"
+          python3 - "$app/Contents/Resources/Release/Profiles" \
+            "$RUNNER_TEMP/release/profile-manifest.json" <<'PYPROFILES'
+          import hashlib,json,os,sys
+          from pathlib import Path
+          profiles=Path(sys.argv[1]);manifest=json.loads(Path(sys.argv[2]).read_text())
+          expected={f'{d}-{s}' for d in ('fedora','arch','nixos','debian') for s in ('kde','gnome','minimal')}
+          if os.environ['AURORA_ENABLE_OMARCHY']=='1':
+              expected.add('omarchy-hyprland')
+          if os.environ['AURORA_BUNDLE_UBUNTU']=='1':
+              expected|={'ubuntu-gnome','ubuntu-minimal'}
+          sealed=bool(os.environ['STABLE_RELEASE_TAG']) or os.environ['AURORA_LOCAL_PAYLOAD_TEST_BUILD']=='1'
+          assert manifest['sealed']==sealed and set(manifest['profiles'])==expected
+          assert {p.name for p in profiles.iterdir()}==expected
+          if not sealed:
+              # Nothing pins Nightly: no catalog in the app, only its floor.
+              assert not (profiles.parent/'catalog.json').exists()
+              for profile,record in manifest['profiles'].items():
+                  assert not (profiles/profile/'catalog.json').exists(),profile
+                  floor=json.loads((profiles/profile/'catalog-floor.json').read_text())['minimum_sequence']
+                  assert floor['testing']==record['sequence'],profile
+                  descriptor=json.loads((profiles/profile/'release.json').read_text())
+                  assert descriptor['default_channel']=='testing',profile
+                  print(profile,'fetched',json.dumps(floor,sort_keys=True))
+              sys.exit(0)
+          for profile,record in manifest['profiles'].items():
+              data=(profiles/profile/'catalog.json').read_bytes()
+              assert hashlib.sha256(data).hexdigest()==record['catalog_sha256'],profile
+              catalog=json.loads(data)
+              assert catalog['sequence']==record['sequence'],profile
+              assert all(model.get('installationProfile') in (None,profile) for model in catalog['models']),profile
+              # The sealed default sits at its own floor, so it is never refused.
+              floor=json.loads((profiles/profile/'catalog-floor.json').read_text())['minimum_sequence']
+              default='stable' if os.environ['STABLE_RELEASE_TAG'] else 'testing'
+              assert floor[default]==record['sequence'],profile
+              print(profile,json.dumps(floor,sort_keys=True))
+          assert (profiles.parent/'catalog.json').read_bytes()==(profiles/'fedora-gnome/catalog.json').read_bytes()
+          PYPROFILES
+          expected=disabled
+          if [[ $AURORA_LOCAL_PAYLOAD_TEST_BUILD == 1 ]]; then expected=enabled; fi
+          python3 Packaging/check-local-payload-policy.py --expected "$expected" "$app" \
+            | tee "$RUNNER_TEMP/evidence/local-source-policy.txt"
+          cp "$RUNNER_TEMP/release/profile-manifest.json" "$RUNNER_TEMP/evidence/"
+          bash Packaging/check-download-size.sh "$app" | tee "$RUNNER_TEMP/evidence/app-size.log"
+          bash Packaging/notarize-app.sh "$app"
+          # Keep a qualified app if later DMG packaging/publication fails.
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/qualified-notarized-app.zip"
+          bash Packaging/make-download-dmg.sh "$app" "$RUNNER_TEMP/download/$DMG_FILENAME"
+          cp "$RUNNER_TEMP/release/profile-manifest.json" "$RUNNER_TEMP/evidence/"
+          (cd "$RUNNER_TEMP/download" && shasum -a 256 "$DMG_FILENAME") > "$RUNNER_TEMP/evidence/dmg.sha256"
+          PACKAGE
+          bash Packaging/with-apple-signing.sh bash Packaging/with-apple-notary.sh bash "$RUNNER_TEMP/package.sh" \
+            2>&1 | tee "$RUNNER_TEMP/evidence/packaging.log"
+          [[ -z $(find "$RUNNER_TEMP" -maxdepth 1 -type d \( -name 'aurora-signing.*' -o -name 'aurora-notary.*' \) -print) ]]
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: native-dmg-evidence
+          path: ${{ runner.temp }}/evidence/
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: qualified-notarized-app
+          path: ${{ runner.temp }}/qualified-notarized-app.zip
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ steps.dmg.outputs.artifact }}
+          path: ${{ runner.temp }}/download/${{ steps.dmg.outputs.filename }}
+          if-no-files-found: error
+          retention-days: 14
+  release:
+    if: inputs.publish-release && !inputs.test-local-payloads && !inputs.playground && inputs.flavour == 'aurora'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Require passing checks for this exact source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..80}; do
+            checks=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow native-checks.yml \
+              --commit "$GITHUB_SHA" --event push --limit 1 --json status,conclusion)
+            status=$(jq -r '.[0].status // "pending"' <<< "$checks")
+            if [[ $status == completed ]]; then
+              [[ $(jq -r '.[0].conclusion' <<< "$checks") == success ]]
+              exit
+            fi
+            sleep 15
+          done
+          echo "Native checks did not finish; withholding the release." >&2
+          exit 1
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          name: notarized-installer-dmg
+          path: download
+      - name: Publish the notarized installer release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROFILES_REVISION: ${{ inputs.profiles-revision }}
+          APP_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          OMARCHY: ${{ needs.build.outputs.omarchy }}
+          UBUNTU: ${{ needs.build.outputs.ubuntu }}
+          NOTES_PATH: ${{ inputs.notes_path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-alpha\.([1-9][0-9]*)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION Alpha ${BASH_REMATCH[2]}"
+            release_args=(--prerelease)
+          elif [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-beta\.([1-9][0-9]*)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION Beta ${BASH_REMATCH[2]}"
+            release_args=(--prerelease)
+          elif [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-rc\.([1-9][0-9]*)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION RC ${BASH_REMATCH[2]}"
+            release_args=(--prerelease)
+          elif [[ $RELEASE_TAG =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            [[ ${BASH_REMATCH[1]} == "$APP_VERSION" ]]
+            title="Aurora Installer $APP_VERSION"
+            release_args=()
+          else
+            echo "Unsupported release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          python3 - <<'PYPUBLISH'
+          import hashlib, os, sys
+          from pathlib import Path
+
+          raw = os.environ.get('NOTES_PATH', '')
+          if not raw.strip():
+              sys.exit('Publishing a release requires a non-empty repo-relative notes_path.')
+          if raw != raw.strip() or '\x00' in raw or '\\' in raw or raw.startswith('/'):
+              sys.exit(f'notes_path must be a clean repo-relative POSIX path: {raw!r}')
+          parts = raw.split('/')
+          if any(part in ('', '.', '..') for part in parts):
+              sys.exit(f'notes_path must not traverse or escape the repository: {raw!r}')
+          root = Path(os.environ.get('GITHUB_WORKSPACE') or os.getcwd()).resolve()
+          candidate = root
+          for part in parts:
+              candidate = candidate / part
+              if candidate.is_symlink():
+                  sys.exit(f'notes_path must not follow symlinks: {raw!r}')
+          if not candidate.is_file():
+              sys.exit(f'notes_path does not exist or is not a regular file: {raw!r}')
+          try:
+              candidate.resolve().relative_to(root)
+          except ValueError:
+              sys.exit(f'notes_path resolves outside the repository: {raw!r}')
+          if candidate.stat().st_size > 1 << 20:
+              sys.exit(f'notes_path exceeds 1 MiB limit: {raw!r}')
+          authored = candidate.read_text(encoding='utf-8').strip()
+          if not authored:
+              sys.exit(f'notes_path must not be empty: {raw!r}')
+
+          dmg = Path('download') / f"Aurora-Installer-{os.environ['APP_VERSION']}.dmg"
+          if list(Path('download').glob('*.dmg')) != [dmg] or dmg.is_symlink() or not dmg.is_file():
+              sys.exit(f'Expected exactly one release DMG: {dmg}')
+          digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
+
+          profiles = 'twelve distribution profiles'
+          if os.environ.get('OMARCHY') == 'true':
+              profiles = 'twelve distribution profiles and Omarchy'
+          if os.environ.get('UBUNTU') == 'true':
+              profiles += ', plus two Ubuntu profiles'
+          footer = '\n'.join([
+              '---',
+              '',
+              '## Build and verification',
+              '',
+              f"- **Source:** `{os.environ['GITHUB_SHA']}`",
+              f"- **Profiles:** `{os.environ['PROFILES_REVISION']}`",
+              f"- **Build evidence:** {os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              f'- **DMG SHA-256 (`{dmg.name}`):** `{digest}`',
+              '',
+              f'Signed and notarized DMG for {profiles}. Nightly and Edge read their signed catalogs at install time.',
+          ])
+          Path('notes.md').write_text(f'{authored}\n\n{footer}\n', encoding='utf-8')
+          PYPUBLISH
+          gh release create "$RELEASE_TAG" "download/Aurora-Installer-$APP_VERSION.dmg" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" ${release_args[@]+"${release_args[@]}"} --title "$title" --notes-file notes.md

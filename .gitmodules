@@ -1,0 +1,3 @@
+[submodule "aura"]
+	path = aura
+	url = https://github.com/aurora-silicon/aura.git

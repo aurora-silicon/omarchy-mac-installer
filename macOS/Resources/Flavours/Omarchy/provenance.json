@@ -1,0 +1,147 @@
+{
+  "flavour": "omarchy",
+  "note": "Assets and ported code in the Omarchy flavour. Aurora Silicon has the Omarchy Mac maintainers' permission to use all Omarchy Mac assets (installer UI brief, 2026-12-01). Licence texts: THIRD_PARTY_NOTICES-Omarchy.txt beside this file.",
+  "assets": [
+    {
+      "file": "macOS/Resources/Flavours/Omarchy/OmarchyInstaller.icns",
+      "what": "Omarchy Mac app icon, original Omarchy mark on an Osaka Jade (#111c18) tile, 16-1024 px",
+      "source_repo": "https://github.com/aurora-silicon/omarchy-mac",
+      "source_path": "Packaging/IconPack-Original-Osaka-Jade/OmarchyInstaller.icns",
+      "source_commit": "89ea9b5a54a88bb22f8df8ce6ffb8ce0c027fc1d",
+      "sha256": "e25b0b39c61cee9881f06f1184978e5e73241f80e42fe8b369ac79242b85b0b9",
+      "licence": "MIT (Copyright (c) David Heinemeier Hansson), repository LICENSE; Omarchy name and mark used with the Omarchy Mac maintainers' permission",
+      "modified": false
+    },
+    {
+      "file": "macOS/Resources/Flavours/Omarchy/OmarchyIcon-512.png",
+      "what": "The same icon at 512 px (masthead, About, dialogs)",
+      "source_repo": "https://github.com/aurora-silicon/omarchy-mac",
+      "source_path": "Packaging/IconPack-Original-Osaka-Jade/OmarchyInstaller.iconset/icon_512x512.png",
+      "source_commit": "89ea9b5a54a88bb22f8df8ce6ffb8ce0c027fc1d",
+      "sha256": "5b8bebb201e3dcfc74376ff49bb0f68eb4a0c6fcc7fe7b6aa5ca13a518f04b46",
+      "licence": "MIT (Copyright (c) David Heinemeier Hansson); mark used with permission",
+      "modified": false
+    },
+    {
+      "file": "macOS/Resources/Flavours/Omarchy/OmarchyIcon-1024.png",
+      "what": "The same icon at 1024 px",
+      "source_repo": "https://github.com/aurora-silicon/omarchy-mac",
+      "source_path": "Packaging/IconPack-Original-Osaka-Jade/Omarchy-Osaka-Jade-1024.png",
+      "source_commit": "89ea9b5a54a88bb22f8df8ce6ffb8ce0c027fc1d",
+      "sha256": "74e334691ae86b622a539051a77cfd737063a4297f761fb747d682d568092b7f",
+      "licence": "MIT (Copyright (c) David Heinemeier Hansson); mark used with permission",
+      "modified": false
+    },
+    {
+      "file": "macOS/Design/Assets/MacBookPowerButton.png",
+      "what": "MacBook power-key illustration with its own sand-gold key outline (already in this repo; shipped by Packaging/build-app.sh as Resources/MacBookPowerButton.png). Generated with an image model per its .prompt.txt",
+      "source_repo": "https://github.com/aurora-silicon/omarchy-mac-installer",
+      "source_path": "Design/Assets/MacBookPowerButton.png",
+      "source_commit": "fd8155233be5e503d59c598d3dc7aadef10208e8",
+      "sha256": "8731d244edb013b380f37e57f836edbb1a59c9c347db47abbf49787fa170714e",
+      "licence": "MIT (Copyright (c) David Heinemeier Hansson), repository LICENSE",
+      "key_rect_pixels": [
+        872,
+        414,
+        185,
+        125
+      ],
+      "modified": false
+    },
+    {
+      "file": "macOS/Design/Assets/MacDesktopPowerButton.png",
+      "what": "Mac mini / Mac Studio rear power-button illustration with its own gold ring (already in this repo; shipped as Resources/MacDesktopPowerButton.png)",
+      "source_repo": "https://github.com/aurora-silicon/omarchy-mac-installer",
+      "source_path": "Design/Assets/MacDesktopPowerButton.png",
+      "source_commit": "fd8155233be5e503d59c598d3dc7aadef10208e8",
+      "sha256": "80088fa1c67aee0a6efb2cef544ae73a3fe6f1551dffdc34e39d3a34f5699379",
+      "licence": "MIT (Copyright (c) David Heinemeier Hansson), repository LICENSE",
+      "key_rect_pixels": [
+        840,
+        453,
+        124,
+        126
+      ],
+      "modified": false
+    }
+  ],
+  "code": [
+    {
+      "file": "macOS/Sources/AuroraAppleInstallerApp/Flavours/Omarchy/OmarchyWordmark.swift",
+      "what": "81 x 19 pixel wordmark grid, copied; colours replaced with a jade ramp; row-cascade and glint motion added",
+      "source_repo": "https://github.com/aurora-silicon/omarchy-mac-installer",
+      "source_path": "Sources/OmarchyAppleInstallerApp/OnePage/OmarchyWordmark.swift",
+      "source_commit": "fd8155233be5e503d59c598d3dc7aadef10208e8",
+      "licence": "MIT (Copyright (c) David Heinemeier Hansson)",
+      "modified": true
+    },
+    {
+      "file": "macOS/Sources/AuroraAppleInstallerApp/Flavours/Omarchy/OmarchyLogoAnimation.swift",
+      "what": "logo.txt (verbatim, embedded as strings)",
+      "source_repo": "https://github.com/basecamp/omarchy",
+      "source_path": "logo.txt",
+      "source_commit": "fbdbf852eb677f0807fd1e768f056e0c4200ea1a",
+      "licence": "MIT (Copyright (c) David Heinemeier Hansson)",
+      "modified": false
+    },
+    {
+      "file": "macOS/Sources/AuroraAppleInstallerApp/Flavours/Omarchy/OmarchyLogoAnimation.swift",
+      "what": "Swift port of ttfx's colorshift effect (gradient generation, radial travel, loop and final-gradient scenes); parameters from Omarchy's greeter invocation",
+      "source_repo": "https://github.com/omacom-io/ttfx",
+      "source_path": "src/effects/colorshift.rs, src/utils/graphics.rs (Gradient::new), src/utils/geometry.rs (find_normalized_distance_from_center)",
+      "source_commit": "14ed2742596f0056b13e25d14a83ea851adc2294",
+      "licence": "MIT (Copyright (c) 2026 37signals / omacom-io; Copyright (c) 2023 ChrisBuilds, TerminalTextEffects)",
+      "modified": true
+    },
+    {
+      "file": "macOS/Sources/AuroraAppleInstallerApp/Flavours/Omarchy/OmarchyLogoAnimation.swift",
+      "what": "Effect parameters: colorshift --gradient-stops 2 10 6 10 --gradient-frames 3 --cycles 1000 --final-gradient-stops 2, --frame-rate 60",
+      "source_repo": "https://github.com/basecamp/omarchy",
+      "source_path": "bin/omarchy-provision-owner (greeter_screen)",
+      "source_commit": "db2a412824a3aa25a2ca38945fa349c5a153e197",
+      "licence": "MIT (Copyright (c) David Heinemeier Hansson)",
+      "modified": false
+    },
+    {
+      "file": "macOS/Sources/AuroraAppleInstallerApp/Flavours/Omarchy/OmarchyLaserEtch.swift",
+      "what": "Swift port of ttfx's laseretch effect (recursive-backtracker etch order, laser beam, sparks, cool gradient); seeded generator instead of ttfx's RNG",
+      "source_repo": "https://github.com/omacom-io/ttfx",
+      "source_path": "src/effects/laseretch.rs, src/utils/spanning_tree.rs (RecursiveBacktracker)",
+      "source_commit": "14ed2742596f0056b13e25d14a83ea851adc2294",
+      "licence": "MIT (Copyright (c) 2026 37signals / omacom-io; Copyright (c) 2023 ChrisBuilds, TerminalTextEffects)",
+      "modified": true
+    },
+    {
+      "file": "macOS/Sources/AuroraAppleInstallerApp/Flavours/Omarchy/OmarchyLaserEtch.swift",
+      "what": "Effect parameters of the x86 installer's logo reveal: laseretch --final-gradient-stops 2, --frame-rate 520 (render_finish)",
+      "source_repo": "https://github.com/omacom/omarchy-iso",
+      "source_path": "configs/airootfs/usr/local/bin/omarchy-install-dashboard",
+      "source_commit": "0f848c0a95445cc55b5a670348f50f706da091e6",
+      "licence": "MIT (Copyright (c) 2026 Anton Hvornum), repository LICENSE; parameters only, no code copied",
+      "modified": false
+    },
+    {
+      "file": "macOS/Sources/AuroraAppleInstallerApp/Flavours/Omarchy/OmarchyPalette.swift",
+      "what": "Osaka Jade terminal colours color2 #549e6a, color10 #63b07a, color6 #2DD5B7",
+      "source_repo": "https://github.com/basecamp/omarchy",
+      "source_path": "themes/osaka-jade/colors.toml (branch master; removed on quattro)",
+      "source_commit": "72b3b930c77cd9211e3376133d5091c3e72fd0b3",
+      "licence": "MIT (Copyright (c) David Heinemeier Hansson)",
+      "modified": false
+    }
+  ],
+  "text": [
+    {
+      "what": "40 installer translation catalogs (macOS/Resources/OmarchyI18n/*.json), copied verbatim",
+      "source_repo": "https://github.com/omacom/omarchy-iso",
+      "source_path": "configs/airootfs/usr/share/omarchy-iso/i18n/*.json",
+      "source_commit": "04f2de3a636b08cd2418b373de3cfa1325786c56",
+      "licence": "MIT (Copyright (c) 2026 Anton Hvornum), repository LICENSE",
+      "modified": false
+    },
+    {
+      "what": "Credit line 'Made with ♥ by Omarchy Team M & The Community'",
+      "source": "Omarchy Mac's credit wording, as given in the installer UI brief (2026-12-01); not found in omarchy-mac-installer at fd8155233be5e503d59c598d3dc7aadef10208e8"
+    }
+  ]
+}

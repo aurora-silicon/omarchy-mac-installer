@@ -1,0 +1,140 @@
+#!/bin/bash
+# Runs as root during package install. Loads the pre-installed privileged helper
+# as a system LaunchDaemon so the app can reach it immediately — no Login Items,
+# no reboot, no per-user approval.
+set -u
+# build-developer-pkg.sh ships Packaging/identity.conf beside this script.
+source "$(dirname "$0")/identity.conf" || exit 1
+PLIST="/Library/LaunchDaemons/$INSTALLER_HELPER_IDENTIFIER.plist"
+LABEL="$INSTALLER_HELPER_IDENTIFIER"
+HELPER="/Library/PrivilegedHelperTools/$INSTALLER_HELPER_IDENTIFIER"
+PLIST_BUDDY=/usr/libexec/PlistBuddy
+PGREP=/usr/bin/pgrep
+CHOWN=/usr/sbin/chown
+CHMOD=/bin/chmod
+STAT=/usr/bin/stat
+
+# Remove a copy installed under the app's old name, so an upgrade leaves one
+# installer. Only a real bundle carrying this app's identifier that nothing is
+# running from is removed; every refusal or failure is logged and the package
+# still succeeds.
+remove_legacy_app() {
+  local legacy=$1 identifier status=0
+  [[ -d $legacy && ! -L $legacy ]] || return 0
+  identifier=$("$PLIST_BUDDY" -c 'Print :CFBundleIdentifier' "$legacy/Contents/Info.plist" 2>/dev/null) || identifier=""
+  if [[ $identifier != "$INSTALLER_APP_IDENTIFIER" ]]; then
+    echo "postinstall: leaving $legacy: bundle identifier is '${identifier:-unknown}'" >&2
+    return 0
+  fi
+  # pgrep exits 1 only when nothing matches; any other failure keeps the app.
+  "$PGREP" -f "$legacy/Contents/" >/dev/null 2>&1 || status=$?
+  if (( status == 0 )); then
+    echo "postinstall: leaving $legacy: it is running" >&2
+  elif (( status != 1 )); then
+    echo "postinstall: leaving $legacy: could not tell whether it is running (pgrep exit $status)" >&2
+  elif ! /bin/rm -rf "$legacy"; then
+    echo "postinstall: could not remove $legacy" >&2
+    /usr/bin/logger -t aurora-installer-pkg "could not remove $legacy" || true
+  fi
+  return 0
+}
+
+# The daemon runs the helper as root, so the helper must be a real file that
+# only root can change: not a link, root:wheel, mode 0755, in a directory that
+# is not a link either. Anything else fails the package before launchd loads it.
+secure_helper() {
+  local helper=$1 directory owner
+  directory=$(dirname "$helper")
+  if [[ -L $directory || ! -d $directory ]]; then
+    echo "postinstall: $directory is not a directory" >&2
+    return 1
+  fi
+  if [[ -L $helper || ! -f $helper ]]; then
+    echo "postinstall: the helper is missing or not a regular file: $helper" >&2
+    return 1
+  fi
+  "$CHOWN" -h root:wheel "$helper" && "$CHMOD" 0755 "$helper" || {
+    echo "postinstall: could not set root:wheel 0755 on $helper" >&2
+    return 1
+  }
+  owner=$("$STAT" -f '%Su:%Sg %Lp' "$helper" 2>/dev/null) || owner=""
+  if [[ -L $helper || $owner != "root:wheel 755" ]]; then
+    echo "postinstall: $helper is '${owner:-unreadable}', not root:wheel 755" >&2
+    return 1
+  fi
+  return 0
+}
+
+if [[ -f "$PLIST" ]]; then
+  # Keep the existing registration until the installed job names the
+  # expected helper and both files are ready for launchd.
+  if [[ -L "$PLIST" ]]; then
+    echo "postinstall: daemon plist is a symbolic link: $PLIST" >&2
+    exit 1
+  fi
+  "$CHOWN" -h root:wheel "$PLIST" && "$CHMOD" 0644 "$PLIST" || {
+    echo "postinstall: could not set root:wheel 0644 on $PLIST" >&2
+    exit 1
+  }
+  if ! installed_label=$("$PLIST_BUDDY" -c 'Print :Label' "$PLIST") ||
+    ! installed_program=$("$PLIST_BUDDY" -c 'Print :Program' "$PLIST") ||
+    [[ $installed_label != "$LABEL" || $installed_program != "$HELPER" ]]; then
+    echo "postinstall: $PLIST must register $LABEL with Program $HELPER" >&2
+    exit 1
+  fi
+  secure_helper "$HELPER" || exit 1
+  # Replace any stale registration, then load fresh. A daemon that fails to
+  # load leaves the app unable to reach its privileged helper, so surface the
+  # failure through the installer instead of hiding it: PackageKit records
+  # this script's output in /var/log/install.log and fails the package.
+  /bin/launchctl bootout system/"$LABEL" 2>/dev/null || true
+  # launchd can still be tearing the old service down when bootout returns,
+  # and a bootstrap that lands then fails with EIO. Wait until launchd no
+  # longer knows the label, then bootstrap once. The helper's job sets no
+  # ExitTimeOut, so launchd gives it 20 seconds after SIGTERM before SIGKILL;
+  # wait 25 seconds so a helper still finishing a job is not cut short.
+  for bootout_check in {1..250}; do
+    /bin/launchctl print system/"$LABEL" >/dev/null 2>&1 || break
+    /bin/sleep 0.1
+  done
+  if /bin/launchctl print system/"$LABEL" >/dev/null 2>&1; then
+    echo "postinstall: the previous $LABEL is still registered after bootout" >&2
+    /usr/bin/logger -t aurora-installer-pkg "previous $LABEL still registered after bootout" || true
+    exit 1
+  fi
+  if ! bootstrap_error="$(/bin/launchctl bootstrap system "$PLIST" 2>&1)"; then
+    echo "postinstall: failed to load $LABEL from $PLIST: $bootstrap_error" >&2
+    /usr/bin/logger -t aurora-installer-pkg "failed to load $LABEL: $bootstrap_error" || true
+    exit 1
+  fi
+  if ! /bin/launchctl print system/"$LABEL" >/dev/null 2>&1; then
+    echo "postinstall: $LABEL did not register with launchd" >&2
+    exit 1
+  fi
+else
+  echo "postinstall: daemon plist is missing: $PLIST" >&2
+  exit 1
+fi
+
+APP="/Applications/$INSTALLER_APP_NAME.app"
+remove_legacy_app "/Applications/$INSTALLER_LEGACY_APP_NAME.app"
+
+# Pre-run Gatekeeper's one-time inspection of the new app now, while the
+# installer's own progress UI is still on screen. Without this, the first
+# open sits invisibly for a minute or more while macOS scans the app.
+if [[ -d "$APP" && -x /usr/bin/gktool ]]; then
+  /usr/bin/gktool scan "$APP" 2>/dev/null || true
+fi
+
+# Open the installer app for whoever is at the screen, so finishing the
+# package flows straight into the app. Root context: resolve the console
+# user; skip silently for headless installs, and never fail the package.
+console_user="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)"
+if [[ -d "$APP" && -n "$console_user" && "$console_user" != "root" ]]; then
+  console_uid="$(/usr/bin/id -u "$console_user" 2>/dev/null || true)"
+  if [[ -n "$console_uid" ]]; then
+    /bin/launchctl asuser "$console_uid" \
+      /usr/bin/sudo -u "$console_user" /usr/bin/open "$APP" 2>/dev/null || true
+  fi
+fi
+exit 0

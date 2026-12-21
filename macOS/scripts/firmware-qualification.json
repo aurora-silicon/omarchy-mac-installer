@@ -1,0 +1,591 @@
+{
+  "schema_version": 1,
+  "pins": {
+    "25G83": {
+      "version": "26.6.2",
+      "source_url": "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw",
+      "source_bytes": 19772231540,
+      "manifest_sha256": "sha256:e8ff2cdd3e8ab3a668132bf9453948b70f1863b849a6185914f54a9ec25356d3",
+      "boards": {
+        "j613": {
+          "kernel": "7.3.0-48",
+          "distributions": [
+            "arch",
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/pull/3590"
+        }
+      }
+    },
+    "26B123": {
+      "version": "27.2",
+      "source_url": "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
+      "source_bytes": 25595669503,
+      "manifest_sha256": "sha256:0fbfae04175cde81ef36d273aa280d39ffe5a54eacba8494b45a59daca462510",
+      "boards": {
+        "j274": {
+          "kernel": "7.3.0 (9177b2d474f8)",
+          "distributions": [
+            "debian"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/commit/9177b2d474f8796f237c7429a0770ff55ca6e1cd"
+        },
+        "j313": {
+          "kernel": "7.3.0 (9177b2d474f8)",
+          "distributions": [
+            "debian"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/commit/9177b2d474f8796f237c7429a0770ff55ca6e1cd"
+        },
+        "j413": {
+          "kernel": "7.3.0 (9177b2d474f8)",
+          "distributions": [
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/commit/9177b2d474f8796f237c7429a0770ff55ca6e1cd"
+        },
+        "j473": {
+          "kernel": "7.3.0 (9177b2d474f8)",
+          "distributions": [
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/commit/9177b2d474f8796f237c7429a0770ff55ca6e1cd"
+        },
+        "j514s": {
+          "kernel": "7.3.0-7-aurora (1675a62307d2)",
+          "distributions": [
+            "debian"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/commit/1675a62307d2a1033e06be35d8b2a97b06600701"
+        },
+        "j615": {
+          "kernel": "7.3.0-53 (1675a62307d2)",
+          "distributions": [
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/hardware-validation/blob/main/evidence/fleet/20261204-stub-versions.log"
+        },
+        "j616s": {
+          "kernel": "kernel-aurora 7.3.0-58 (5c54ae5ad223)",
+          "distributions": [
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/commit/5c54ae5ad2231652c146d6d45f2e52a2fef6b952"
+        },
+        "j700": {
+          "kernel": "7.3.0 (735485e60c8c)",
+          "distributions": [
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/hardware-validation/blob/2342fc8a8461e881d0f325228eac58271675214e/evidence/j700/20261214-mesa-aurora-comparison.md#L5"
+        },
+        "j713": {
+          "kernel": "7.3.0-53 (1675a62307d2)",
+          "distributions": [
+            "fedora"
+          ],
+          "evidence": "https://github.com/aurora-silicon/hardware-validation/blob/main/evidence/fleet/20261204-stub-versions.log"
+        },
+        "j813": {
+          "kernel": "linux-image-7.3.0-10-aurora (84734bd09c79)",
+          "distributions": [
+            "debian"
+          ],
+          "evidence": "https://github.com/aurora-silicon/linux/commit/84734bd09c79f298a478c7483a1ba611621d6964"
+        }
+      },
+      "experimental_boards": {
+        "j180d": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6022-j180d.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6022-j180d.dts",
+          "manifest_identity": {
+            "device_class": "j180dap",
+            "chip_id": "0x6022",
+            "board_id": "0x08"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j293": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8103-j293.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8103-j293.dts",
+          "manifest_identity": {
+            "device_class": "j293ap",
+            "chip_id": "0x8103",
+            "board_id": "0x24"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j314c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6001-j314c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6001-j314c.dts",
+          "manifest_identity": {
+            "device_class": "j314cap",
+            "chip_id": "0x6001",
+            "board_id": "0x08"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j314s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6000-j314s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6000-j314s.dts",
+          "manifest_identity": {
+            "device_class": "j314sap",
+            "chip_id": "0x6000",
+            "board_id": "0x08"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j316c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6001-j316c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6001-j316c.dts",
+          "manifest_identity": {
+            "device_class": "j316cap",
+            "chip_id": "0x6001",
+            "board_id": "0x0a"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j316s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6000-j316s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6000-j316s.dts",
+          "manifest_identity": {
+            "device_class": "j316sap",
+            "chip_id": "0x6000",
+            "board_id": "0x0a"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j375c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6001-j375c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6001-j375c.dts",
+          "manifest_identity": {
+            "device_class": "j375cap",
+            "chip_id": "0x6001",
+            "board_id": "0x04"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j375d": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6002-j375d.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6002-j375d.dts",
+          "manifest_identity": {
+            "device_class": "j375dap",
+            "chip_id": "0x6002",
+            "board_id": "0x0c"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j414c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6021-j414c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6021-j414c.dts",
+          "manifest_identity": {
+            "device_class": "j414cap",
+            "chip_id": "0x6021",
+            "board_id": "0x04"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j414s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6020-j414s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6020-j414s.dts",
+          "manifest_identity": {
+            "device_class": "j414sap",
+            "chip_id": "0x6020",
+            "board_id": "0x04"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j415": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8112-j415-fw27.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/880c421ecd62d0d23803870094a3fde0f59dbe8c/arch/arm64/boot/dts/apple/t8112-j415-fw27.dts",
+          "manifest_identity": {
+            "device_class": "j415ap",
+            "chip_id": "0x8112",
+            "board_id": "0x2e"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j416c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6021-j416c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6021-j416c.dts",
+          "manifest_identity": {
+            "device_class": "j416cap",
+            "chip_id": "0x6021",
+            "board_id": "0x06"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j416s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6020-j416s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6020-j416s.dts",
+          "manifest_identity": {
+            "device_class": "j416sap",
+            "chip_id": "0x6020",
+            "board_id": "0x06"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j433": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8122-j433.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8122-j433.dts",
+          "manifest_identity": {
+            "device_class": "j433ap",
+            "chip_id": "0x8122",
+            "board_id": "0x28"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j434": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8122-j434.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8122-j434.dts",
+          "manifest_identity": {
+            "device_class": "j434ap",
+            "chip_id": "0x8122",
+            "board_id": "0x2a"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j456": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8103-j456.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8103-j456.dts",
+          "manifest_identity": {
+            "device_class": "j456ap",
+            "chip_id": "0x8103",
+            "board_id": "0x28"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j457": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8103-j457.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8103-j457.dts",
+          "manifest_identity": {
+            "device_class": "j457ap",
+            "chip_id": "0x8103",
+            "board_id": "0x2a"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j474s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6020-j474s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6020-j474s.dts",
+          "manifest_identity": {
+            "device_class": "j474sap",
+            "chip_id": "0x6020",
+            "board_id": "0x02"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j475c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6021-j475c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6021-j475c.dts",
+          "manifest_identity": {
+            "device_class": "j475cap",
+            "chip_id": "0x6021",
+            "board_id": "0x0a"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j475d": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6022-j475d.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6022-j475d.dts",
+          "manifest_identity": {
+            "device_class": "j475dap",
+            "chip_id": "0x6022",
+            "board_id": "0x0a"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j493": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8112-j493-fw27.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/880c421ecd62d0d23803870094a3fde0f59dbe8c/arch/arm64/boot/dts/apple/t8112-j493-fw27.dts",
+          "manifest_identity": {
+            "device_class": "j493ap",
+            "chip_id": "0x8112",
+            "board_id": "0x2a"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j504": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8122-j504.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8122-j504.dts",
+          "manifest_identity": {
+            "device_class": "j504ap",
+            "chip_id": "0x8122",
+            "board_id": "0x22"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j514c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6031-j514c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6031-j514c.dts",
+          "manifest_identity": {
+            "device_class": "j514cap",
+            "chip_id": "0x6031",
+            "board_id": "0x44"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j514m": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6034-j514m.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6034-j514m.dts",
+          "manifest_identity": {
+            "device_class": "j514map",
+            "chip_id": "0x6034",
+            "board_id": "0x44"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j516c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6031-j516c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6031-j516c.dts",
+          "manifest_identity": {
+            "device_class": "j516cap",
+            "chip_id": "0x6031",
+            "board_id": "0x46"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j516m": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6034-j516m.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6034-j516m.dts",
+          "manifest_identity": {
+            "device_class": "j516map",
+            "chip_id": "0x6034",
+            "board_id": "0x46"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j516s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6030-j516s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/4925fc23681e06d1371c4c3f26b1da35a9f79233/arch/arm64/boot/dts/apple/t6030-j516s.dts",
+          "manifest_identity": {
+            "device_class": "j516sap",
+            "chip_id": "0x6030",
+            "board_id": "0x06"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j575c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6041-j575c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6041-j575c.dts",
+          "manifest_identity": {
+            "device_class": "j575cap",
+            "chip_id": "0x6041",
+            "board_id": "0x02"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j575d": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6032-j575d.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6032-j575d.dts",
+          "manifest_identity": {
+            "device_class": "j575dap",
+            "chip_id": "0x6032",
+            "board_id": "0x44"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j604": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8132-j604.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8132-j604.dts",
+          "manifest_identity": {
+            "device_class": "j604ap",
+            "chip_id": "0x8132",
+            "board_id": "0x22"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j613": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8122-j613.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8122-j613.dts",
+          "manifest_identity": {
+            "device_class": "j613ap",
+            "chip_id": "0x8122",
+            "board_id": "0x30"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j614c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6041-j614c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6041-j614c.dts",
+          "manifest_identity": {
+            "device_class": "j614cap",
+            "chip_id": "0x6041",
+            "board_id": "0x04"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j614s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6040-j614s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6040-j614s.dts",
+          "manifest_identity": {
+            "device_class": "j614sap",
+            "chip_id": "0x6040",
+            "board_id": "0x04"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j616c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6041-j616c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/429e7e15f122a739dac7f4420baf3ce74f0d0cca/arch/arm64/boot/dts/apple/t6041-j616c.dts",
+          "manifest_identity": {
+            "device_class": "j616cap",
+            "chip_id": "0x6041",
+            "board_id": "0x06"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j623": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8132-j623.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8132-j623.dts",
+          "manifest_identity": {
+            "device_class": "j623ap",
+            "chip_id": "0x8132",
+            "board_id": "0x24"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j624": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8132-j624.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8132-j624.dts",
+          "manifest_identity": {
+            "device_class": "j624ap",
+            "chip_id": "0x8132",
+            "board_id": "0x26"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j704": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8142-j704.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/b241e354955f2caf95f57c0045f98e0613899d2d/arch/arm64/boot/dts/apple/t8142-j704.dts",
+          "manifest_identity": {
+            "device_class": "j704ap",
+            "chip_id": "0x8142",
+            "board_id": "0x22"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j714c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6050-j714c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/677be395b9d2e15d98696107ebf88191f08efbf9/arch/arm64/boot/dts/apple/t6050-j714c.dts",
+          "manifest_identity": {
+            "device_class": "j714cap",
+            "chip_id": "0x6050",
+            "board_id": "0x0a"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j714s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6050-j714s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/677be395b9d2e15d98696107ebf88191f08efbf9/arch/arm64/boot/dts/apple/t6050-j714s.dts",
+          "manifest_identity": {
+            "device_class": "j714sap",
+            "chip_id": "0x6050",
+            "board_id": "0x08"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j715": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8132-j715.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t8132-j715.dts",
+          "manifest_identity": {
+            "device_class": "j715ap",
+            "chip_id": "0x8132",
+            "board_id": "0x2e"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j716c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6050-j716c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/677be395b9d2e15d98696107ebf88191f08efbf9/arch/arm64/boot/dts/apple/t6050-j716c.dts",
+          "manifest_identity": {
+            "device_class": "j716cap",
+            "chip_id": "0x6050",
+            "board_id": "0x0e"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j716s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6050-j716s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/677be395b9d2e15d98696107ebf88191f08efbf9/arch/arm64/boot/dts/apple/t6050-j716s.dts",
+          "manifest_identity": {
+            "device_class": "j716sap",
+            "chip_id": "0x6050",
+            "board_id": "0x0c"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j773g": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8132-j773g.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/1675a62307d2a1033e06be35d8b2a97b06600701/arch/arm64/boot/dts/apple/t8132-j773g.dts",
+          "manifest_identity": {
+            "device_class": "j773gap",
+            "chip_id": "0x8132",
+            "board_id": "0x2a"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j773s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6040-j773s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/488bd03352d9604fe7fc4d70fd19891f556ecb0a/arch/arm64/boot/dts/apple/t6040-j773s.dts",
+          "manifest_identity": {
+            "device_class": "j773sap",
+            "chip_id": "0x6040",
+            "board_id": "0x02"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j775c": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6050-j775c.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/677be395b9d2e15d98696107ebf88191f08efbf9/arch/arm64/boot/dts/apple/t6050-j775c.dts",
+          "manifest_identity": {
+            "device_class": "j775cap",
+            "chip_id": "0x6050",
+            "board_id": "0x10"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j775d": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6050-j775d.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/677be395b9d2e15d98696107ebf88191f08efbf9/arch/arm64/boot/dts/apple/t6050-j775d.dts",
+          "manifest_identity": {
+            "device_class": "j775dap",
+            "chip_id": "0x6050",
+            "board_id": "0x12"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j815": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8142-j815.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/b241e354955f2caf95f57c0045f98e0613899d2d/arch/arm64/boot/dts/apple/t8142-j815.dts",
+          "manifest_identity": {
+            "device_class": "j815ap",
+            "chip_id": "0x8142",
+            "board_id": "0x26"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j873g": {
+          "device_tree": "arch/arm64/boot/dts/apple/t8152-j873g.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/1e40fbcbaecc9e7f7c38d5b6d0b11fa1da8c3206/arch/arm64/boot/dts/apple/t8152-j873g.dts",
+          "manifest_identity": {
+            "device_class": "j873gap",
+            "chip_id": "0x8152",
+            "board_id": "0x24"
+          },
+          "qualification": "not_hardware_qualified"
+        },
+        "j873s": {
+          "device_tree": "arch/arm64/boot/dts/apple/t6050-j873s.dts",
+          "evidence": "https://github.com/aurora-silicon/linux/blob/677be395b9d2e15d98696107ebf88191f08efbf9/arch/arm64/boot/dts/apple/t6050-j873s.dts",
+          "manifest_identity": {
+            "device_class": "j873sap",
+            "chip_id": "0x6050",
+            "board_id": "0x02"
+          },
+          "qualification": "not_hardware_qualified"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,98 @@
+Third-party notices: Omarchy flavour of the Aurora Installer
+
+1. ttfx (https://github.com/omacom-io/ttfx, commit 14ed2742596f0056b13e25d14a83ea851adc2294).
+   OmarchyLogoAnimation.swift and OmarchyLaserEtch.swift port its colorshift and laseretch effects to Swift.
+
+MIT License
+
+Copyright (c) 2026 37signals / omacom-io
+Copyright (c) 2023 ChrisBuilds (TerminalTextEffects, from which this is ported)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+ttfx NOTICE:
+
+ttfx is a port of TerminalTextEffects (TTE).
+
+    TerminalTextEffects
+    https://github.com/ChrisBuilds/terminaltexteffects
+    MIT License, Copyright (c) 2023 ChrisBuilds
+
+Every effect in this program, the animation engine's architecture, and the
+command-line interface are that project's design. This port translates the
+work to Rust and reproduces its rendering exactly — frame for frame, byte for
+byte — but originates none of the art.
+
+The parity test suite compares against upstream at commit
+7a91dd9ca6ee0c4f4b1484efee0ecac1bb84104e (v0.15.0). That source is not
+vendored here; tools/parity/fetch_reference.sh clones it on demand.
+
+If you enjoy these effects, the credit belongs upstream.
+
+2. Omarchy (https://github.com/basecamp/omarchy): logo.txt, the greeter's effect parameters and the Osaka Jade theme colours.
+3. Omarchy Mac (https://github.com/aurora-silicon/omarchy-mac) and Omarchy Mac Installer (https://github.com/aurora-silicon/omarchy-mac-installer): the app icon, the pixel wordmark grid and the power-button illustrations. The Omarchy name and marks are used with the Omarchy Mac maintainers' permission.
+
+Items 2 and 3 are under this licence:
+
+Copyright (c) David Heinemeier Hansson
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+4. omarchy-iso (https://github.com/omacom/omarchy-iso, commit 04f2de3a636b08cd2418b373de3cfa1325786c56):
+   the 40 installer translation catalogs under macOS/Resources/OmarchyI18n/*.json (copied verbatim from
+   configs/airootfs/usr/share/omarchy-iso/i18n/*.json) and installer dashboard effect parameters.
+
+MIT License
+
+Copyright (c) 2026 Anton Hvornum
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

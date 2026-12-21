@@ -1,0 +1,147 @@
+name: uefi-only-build
+
+# Controls when the action will run.
+on:
+  # Triggers the workflow only on pull-requests when this file is changed.
+  # Set UEFI_DATE before a manual release. The device trees come from the pinned kernel.
+  pull_request:
+    branches: [ main ]
+    paths: [ .github/workflows/uefi-only-build.yaml ]
+  pull_request_target:
+    branches: [ main ]
+    paths: [ .github/workflows/uefi-only-build.yaml ]
+
+  # Allows you to run this workflow manually from the Actions tab
+  workflow_dispatch:
+  # Allow being called from other workflows to deploy the artifact.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  uefi-only-boot-bin:
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-latest' }}
+
+    env:
+      UEFI_DATE: ${{ vars.UEFI_DATE }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+          submodules: recursive
+        name: Checkout
+
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
+      - uses: actions/checkout@v5
+        with:
+          repository: aurora-silicon/linux
+          persist-credentials: false
+          ref: 07adaadd88abfb8a267ce1dbe38487df10395319
+          path: linux
+          sparse-checkout: |
+            arch/arm64/boot/dts/apple
+            include/dt-bindings
+        name: Checkout linux
+
+      # Align ESP Stage 2 with Stage 1 at Aura v1.0.0b23.
+      - uses: actions/checkout@v5
+        with:
+          repository: aurora-silicon/aura
+          persist-credentials: false
+          ref: 11f47bfdc777da4dbbc44524ffe83883099c4c5e
+          path: aura-stage2
+        name: Checkout Aura ESP Stage 2
+
+      # Aurora U-Boot 2026.07-g2b7cca5bb0c8 with capability-based MTP keyboard handoff
+      # (admitting SID 0 retained MTP on T8132/T8142) and direct GRUB CTXR window support.
+      - uses: actions/checkout@v5
+        with:
+          repository: aurora-silicon/u-boot
+          persist-credentials: false
+          ref: 2b7cca5bb0c88cfc0a2c5a6da91d593c88521a82
+          path: u-boot
+        name: Checkout u-boot
+
+      - name: Install aarch64-linux-gnu- toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+                               gcc-aarch64-linux-gnu \
+                               clang lld llvm \
+                               libgnutls28-dev \
+                               device-tree-compiler
+
+      - name: Install aarch64-unknown-none-softfloat rust target
+        run: |
+          rustup target install aarch64-unknown-none-softfloat
+          rustup component add rust-src
+
+      # Use the tracker toolchain to keep the raw image below the DCP log buffer limit.
+      - name: Build Aura ESP Stage 2
+        run: |
+          cd aura-stage2
+          make -j2 ARCH=aarch64-linux-gnu- RELEASE=1 CHAINLOADING=1 ESP_STAGE2=1 \
+               USE_CLANG=1 BUILDSTD=1 build/aura.bin
+
+      - name: Build u-boot
+        run: |
+          cd u-boot
+          make CROSS_COMPILE=aarch64-linux-gnu- apple_m1_defconfig
+          make CROSS_COMPILE=aarch64-linux-gnu- ARCH=arm -k -j2
+
+      # Use Aurora U-Boot dtc for floating-point GPU properties.
+      # Compile the ESP trees with the kernel's own binding headers.
+      - name: Build Aurora device trees
+        run: |
+          set -euo pipefail
+          src=linux/arch/arm64/boot/dts/apple
+          mkdir -p dtbs
+          for dts in "$src"/t60*.dts "$src"/t81*.dts; do
+            name=${dts##*/}
+            cpp -P -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I linux/include -I "$src" "$dts" | \
+              u-boot/scripts/dtc/dtc -q -b 0 -I dts -O dtb -a 8 -p 4096 -o "dtbs/${name%.dts}.dtb"
+          done
+
+          # Check the firmware-specific MTP handoffs before packaging.
+          fdtget dtbs/t8112-j413-fw27.dtb /soc/mtp@24e400000 apple,rtkit-keep-running
+          fdtget dtbs/t8122-j615.dtb /soc/mtp@2fa400000 apple,rtkit-keep-running
+          mtp=$(fdtget dtbs/t8132-j713.dtb /soc/mtp@394600000 iommus)
+          hid=$(fdtget dtbs/t8132-j713.dtb /soc/fifo@394b14000/input@0 iommus)
+          [[ "$mtp" == "$hid" && "$mtp" == *" 1" ]]
+
+      - name: Assemble and check the UEFI-only archive
+        id: archive
+        run: |
+          mkdir -p out/esp/m1n1/
+          gzip -nk u-boot/u-boot-nodtb.bin
+          cat aura-stage2/build/aura.bin \
+              dtbs/t60*.dtb \
+              dtbs/t81*.dtb \
+              u-boot/u-boot-nodtb.bin.gz \
+              > out/esp/m1n1/boot.bin
+          file="uefi-only-${UEFI_DATE:+$UEFI_DATE-}$(git -C linux rev-parse --short=12 HEAD).zip"
+          (cd out && zip -r "$file" esp)
+          PYTHONPATH=macOS/test/conformance:macOS/scripts python3 - "out/$file" <<'PYTHON'
+          import sys
+          from conformance import check_uefi_archive
+          from supported_models import load
+
+          supported, _ = load()
+          check_uefi_archive(sys.argv[1], supported)
+          PYTHON
+          echo "file=out/$file" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uefi-only-boot.bin
+          path: ${{ steps.archive.outputs.file }}

@@ -1,0 +1,186 @@
+{
+ "schema": 1,
+ "note": "Hardware facts a dry run cannot derive. Each entry records evidence; the harness fails a plan that hits a known rejection.",
+ "stage1_iboot": {
+  "j316sap": {
+   "stub_os": [
+    "13.5"
+   ],
+   "booted_bytes": [
+    1050000,
+    1703936
+   ],
+   "rejected_bytes": [
+    4063232,
+    4390912
+   ],
+   "evidence": "2026-10-29/30: iBoot reports that macOS needs to be reinstalled for the 4,390,912 B aura 1.0.0b1 raw Stage 1 and the 4,063,232 B slimmed build. 2026-10-31: the 1,703,936 B heap build (aura 1.0.0b1-g88c78e46, the aura PR 31 heap change now on main) was accepted through kmutil, booted, survived a warm reboot and matched Touch ID. m1n1 1.5.2 (about 1.05 MB) boots too"
+  }
+ },
+ "proven_stage1": {
+  "j413ap": {
+   "aura": [
+    "1.0.0b1",
+    "1.0.0b1-g81814363",
+    "1.0.0b4"
+   ],
+   "evidence": "aura 1.0.0b1 raw Stage 1 boots on the 13.5 stub (fleet, 2026-10-30); the M2 runs the 1.0.0b1-g81814363 debugusb build since 2026-10-31; aura 1.0.0b4 Mach-O Stage 1 (kcbz 0) since Ryan's 1TR on 2026-11-03 16:57, with aura 1.0.0b4 Stage 2 on fleet15 (boot 13b0e80d)"
+  },
+  "j700ap": {
+   "aura": [
+    "1.0.0b1",
+    "1.0.0b4"
+   ],
+   "evidence": "aura 1.0.0b1 raw Stage 1 boots on the 26.6.2 stub (fleet, 2026-10-30, still installed 2026-11-01); aura 1.0.0b4 Mach-O Stage 1 (kcbz 0) boots since the 1TR (first boot 00d57c07 on fleet14p; fleet15 trial e3356ae9, warm 3cbce6c5)"
+  },
+  "j616sap": {
+   "aura": [
+    "1.0.0b1",
+    "1.0.0b4"
+   ],
+   "evidence": "aura 1.0.0b1 raw Stage 1 boots on the 26.6.2 stub (fleet, 2026-10-30, still installed 2026-11-01); aura 1.0.0b4 Mach-O Stage 1 (kcbz 0) boots since the 1TR (first boot 803aa0fb, warm 9e539395; fleet15 trial 49807dd3, warm 18e0b2d6)"
+  },
+  "j316sap": {
+   "aura": [
+    "1.0.0b1-g88c78e46",
+    "1.0.0b4"
+   ],
+   "evidence": "the 1,703,936 B heap build boots on the 13.5 stub (kmutil 2026-10-31, still installed 2026-11-01); aura 1.0.0b4 Mach-O Stage 1 (kcbz 0) with aura 1.0.0b4 Stage 2 boots on fleet15 (committed boot 36f42d13)"
+  }
+ },
+ "recovery_long_versions": {
+  "13.5": "22.7.74.0.0,0",
+  "26.0": "25.1.354.0.0,0",
+  "26.2": "25.2.0.0.0,0",
+  "26.6": "25.7.72.0.0,0",
+  "26.6.2": "25.7.83.0.0,0",
+  "27.0": "26.1.0.0.0,0",
+  "27.2": "26.2.123.0.0,0"
+ },
+ "recovery_long_versions_note": "The paired recoveryOS version the installer reads on the Mac, by system macOS. 27.0 is a lower bound: 27A builds are Darwin 26 and the exact build is not readable from Linux. Any 27.0 recovery is above the 26.6.2 stub's 25.7.83 minimum. 26.2 (the M1 Pro's system firmware) is a lower bound the same way: any 26.2 recovery is Darwin 25.2 or later, above the 13.5 stub's 22.7.74 minimum. 27.2 is exact for the J615 and J713: both run macOS 27.2 (26B123), whose recoveryOS is 26.2.123, the pinned entry's minimum.",
+ "chip_ids": {
+  "t6000": 24576,
+  "t8112": 33042,
+  "t8122": 33058,
+  "t8132": 33074,
+  "t8140": 33088,
+  "t6040": 24640,
+  "t6031": 24625,
+  "t6032": 24626
+ },
+ "proven_stage1_note": "A Stage 1 counts as proven on a board only for the aura build (its ##aura_ver## label) that booted there as the installed Stage 1. A newer pin needs its own boot through a real 1TR install.",
+ "pinned_stage1_bytes": {
+  "32dccf0297e90e66deac7cf252478b2af9e71d27": {
+   "bytes": 1638400,
+   "evidence": "aura main 32dccf02 built 2026-11-01 with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (the packaging flags); build/aura.bin sha256 4ae49fe99459d4cf5f2f2f7cb05e98034f7f943180d816c3f11acac7c6837557, marker 1.0.0b1-g32dccf02"
+  },
+  "a9cad94edb46fd4baf77c6cb1776b3bb5f1a566f": {
+   "bytes": 1638400,
+   "evidence": "aura main a9cad94e built 2026-11-01 with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1; build/aura.bin sha256 50d5aae8eb5720b36b7543c5f9af51eb56277c2a012e3a79cd7ee73b62e80333, marker 1.0.0b1-ga9cad94e"
+  },
+  "241540a6ea6f7847551d90a9db1f763199578263": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b2 (241540a6) built 2026-11-01 with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (the packaging flags), clang/lld 22.1.6 and rustc 1.96.0; build/aura.bin sha256 b3285da94415add87c883a64e828899968ad547f3b301460323236aae19cad9b, marker 1.0.0b2"
+  },
+  "8b15096337e97f934438e1e7f3e96182440351dc": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b4 (8b150963) built 2026-11-03 with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (the packaging flags), clang/lld 22.1.6 and rustc 1.96.0; build/aura.bin sha256 c456481a42b3c90b7a6a5e31d6b1e3592f5981b97fa9e347e55173202ee3f294, marker 1.0.0b4"
+  },
+  "9a173ff5bf6264d56fdc4a6d2dae96ed482cb195": {
+   "bytes": 1703936,
+   "evidence": "aura v1.0.0b5 (9a173ff5) built 2026-11-05 with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (the packaging flags), clang 23.1.3 and rustc 1.97.1; build/aura.bin sha256 631ee6d7c3c4f0d847a23a3c1c90a35a0e5131ddeed5e21bd8e604eda3290a2b, marker 1.0.0b5. The same toolchain gives 1,638,400 B for v1.0.0b4, as recorded above"
+  },
+  "f0f180afe5db5c976b6e997ed1308ce4d5213bcb": {
+   "bytes": 1703936,
+   "evidence": "aura v1.0.0b13 (f0f180af) built 2026-11-13 by fedora-aurora#335 CI (Fedora 45 aura 1.0.0~b13-1 RPM, run 43369908129, the packaging flags RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1); /usr/share/aura/stage1/aura-raw.bin sha256 089595e4211a9615991a0844165294369c79f1a7cac6d8a69d478baa99c72d98, marker 1.0.0b13-gf0f180af"
+  },
+  "5dcf62d0bf28e42c0e3f4ece44908643ffd40837": {
+   "bytes": 1703936,
+   "evidence": "aura v1.0.0b13.1 (5dcf62d0) built 2026-11-13 by fedora-aurora#343 CI (Fedora 45 aura 1.0.0~b13.1-1 RPM, run 43419786452, the packaging flags RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1); /usr/share/aura/stage1/aura-raw.bin sha256 27bf122064cd6cd87139b0b1c272ccf95562641e4dcbdef5b72c61de5a69a4d6, marker 1.0.0b13-g5dcf62d0"
+  },
+  "3ff77894567239362a116e7fcbb214c55dccf5a4": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b14.1 (3ff77894) built 2026-11-21 by fedora-aurora#461 CI (Fedora 45 aura 1.0.0~b14.1-1 RPM, run 44869045203, the packaging flags RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1); /usr/share/aura/stage1/aura-raw.bin sha256 b06442579e345d4b51b5a3291a016456dfdcf8c28416c80925b3226783f45f27, marker 1.0.0b14-g3ff77894"
+  },
+  "56299352d9f4e4569de188700ead26544a2b37b4": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b15 (56299352) built 2026-11-23 by fedora-aurora#481 CI (Fedora 45 aura 1.0.0~b15-1 RPM, run 45047000687, the packaging flags RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1); /usr/share/aura/stage1/aura-raw.bin sha256 11e67a0dc566c927e3dd7a980ff082ddd257e010d47cc887de77a403ea080dae, marker 1.0.0b15-g56299352"
+  },
+  "da8bc83bfe4a67ddfbfe301b0b23bf58f957e36d": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b16 (da8bc83b), native Fedora 45 aarch64 RPM, run 45402040982. /usr/share/aura/stage1/aura-raw.bin SHA-256 17cc02b47ee609b49a5ae7e0646a7156374b477215779d041fbfb7cbfa2c939f, marker 1.0.0b16-gda8bc83b"
+  },
+  "5a244b5bcbaf4a2751abea18dc0dd8e71c325e46": {
+   "bytes": 1638400,
+   "evidence": "aura v1.0.0b17 (5a244b5b), native ALARM aarch64 package, run 45444386727, artifact 14945328076. /usr/share/aura/stage1/aura-raw.bin SHA-256 807ae0d2f7a53fb7d68499cd7423888a74365d76637092c642cf84f77c8a6515, marker 1.0.0b17-g5a244b5b"
+  },
+  "d8eb8ad4ae70c2a76accdefb6a603e6241683f41": {
+   "bytes": 1507328,
+   "evidence": "aura 1.0.0b18-gd8eb8ad4 (d8eb8ad4) built 2026-12-01 with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (Homebrew clang 23.1.6; rustc 1.100.0); build/aura.bin sha256 ece7e0c38eb7957eb7871dfac766166b184e25a251836a297ad08fc04567621b, marker 1.0.0b18-gd8eb8ad4"
+  },
+  "3e3cc5689ead32a425e429ec6178c4fd9e3c63f9": {
+   "bytes": 1523712,
+   "evidence": "aura 1.0.0b20-94-g3e3cc568 (3e3cc568) built 2026-12-09 by track-aura workflow (run 48275068481) with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (Ubuntu clang version 18.1.3 (1ubuntu1); rustc 1.100.1 (20ddd0171 2026-11-25)); build/aura.bin sha256 a87b17198843a307dde68aa75ed4d2f9055c5dd345d6b381606cba25cac9bf6f, marker 1.0.0b20-94-g3e3cc568"
+  },
+  "ca25fefb583ef9e9ae0aebd979245335df362ec6": {
+   "bytes": 1523712,
+   "evidence": "aura 1.0.0b20-101-gca25fefb (ca25fefb) built 2026-12-09 by track-aura workflow (run 48381805017) with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (Ubuntu clang version 18.1.3 (1ubuntu1); rustc 1.100.1 (20ddd0171 2026-11-25)); build/aura.bin sha256 ef8447b8ee74bf7fe47150129fe0de37972f91e136a1e808a66d74b38e81cd8a, marker 1.0.0b20-101-gca25fefb"
+  },
+  "4dbe902be7f3acf7f17b06449001354798955908": {
+   "bytes": 802816,
+   "evidence": "aura 1.0.0b21 (4dbe902b) built 2026-12-14 from tag v1.0.0b21 with RELEASE=1 CHAINLOADING=1 USE_CLANG=1 BUILTIN_LOGO=aurora BUILDSTD=1 (clang version 22.1.6; rustc 1.96.0 (ac68faa20 2026-05-25) (Arch Linux rust 1:1.96.0-1)); build/aura.bin sha256 1549455daaba17132cbfd568fc74f9f8b80bfc872fd14f9f616b86a4dab6a8b0, marker 1.0.0b21"
+  },
+  "11f47bfdc777da4dbbc44524ffe83883099c4c5e": {
+   "bytes": 802816,
+   "evidence": "aura 1.0.0b23 (11f47bfd) built 2026-12-18 from tag v1.0.0b23 by native ALARM aarch64 CI (alarm-aurora run 50215959280, artifact 17191109122, SLSA-attested aura-1.0.0b23-1-aarch64.pkg.tar.xz, /usr/share/aura/stage1/aura-raw.bin); build/aura.bin sha256 c127a22605d6e6d1173fbab5f17e7006d8ec7c826216a6377c8ec5753204b5fe, marker 1.0.0b23"
+  }
+ },
+ "pinned_stage1_bytes_note": "The raw Stage 1 size of a pinned aura commit, measured from a build, so the iBoot size limits apply to the pin before its payloads exist. Ignored for any other commit.",
+ "proven_kernels": {
+  "j316sap": {
+   "052924773992f3fd51ce2861f0e8202cd46619a6": "fleet14 = aurora-silicon/linux aurora-wip 052924773992 plus PR 747 (cpuinfo model name, no driver change), promoted to default after a one-shot and a warm reboot on 2026-11-01",
+   "437edfa194947b4fca833f3f23226e9cff7652d3": "fleet14b = aurora-silicon/linux aurora-wip 437edfa19494 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-01 (boots 3cadf377 / a067d4f1), kernel -p3 0",
+   "f41ac3de3e645232524ef28c8347d7d37f16bf23": "fleet14c = aurora-silicon/linux aurora-wip f41ac3de3e64 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-01 (boots 9f5ff8b9 / 198f5175), kernel -p3 0",
+   "b359258c9d41d3df15a6d400f712a0f3ba0e8882": "fleet14f = aurora-silicon/linux aurora-wip b359258c9d41 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots 2a79ba73 / 071cd214), kernel -p3 0",
+   "b35adc7ede082dd5e910e1b0d01fd84d7df27833": "fleet14g = aurora-silicon/linux aurora-wip b35adc7ede08 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots bef16656 / 44162b90), kernel -p3 0",
+   "52f0a6bee13baf7311123b88f5d5913ca039539c": "fleet14h = aurora-silicon/linux aurora-wip 52f0a6bee13b with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots c2cc4b5c / 100d4b88), kernel -p3 0",
+   "e1524e6135e9cdb47f124cdf11c757470f0443c8": "fleet14l = aurora-silicon/linux aurora-wip e1524e6135e9 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots df93e51d / a049a876), kernel -p3 0",
+   "f1534999589662d5a0fd84b8a4b2b0f886661930": "fleet14p = aurora-silicon/linux integration/aurora f15349995896 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-03 (boots 055ee569 / 3e21364a), kernel -p3 0",
+   "21f7ffcf2e5b3974b3c9cd06e6da4361a9c91667": "fleet15 = aurora-silicon/linux integration/aurora 21f7ffcf2e5b with no local merges, promoted after a one-shot and a warm reboot on 2026-11-03 (boots 8a4c2b84 / d1964640), kernel -p3 0, KVM initialises; then aura 1.0.0b4 Stage 2 trial 0d4d2827 and committed 36f42d13"
+  },
+  "j413ap": {
+   "052924773992f3fd51ce2861f0e8202cd46619a6": "fleet14 = aurora-silicon/linux aurora-wip 052924773992 plus PR 747 (cpuinfo model name, no driver change), promoted to default after a one-shot and a warm reboot on 2026-11-01",
+   "437edfa194947b4fca833f3f23226e9cff7652d3": "fleet14b = aurora-silicon/linux aurora-wip 437edfa19494 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-01 (boots f4520628 / 9822ad34), kernel -p3 0",
+   "f41ac3de3e645232524ef28c8347d7d37f16bf23": "fleet14c = aurora-silicon/linux aurora-wip f41ac3de3e64 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-01 (boots 331af968 / 98ef056a), kernel -p3 0",
+   "b359258c9d41d3df15a6d400f712a0f3ba0e8882": "fleet14f = aurora-silicon/linux aurora-wip b359258c9d41 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots d07b5fa4 / 997b66b4), kernel -p3 0",
+   "b35adc7ede082dd5e910e1b0d01fd84d7df27833": "fleet14g = aurora-silicon/linux aurora-wip b35adc7ede08 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots a859afc3 / 8a25544b), kernel -p3 0",
+   "52f0a6bee13baf7311123b88f5d5913ca039539c": "fleet14h = aurora-silicon/linux aurora-wip 52f0a6bee13b with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots bbabb6d8 / ef50a397), kernel -p3 0",
+   "e1524e6135e9cdb47f124cdf11c757470f0443c8": "fleet14l = aurora-silicon/linux aurora-wip e1524e6135e9 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots b82cbb8d / 109ee782), kernel -p3 0",
+   "f1534999589662d5a0fd84b8a4b2b0f886661930": "fleet14p = aurora-silicon/linux integration/aurora f15349995896 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-03 (boots 5f057e8f / 1e9bdb12), kernel -p3 0",
+   "21f7ffcf2e5b3974b3c9cd06e6da4361a9c91667": "fleet15 = aurora-silicon/linux integration/aurora 21f7ffcf2e5b with no local merges, promoted after a one-shot and a warm reboot on 2026-11-03 (boots 96ab249a / 73381d80), kernel -p3 0, KVM initialises; the warm reboot is the committed aura 1.0.0b4 Stage 2 boot (trial abfa7efc), current boot 13b0e80d"
+  },
+  "j700ap": {
+   "052924773992f3fd51ce2861f0e8202cd46619a6": "fleet14 = aurora-silicon/linux aurora-wip 052924773992 plus PR 747 (cpuinfo model name, no driver change), promoted to default after a one-shot and a warm reboot on 2026-11-01",
+   "437edfa194947b4fca833f3f23226e9cff7652d3": "fleet14b = aurora-silicon/linux aurora-wip 437edfa19494 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-01 (boots a3fd8e8c / 17d9eb5d), kernel -p3 0",
+   "f41ac3de3e645232524ef28c8347d7d37f16bf23": "fleet14c = aurora-silicon/linux aurora-wip f41ac3de3e64 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-01 (boots 9006c8b7 / 1819e9a9), kernel -p3 0",
+   "b359258c9d41d3df15a6d400f712a0f3ba0e8882": "fleet14f = aurora-silicon/linux aurora-wip b359258c9d41 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots 400c5abb / 020b502f), kernel -p3 0",
+   "b35adc7ede082dd5e910e1b0d01fd84d7df27833": "fleet14g = aurora-silicon/linux aurora-wip b35adc7ede08 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots 6f4b7944 / 685190fc), kernel -p3 0",
+   "52f0a6bee13baf7311123b88f5d5913ca039539c": "fleet14h = aurora-silicon/linux aurora-wip 52f0a6bee13b with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots a43ea86e / 92ce51df), kernel -p3 0",
+   "e1524e6135e9cdb47f124cdf11c757470f0443c8": "fleet14l = aurora-silicon/linux aurora-wip e1524e6135e9 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots 670f441a / 4ce0ca02), kernel -p3 0",
+   "f1534999589662d5a0fd84b8a4b2b0f886661930": "fleet14p = aurora-silicon/linux integration/aurora f15349995896 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-03 (boots 2e327e69 / 03ce33a2), kernel -p3 0",
+   "21f7ffcf2e5b3974b3c9cd06e6da4361a9c91667": "fleet15 = aurora-silicon/linux integration/aurora 21f7ffcf2e5b with no local merges, promoted after a one-shot and a warm reboot on 2026-11-03 (boots e3356ae9 / 3cbce6c5), kernel -p3 0, on aura 1.0.0b4 Stage 2"
+  },
+  "j616sap": {
+   "052924773992f3fd51ce2861f0e8202cd46619a6": "fleet14 = aurora-silicon/linux aurora-wip 052924773992 plus PR 747 (cpuinfo model name, no driver change), promoted to default after a one-shot and a warm reboot on 2026-11-01",
+   "437edfa194947b4fca833f3f23226e9cff7652d3": "fleet14b = aurora-silicon/linux aurora-wip 437edfa19494 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-01 (boots 361b7b94 / eec67924), kernel -p3 0",
+   "f41ac3de3e645232524ef28c8347d7d37f16bf23": "fleet14c = aurora-silicon/linux aurora-wip f41ac3de3e64 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-01 (boots 941f2e94 / 229dfba3), kernel -p3 0",
+   "b359258c9d41d3df15a6d400f712a0f3ba0e8882": "fleet14f = aurora-silicon/linux aurora-wip b359258c9d41 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots 1818ca7e / 5b4f5241), kernel -p3 0",
+   "b35adc7ede082dd5e910e1b0d01fd84d7df27833": "fleet14g = aurora-silicon/linux aurora-wip b35adc7ede08 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots 5edeb721 / 447b8dbd), kernel -p3 0",
+   "52f0a6bee13baf7311123b88f5d5913ca039539c": "fleet14h = aurora-silicon/linux aurora-wip 52f0a6bee13b with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots c2ff6083 / 7b075ffb), kernel -p3 0",
+   "e1524e6135e9cdb47f124cdf11c757470f0443c8": "fleet14l = aurora-silicon/linux aurora-wip e1524e6135e9 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-02 (boots befdb102 / 0617e0f3), kernel -p3 0",
+   "f1534999589662d5a0fd84b8a4b2b0f886661930": "fleet14p = aurora-silicon/linux integration/aurora f15349995896 with no local merges, promoted after a one-shot and a warm reboot on 2026-11-03 (boots 9c2abcd4 / f3395411), kernel -p3 0",
+   "21f7ffcf2e5b3974b3c9cd06e6da4361a9c91667": "fleet15 = aurora-silicon/linux integration/aurora 21f7ffcf2e5b with no local merges, promoted after a one-shot and a warm reboot on 2026-11-03 (boots 49807dd3 / 18e0b2d6), kernel -p3 0, on aura 1.0.0b4 Stage 2"
+  }
+ },
+ "proven_kernels_note": "Kernel source commits each board has booted as its default kernel. The distribution build uses its own configuration, so an image boot is still a hardware step."
+}

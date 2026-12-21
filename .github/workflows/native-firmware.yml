@@ -1,0 +1,119 @@
+name: Native Swift firmware extractor
+on:
+  workflow_dispatch:
+    inputs:
+      live-restore-pin:
+        description: Plan the sealed 26B123 restore image for the five lab board identities
+        type: boolean
+        default: false
+      live-apple-extraction:
+        description: Fetch only the sealed J700 firmware ranges from Apple (16 MB)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: macOS
+    env:
+      XCODEBUILDMCP_SENTRY_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Install pinned native build driver
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/evidence"
+          cd "$RUNNER_TEMP/tools"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/getsentry/XcodeBuildMCP/releases/download/v2.7.0/xcodebuildmcp-2.7.0-darwin-arm64.tar.gz -o tool.tar.gz
+          echo 'bd724a2c0e6ffe027b3f46257e66d626149a64cd045f4867124bd683b3cf081a  tool.tar.gz' | shasum -a 256 -c -
+          tar -xzf tool.tar.gz
+          echo "$PWD/xcodebuildmcp-2.7.0-darwin-arm64/bin" >> "$GITHUB_PATH"
+      - name: Record source and native toolchain
+        run: |
+          { git rev-parse HEAD; sw_vers; uname -m; xcrun swift --version; xcodebuild -version; } > "$RUNNER_TEMP/evidence/toolchain.txt"
+      - name: Plan the live pinned restore image
+        if: inputs.live-restore-pin
+        env:
+          AURORA_LIVE_FIRMWARE_PIN: '1'
+        run: |
+          set -euo pipefail
+          xcrun swift test --jobs 6 --filter NativeStartupFirmwareTests/testOptInLivePinnedImagePlansEveryLabBoard \
+            2>&1 | tee "$RUNNER_TEMP/evidence/restore-pin.log"
+      - name: Check formatting and retain any correction
+        id: format
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          xcrun swift-format format -i --recursive Package.swift Sources/AuroraFirmware Tests/AuroraFirmwareTests Development/NativeFirmwareCheck
+          git diff --binary > "$RUNNER_TEMP/evidence/format.patch"
+          git diff --exit-code
+          xcrun swift-format lint --strict --recursive Package.swift Sources/AuroraFirmware Tests/AuroraFirmwareTests Development/NativeFirmwareCheck
+          xcrun swift-format lint --strict Sources/AuroraAppleInstaller/NativeNeoPeripheralInputs.swift Tests/AuroraAppleInstallerTrustCoreTests/NativeNeoPeripheralInputTests.swift
+      - name: Test native crypto, transport, bounds and resume validation
+        run: |
+          set -euo pipefail
+          xcodebuildmcp swift-package test --package-path "$PWD" --configuration debug --filter 'AuroraFirmwareTests|NativeNeoPeripheralInputTests' 2>&1 | tee "$RUNNER_TEMP/evidence/debug.log"
+          xcodebuildmcp swift-package test --package-path "$PWD" --configuration release --filter 'AuroraFirmwareTests|NativeNeoPeripheralInputTests' 2>&1 | tee "$RUNNER_TEMP/evidence/release.log"
+      - name: Exercise real partial extraction and independent reuse
+        if: inputs.live-apple-extraction
+        run: |
+          set -euo pipefail
+          xcrun swift build --configuration release --product AuroraFirmwareCheck
+          binary="$(xcrun swift build --configuration release --show-bin-path)/AuroraFirmwareCheck"
+          output="$RUNNER_TEMP/firmware-output"
+          checkpoint="$RUNNER_TEMP/firmware-checkpoint"
+          extraction=''
+          cleanup() {
+            if [[ -n $extraction ]]; then
+              kill -KILL "$extraction" 2>/dev/null || true
+              wait "$extraction" 2>/dev/null || true
+            fi
+            rm -rf "$output" "$checkpoint"
+          }
+          trap cleanup EXIT
+          "$binary" extract "$output" "$checkpoint" > "$RUNNER_TEMP/evidence/interrupted.json" 2> "$RUNNER_TEMP/evidence/interrupted-progress.log" &
+          extraction=$!
+          interrupted=false
+          # Stop a real download after at least one durable range. Never race
+          # publication: the final tree must still be absent for this fixture.
+          for attempt in {1..300}; do
+            [[ ! -d $output ]] || { echo 'Extraction finished before interruption fixture' >&2; exit 1; }
+            if [[ -d $checkpoint ]] && find "$checkpoint" -type f ! -name '.*' -print -quit | grep -q .; then
+              kill -STOP "$extraction"
+              interrupted=true
+              break
+            fi
+            kill -0 "$extraction"
+            sleep 0.1
+          done
+          [[ $interrupted == true ]]
+          [[ ! -d $output ]]
+          find "$checkpoint" -type f ! -name '.*' -exec shasum -a 256 {} \; > "$RUNNER_TEMP/evidence/interrupted-ranges.txt"
+          test -s "$RUNNER_TEMP/evidence/interrupted-ranges.txt"
+          kill -KILL "$extraction"
+          wait "$extraction" || [[ $? == 137 ]]
+          extraction=''
+          [[ ! -d $output ]]
+          "$binary" extract "$output" "$checkpoint" > "$RUNNER_TEMP/evidence/extraction.json" 2> "$RUNNER_TEMP/evidence/progress.log"
+          "$binary" extract "$output" "$checkpoint" > "$RUNNER_TEMP/evidence/resume-complete.json"
+          "$binary" verify "$output" > "$RUNNER_TEMP/evidence/reuse.json"
+          cmp "$RUNNER_TEMP/evidence/extraction.json" "$RUNNER_TEMP/evidence/reuse.json"
+          cmp "$RUNNER_TEMP/evidence/extraction.json" "$RUNNER_TEMP/evidence/resume-complete.json"
+          test -z "$(find "$checkpoint" -mindepth 1 -print -quit)"
+          "$binary" policy "$output" > "$RUNNER_TEMP/evidence/policy-inventory.json"
+          "$binary" zip unused > "$RUNNER_TEMP/evidence/zip64-live.json"
+      - name: Require clean source formatting
+        if: always()
+        run: test '${{ steps.format.outcome }}' = success
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: native-firmware-evidence
+          path: ${{ runner.temp }}/evidence/
+          retention-days: 14
