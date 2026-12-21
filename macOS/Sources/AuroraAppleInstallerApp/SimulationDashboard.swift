@@ -71,7 +71,7 @@
 
   struct SimulationDashboard: View {
     @Bindable var controls: SimulationControls
-    var selection = AuroraInstallationSelection()
+    var selection = InstallerFlavour.current.clampSelection(AuroraInstallationSelection())
     var onSessionAvailable: ((InstallerSession) -> Void)? = nil
     var onRemoveLinux: () -> Void = {}
     var onEraseInstallation: (DiskLayoutDisplay.EraseTarget) -> Void = { _ in }

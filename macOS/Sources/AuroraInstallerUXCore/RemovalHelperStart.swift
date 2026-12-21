@@ -91,13 +91,13 @@
       let result =
         freeSpace
         ? "The free space is now part of macOS."
-        : "Aurora and its data are removed. macOS has its space back."
+        : "\(PlainLanguage.systemName) and its data are removed. macOS has its space back."
       return result
         + " (The removal service finished before this window heard back. This can happen if the Mac sleeps.)"
     }
 
     public static let removalCredentialsFirst =
-      "To look for Aurora on this Mac, enter your macOS administrator account. It sets up the removal service and approves the removal you’ll review next."
+      "To look for \(PlainLanguage.systemName) on this Mac, enter your macOS administrator account. It sets up the removal service and approves the removal you’ll review next."
     public static let removalContinue = "Continue"
     public static let removalNotStarted =
       "The removal service didn’t answer. The disk wasn’t changed. Close this window and try again."

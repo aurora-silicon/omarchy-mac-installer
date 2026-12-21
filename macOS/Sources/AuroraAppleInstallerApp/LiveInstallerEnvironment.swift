@@ -1610,7 +1610,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
       "\(host.identity.chip) · \(PlainLanguage.bytes(host.storage.containerFreeBytes)) free"
     var chipAndSpace = chipAndFreeSpace
     if case .fits(let maximumBytes) = space {
-      chipAndSpace += " · up to \(PlainLanguage.bytes(maximumBytes)) for Aurora"
+      chipAndSpace +=
+        " · up to \(PlainLanguage.bytes(maximumBytes)) for \(PlainLanguage.systemName)"
     }
 
     return HostDisplay(
@@ -1762,7 +1763,8 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     case .otherContainerResize:
       targetDescription = "Internal storage · Resize " + (sourceName ?? "another APFS container")
     case .preservedInstall:
-      targetDescription = "Existing Aurora installation · Reset without resizing"
+      targetDescription =
+        "Existing \(PlainLanguage.systemName) installation · Reset without resizing"
     }
 
     return PlanDisplay(

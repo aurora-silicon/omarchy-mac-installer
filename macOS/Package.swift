@@ -127,7 +127,7 @@ let package = Package(
       name: "AuroraInstallerUXCore",
       dependencies: ["AuroraAppleInstallerTrustCore", "RecoveryAccountCore"],
       path: "Sources/AuroraInstallerUXCore",
-      swiftSettings: playgroundSettings
+      swiftSettings: flavourSettings + playgroundSettings
     ),
     .executableTarget(
       name: "AuroraAppleInstallerApp",

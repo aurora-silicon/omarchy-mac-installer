@@ -59,7 +59,8 @@
     /// Aurora could take; afterwards it names the size they chose.
     public func header(chosenAuroraBytes: UInt64?) -> String {
       guard let chosenAuroraBytes else { return chipAndSpace }
-      return "\(chipAndFreeSpace) · \(PlainLanguage.bytes(chosenAuroraBytes)) for Aurora"
+      return
+        "\(chipAndFreeSpace) · \(PlainLanguage.bytes(chosenAuroraBytes)) for \(PlainLanguage.systemName)"
     }
   }
 
@@ -205,7 +206,7 @@
     public var fixedExtentSummary: String? {
       guard allocationSource == .freeExtent, !isResizable else { return nil }
       return
-        "Aurora uses all \(PlainLanguage.bytes(auroraBytes)) of this free space. macOS stays \(PlainLanguage.bytes(baselineMacOSBytes)) and isn’t changed."
+        "\(PlainLanguage.systemName) uses all \(PlainLanguage.bytes(auroraBytes)) of this free space. macOS stays \(PlainLanguage.bytes(baselineMacOSBytes)) and isn’t changed."
     }
 
     /// Shared by the bar, its accessibility value, and the visible warning.
@@ -224,11 +225,11 @@
       if let recommended = recommendedAuroraBytes, allocation < recommended {
         if allocation <= minimumBytes {
           cautions.append(
-            "Aurora will use its minimum size, \(PlainLanguage.bytes(allocation)), leaving little room for updates and snapshots."
+            "\(PlainLanguage.systemName) will use its minimum size, \(PlainLanguage.bytes(allocation)), leaving little room for updates and snapshots."
           )
         } else {
           cautions.append(
-            "Aurora will use \(PlainLanguage.bytes(allocation)), less than the recommended \(PlainLanguage.bytes(recommended)), leaving limited room for updates and snapshots."
+            "\(PlainLanguage.systemName) will use \(PlainLanguage.bytes(allocation)), less than the recommended \(PlainLanguage.bytes(recommended)), leaving limited room for updates and snapshots."
           )
         }
       }

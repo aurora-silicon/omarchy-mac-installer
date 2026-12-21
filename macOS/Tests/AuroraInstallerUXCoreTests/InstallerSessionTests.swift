@@ -684,7 +684,7 @@
       XCTAssertFalse(failure.isBlockedModel)
       XCTAssertEqual(failure.device, environment.host)
       XCTAssertEqual(
-        failure.headline, "Free up at least 4 GB to install Aurora")
+        failure.headline, "Free up at least 4 GB to install \(PlainLanguage.systemName)")
       XCTAssertEqual(
         failure.remedy,
         "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
@@ -1803,7 +1803,9 @@
         guard case .failed(let failure) = session.phase else {
           return XCTFail("Expected a space shortfall during planning.")
         }
-        XCTAssertEqual(failure.headline, "Free up at least \(expectedGB) GB to install Aurora")
+        XCTAssertEqual(
+          failure.headline,
+          "Free up at least \(expectedGB) GB to install \(PlainLanguage.systemName)")
         XCTAssertTrue(session.canInspect)
         XCTAssertFalse(session.canStartInstallation)
         session.approve()

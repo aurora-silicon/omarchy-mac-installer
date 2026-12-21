@@ -79,7 +79,9 @@
         recommendedAuroraBytes: 77_000_000_000)
       XCTAssertEqual(
         plan.spaceCautions(for: 40_000_000_000),
-        ["Aurora will use its minimum size, 40 GB, leaving little room for updates and snapshots."]
+        [
+          "\(PlainLanguage.systemName) will use its minimum size, 40 GB, leaving little room for updates and snapshots."
+        ]
       )
       XCTAssertEqual(plan.spaceCautions(for: 42_000_000_000).count, 1)
       XCTAssertNil(plan.macOSSpaceCaution(for: 42_000_000_000))
@@ -94,7 +96,7 @@
       XCTAssertEqual(warnings.count, 2)
       XCTAssertEqual(
         warnings[1],
-        "Aurora will use 43 GB, less than the recommended 77 GB, leaving limited room for updates and snapshots."
+        "\(PlainLanguage.systemName) will use 43 GB, less than the recommended 77 GB, leaving limited room for updates and snapshots."
       )
       XCTAssertEqual(plan.spaceCautions(for: 77_000_000_000).count, 1)
       let free = PlanDisplay(
@@ -145,22 +147,24 @@
 
     func testHeaderNamesTheChosenSizeOnceThereIsOne() {
       let host = HostDisplay(
-        chipAndSpace: "Apple M2 Max · 375 GB free · up to 314 GB for Aurora",
+        chipAndSpace: "Apple M2 Max · 375 GB free · up to 314 GB for \(PlainLanguage.systemName)",
         chipAndFreeSpace: "Apple M2 Max · 375 GB free",
         supported: true)
       XCTAssertEqual(
         host.header(chosenAuroraBytes: nil),
-        "Apple M2 Max · 375 GB free · up to 314 GB for Aurora")
+        "Apple M2 Max · 375 GB free · up to 314 GB for \(PlainLanguage.systemName)")
       XCTAssertEqual(
         host.header(chosenAuroraBytes: 285_000_000_000),
-        "Apple M2 Max · 375 GB free · \(PlainLanguage.bytes(285_000_000_000)) for Aurora")
+        "Apple M2 Max · 375 GB free · \(PlainLanguage.bytes(285_000_000_000)) for \(PlainLanguage.systemName)"
+      )
     }
 
     func testHeaderWithoutSeparateFreeSpaceStillNamesTheChosenSize() {
       let host = HostDisplay(chipAndSpace: "Simulated Mac · 464 GB free", supported: true)
       XCTAssertEqual(
         host.header(chosenAuroraBytes: 100_000_000_000),
-        "Simulated Mac · 464 GB free · \(PlainLanguage.bytes(100_000_000_000)) for Aurora")
+        "Simulated Mac · 464 GB free · \(PlainLanguage.bytes(100_000_000_000)) for \(PlainLanguage.systemName)"
+      )
     }
 
     func testChannelBadgesNameEveryChannel() {
@@ -495,11 +499,12 @@
       XCTAssertEqual(
         PlainLanguage.allocationNotice(
           requestedBytes: 650_000_000_000, actualBytes: 137_438_953_472),
-        "Space for Aurora changed from 650 GB to 137 GB. Check the new size before you install."
+        "Space for \(PlainLanguage.systemName) changed from 650 GB to 137 GB. Check the new size before you install."
       )
       XCTAssertEqual(
         PlainLanguage.allocationNotice(requestedBytes: 70_000_000_000, actualBytes: 80_000_000_000),
-        "Space for Aurora changed from 70 GB to 80 GB. Check the new size before you install.")
+        "Space for \(PlainLanguage.systemName) changed from 70 GB to 80 GB. Check the new size before you install."
+      )
     }
 
     func testApprovedSpaceChangeOffersReplanOnlyWhenTheDiskIsProvenUnchanged() {
@@ -508,7 +513,8 @@
           EngineFailureNotice(
             reason: .approvedSpaceChanged, exitStatus: 1, diskUnchanged: true,
             summary: "aurora_execution.ExecutionAdmissionError: approved extent changed")))
-      XCTAssertEqual(unchanged.headline, "The space available for Aurora changed")
+      XCTAssertEqual(
+        unchanged.headline, "The space available for \(PlainLanguage.systemName) changed")
       XCTAssertTrue(unchanged.plainDetail.contains("The disk wasn’t changed."))
       XCTAssertTrue(unchanged.replanAvailable)
       XCTAssertTrue(try XCTUnwrap(unchanged.technicalDetail).contains("approved extent changed"))
@@ -532,7 +538,7 @@
       let grown = failure(
         ApprovedSpaceShortfall(
           approvedBytes: 180_000_000_000, availableBytes: 175_349_000_000, snapshotHeldBytes: 0))
-      XCTAssertEqual(grown.headline, "The space available for Aurora changed")
+      XCTAssertEqual(grown.headline, "The space available for \(PlainLanguage.systemName) changed")
       XCTAssertTrue(
         grown.plainDetail.contains("macOS can now give up 175.3 GB, less than the 180.0 GB"))
       XCTAssertTrue(grown.plainDetail.hasSuffix("The disk wasn’t changed."))
@@ -558,7 +564,7 @@
         for: EngineXPCSubmissionError.engineFailed(
           EngineFailureNotice(
             reason: .macOSUpdateRequired, exitStatus: 1, diskUnchanged: true, summary: summary)))
-      XCTAssertEqual(failure.headline, "Update macOS to install Aurora")
+      XCTAssertEqual(failure.headline, "Update macOS to install \(PlainLanguage.systemName)")
       XCTAssertEqual(
         failure.plainDetail,
         "This Mac’s firmware is older than macOS 26.6.2, which this release needs. The disk wasn’t changed."
@@ -600,7 +606,8 @@
       XCTAssertFalse(free.isResizable)
       XCTAssertEqual(
         free.fixedExtentSummary,
-        "Aurora uses all 208 GB of this free space. macOS stays 300 GB and isn’t changed.")
+        "\(PlainLanguage.systemName) uses all 208 GB of this free space. macOS stays 300 GB and isn’t changed."
+      )
       // The bar's breakdown doesn't move with the allocation: macOS keeps its size.
       XCTAssertEqual(free.macOSBytes(for: free.auroraBytes), 300 * gb)
       XCTAssertEqual(free.unallocatedBytes(for: free.auroraBytes), 92 * gb)
@@ -903,7 +910,7 @@
 
       let update = PlainLanguage.failure(
         for: InstallerPlanPreparationError.macOSUpdateRequired(version: "13.5"))
-      XCTAssertEqual(update.headline, "Update macOS to install Aurora")
+      XCTAssertEqual(update.headline, "Update macOS to install \(PlainLanguage.systemName)")
       XCTAssertEqual(update.actionURL, PlainLanguage.softwareUpdateSettingsURL)
 
       let firmware = PlainLanguage.failure(for: InstallerPlanPreparationError.firmwareUnavailable)
@@ -913,7 +920,8 @@
         for: InstallerPlanPreparationError.firmwareBelowRelease(
           version: "27.2", check: "Recovery", detected: "26.2.119.8.0,0",
           required: "26.2.125.8.0,0"))
-      XCTAssertEqual(short.headline, "This Mac’s Recovery is older than Aurora needs")
+      XCTAssertEqual(
+        short.headline, "This Mac’s Recovery is older than \(PlainLanguage.systemName) needs")
       XCTAssertFalse(short.headline.contains("Update macOS"))
       for value in ["26.2.119.8.0,0", "26.2.125.8.0,0", "Recovery"] {
         XCTAssertTrue(short.plainDetail.contains(value), value)
@@ -1359,20 +1367,20 @@
 
     func testEncryptionCopyNamesTheCheckboxAndDefaultOnFailure() {
       XCTAssertEqual(
-        PlainLanguage.encryptLinuxDiskTitle, "Encrypt the Aurora disk")
+        PlainLanguage.encryptLinuxDiskTitle, "Encrypt the \(PlainLanguage.systemName) disk")
       XCTAssertEqual(
         PlainLanguage.encryptLinuxDiskPassword,
-        "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
+        "Your \(PlainLanguage.systemName) password unlocks the disk. You create it the first time \(PlainLanguage.systemName) starts."
       )
       XCTAssertFalse(PlainLanguage.encryptLinuxDiskPassword.lowercased().contains("macos"))
       // As FileVault in Setup Assistant: a recovery key, shown once.
       XCTAssertEqual(
         PlainLanguage.encryptLinuxDiskRecoveryKey,
-        "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
+        "After setup, \(PlainLanguage.systemName) shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
       )
       XCTAssertEqual(
         PlainLanguage.encryptionChoiceNotRecorded,
-        "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."
+        "The encryption choice wasn’t saved, so \(PlainLanguage.systemName) will encrypt its disk at first boot."
       )
       XCTAssertTrue(
         PlainLanguage.nextActionMessage(.enterRecovery, installConf: .notRecorded)

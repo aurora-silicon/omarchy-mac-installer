@@ -5,6 +5,14 @@
   /// Every user-visible string in the installer. Screens read from here so the
   /// wording can be reviewed in one place and unit-tested for completeness.
   public enum PlainLanguage {
+    /// What the app calls the system it installs: Omarchy in the Omarchy
+    /// flavour, whose people never chose something called Aurora.
+    #if AURORA_FLAVOUR_OMARCHY
+      public static let systemName = "Omarchy"
+    #else
+      public static let systemName = "Aurora"
+    #endif
+
     // MARK: Chrome
 
     public static let windowTitle = InstallerProductIdentity.appName
@@ -15,7 +23,7 @@
     // MARK: Screen A — Check
 
     public static let checkSubheadline =
-      "Aurora installs next to macOS. To switch between them, hold the power button when your Mac starts."
+      "\(systemName) installs next to macOS. To switch between them, hold the power button when your Mac starts."
     public static let checkContinue = "Continue"
     public static let checkAgain = "Check again"
     /// Back to the distribution and desktop chooser.
@@ -51,7 +59,7 @@
       // Disk alignment changes bytes without changing the whole GB the user chose.
       guard requested != actual else { return nil }
       return
-        "Space for Aurora changed from \(requested) GB to \(actual) GB. Check the new size before you install."
+        "Space for \(systemName) changed from \(requested) GB to \(actual) GB. Check the new size before you install."
     }
 
     public static let replanning = "Checking the new size…"
@@ -78,14 +86,14 @@
     public static let planPreservedAcknowledgement =
       "I have a current backup, and I approve erasing Linux. Stage 1 and the partition sizes stay."
     public static let planInstall = "Install"
-    public static let downloadingPackagesTitle = "Downloading Aurora"
-    public static let encryptLinuxDiskTitle = "Encrypt the Aurora disk"
+    public static let downloadingPackagesTitle = "Downloading \(systemName)"
+    public static let encryptLinuxDiskTitle = "Encrypt the \(systemName) disk"
     public static let encryptLinuxDiskPassword =
-      "Your Aurora password unlocks the disk. You create it the first time Aurora starts."
+      "Your \(systemName) password unlocks the disk. You create it the first time \(systemName) starts."
     public static let encryptLinuxDiskRecoveryKey =
-      "After setup, Aurora shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
+      "After setup, \(systemName) shows a recovery key once. Write it down: it unlocks the disk if you forget the password."
     public static let encryptionChoiceNotRecorded =
-      "The encryption choice wasn’t saved, so Aurora will encrypt its disk at first boot."
+      "The encryption choice wasn’t saved, so \(systemName) will encrypt its disk at first boot."
     public static let encryptionOptOutRecorded =
       "Disk encryption is off, and that choice was saved."
     public static let encryptionChoiceUnconfirmed =
@@ -120,7 +128,7 @@
     ) -> String {
       switch stage {
       case .fetchingCatalog: "Verifying the release…"
-      case .downloading: "Downloading Aurora…"
+      case .downloading: "Downloading \(systemName)…"
       case .inspectingEngine: "Checking disk compatibility…"
       case .planning: "Planning the disk layout…"
       }
@@ -134,7 +142,7 @@
     public static let authorizeUsernameLabel = "User name"
     public static let authorizeChecking = "Checking your macOS account…"
     public static let authorizeStillWorking =
-      "This can take a few minutes. Once your account is confirmed, the installer prepares Aurora’s files."
+      "This can take a few minutes. Once your account is confirmed, the installer prepares \(systemName)’s files."
     public static let authorizePasswordLabel = "Password"
     public static let authorizeCancel = "Cancel"
     public static let authorizeRetryAction = "Authorize"
@@ -146,7 +154,7 @@
       "The installation service is off in Login Items. Enter your password to turn it on, or turn it on in Login Items and try again."
     /// Shown on the sheet when the person switched the helper off.
     public static let authorizeHelperSwitchedOffNotice =
-      "The installation service is off in Login Items, and the installer needs it to change the disk. Your password turns it back on. It’s removed with Aurora."
+      "The installation service is off in Login Items, and the installer needs it to change the disk. Your password turns it back on. It’s removed with \(systemName)."
     public static let authorizeTurnOnAndInstall = "Turn on and install"
     public static let authorizeTurnOnAndRetry = "Turn on and continue"
     public static let openLoginItems = "Open Login Items"
@@ -168,7 +176,7 @@
       "Another copy of the installer is updating the service. The disk wasn’t changed. Try again in a moment."
     public static let helperRetiringHeadline = "The installation service was removed a moment ago"
     public static let helperRetiringDetail =
-      "Aurora was removed, and its installation service is removing itself. The disk wasn’t changed. Try again in a moment. Your password sets the service up again."
+      "\(systemName) was removed, and its installation service is removing itself. The disk wasn’t changed. Try again in a moment. Your password sets the service up again."
     public static let authorizeNotAdministrator =
       "This account isn’t an administrator. Use a macOS administrator account."
     public static let authorizeHelperBusy =
@@ -266,7 +274,7 @@
     public static func installPhaseTitle(forPhase phase: String?) -> String {
       switch phase {
       case "preflight": "Checking the disk…"
-      case "existing_removal": "Removing the previous Aurora installation…"
+      case "existing_removal": "Removing the previous \(systemName) installation…"
       case "apfs_preparation": "Preparing disk space…"
       case "stub_and_esp": "Writing boot files…"
       case "awaiting_recovery": "Preparing final setup…"
@@ -280,7 +288,7 @@
 
     public static func installPhaseTitle(forEvent event: String?) -> String? {
       switch event {
-      case "existing_removal_started": "Removing the previous Aurora installation…"
+      case "existing_removal_started": "Removing the previous \(systemName) installation…"
       case "apfs_preparation_started": "Preparing disk space…"
       case "stub_and_esp_started": "Writing boot files…"
       case "recovery_handoff_started": "Preparing final setup…"
@@ -290,8 +298,8 @@
 
     public static func checkpointSummary(_ identifier: String) -> String {
       switch identifier {
-      case "existing-install-removed": "Previous Aurora installation removed"
-      case "apfs-target-prepared": "Disk space reserved for Aurora"
+      case "existing-install-removed": "Previous \(systemName) installation removed"
+      case "apfs-target-prepared": "Disk space reserved for \(systemName)"
       case "stub-and-esp-installed": "Boot files written"
       case "recovery-handoff-prepared": "Ready to finish setup"
       case "preserved-install-written": "Linux and boot files replaced"
@@ -301,7 +309,7 @@
 
     public static func eventSummary(_ name: String) -> String {
       switch name {
-      case "existing_removal_started": "Started removing the previous Aurora installation"
+      case "existing_removal_started": "Started removing the previous \(systemName) installation"
       case "apfs_preparation_started": "Started preparing disk space"
       case "stub_and_esp_started": "Started writing boot files"
       case "recovery_handoff_started": "Started preparing final setup"
@@ -480,7 +488,7 @@
 
     // MARK: Screen F — Boot / completion
 
-    public static let doneHeadline = "Aurora is installed"
+    public static let doneHeadline = "\(systemName) is installed"
     public static let startOver = "Start over"
     public static let downloadInstaller = "Download installer"
     public static let rcBadge = "Beta"
@@ -663,11 +671,11 @@
         base = "Your plan was accepted. The installation continues."
       case .enterRecovery:
         base =
-          "Aurora’s files are in place. Finish setup in Recovery so this Mac can start Aurora."
+          "\(systemName)’s files are in place. Finish setup in Recovery so this Mac can start \(systemName)."
       case .attachInstallationMedia:
         base = "Ready. Connect the installation media to continue."
       case .verifyInstalledSystem:
-        base = "Installation is complete. Start Aurora and check that it works."
+        base = "Installation is complete. Start \(systemName) and check that it works."
       case .manualRecovery:
         base = "The installation needs manual recovery before it can continue."
       }
@@ -737,7 +745,7 @@
       FailureDisplay(
         headline: "No Mac release on this channel yet",
         plainDetail:
-          "This channel doesn’t offer Aurora for any Mac yet. Nothing was downloaded, and the disk wasn’t changed.",
+          "This channel doesn’t offer \(systemName) for any Mac yet. Nothing was downloaded, and the disk wasn’t changed.",
         technicalDetail: technicalDetail,
         remedy: "Choose another channel from the Release channel menu, or check again later."
       )
@@ -781,7 +789,7 @@
           ? "To get that space back, back up your Mac, then let macOS remove its local Time Machine snapshots (see Apple’s guide). Don’t delete system or update snapshots. "
           : ""
         return FailureDisplay(
-          headline: "The space available for Aurora changed",
+          headline: "The space available for \(systemName) changed",
           plainDetail: measured
             ? "macOS now needs more of the disk than when you approved the plan, so the installer stopped. \(notice.summary) \(diskState)"
             : "The size you approved no longer fits, so the installer stopped. \(diskState)",
@@ -876,7 +884,7 @@
           required.map { "macOS \($0), which this release needs" } ?? "this release needs"
         let update = required.map { "macOS \($0) or later" } ?? "the latest macOS"
         return FailureDisplay(
-          headline: "Update macOS to install Aurora",
+          headline: "Update macOS to install \(systemName)",
           plainDetail: "This Mac’s firmware is older than \(needed). \(diskState)",
           technicalDetail: technicalDetail,
           remedy: unchanged
@@ -1204,7 +1212,7 @@
             ? "Back up your Mac first. Local snapshots are restore points on this disk, not your backups. Wait for macOS to clear them, or follow Apple’s guide. Then choose Check again."
             : "Back up your Mac first. Let any pending macOS update finish, restart, then choose Check again. Don’t delete system or update snapshots."
           return FailureDisplay(
-            headline: "Snapshots limit the space for Aurora",
+            headline: "Snapshots limit the space for \(systemName)",
             plainDetail:
               "\(detail) Free space in macOS isn’t always space that can become a partition. The disk wasn’t changed.",
             technicalDetail: technical,
@@ -1217,9 +1225,9 @@
           let shortfall = bytesRoundedUp(required - min(required, available))
           return FailureDisplay(
             headline:
-              "Free up at least \(shortfall) to install Aurora",
+              "Free up at least \(shortfall) to install \(systemName)",
             plainDetail:
-              "Aurora needs \(bytes(required)). Only \(bytes(available)) can be freed safely. The disk wasn’t changed.",
+              "\(systemName) needs \(bytes(required)). Only \(bytes(available)) can be freed safely. The disk wasn’t changed.",
             technicalDetail: technical,
             remedy:
               "Delete files you don’t need in macOS and empty the Trash, then choose Check again. If an old Linux installation is on this Mac, Erase Linux gives its space back."
@@ -1270,7 +1278,7 @@
           )
         case .macOSUpdateRequired(let version):
           return FailureDisplay(
-            headline: "Update macOS to install Aurora",
+            headline: "Update macOS to install \(systemName)",
             plainDetail:
               "This Mac’s firmware is older than macOS \(version), which this release needs. The disk wasn’t changed.",
             technicalDetail: technical,
@@ -1281,9 +1289,9 @@
           )
         case .firmwareBelowRelease(let version, let check, let detected, let required):
           return FailureDisplay(
-            headline: "This Mac’s \(check) is older than Aurora needs",
+            headline: "This Mac’s \(check) is older than \(systemName) needs",
             plainDetail:
-              "This Mac’s \(check) is \(detected). Aurora needs \(required) or later. The disk wasn’t changed.",
+              "This Mac’s \(check) is \(detected). \(systemName) needs \(required) or later. The disk wasn’t changed.",
             technicalDetail: technical,
             remedy:
               "Install any update in System Settings → General → Software Update, then open \(windowTitle) again. If there’s none, reinstall macOS \(version) from Recovery.",

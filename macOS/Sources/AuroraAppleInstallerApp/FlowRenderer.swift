@@ -24,7 +24,7 @@
         try? data.write(to: file)
         print(file.path)
       }
-      let selection = AuroraInstallationSelection()
+      let selection = InstallerFlavour.current.clampSelection(AuroraInstallationSelection())
 
       // System chooser, then Partitions on this Mac.
       save(

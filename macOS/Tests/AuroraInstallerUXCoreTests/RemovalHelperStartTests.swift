@@ -60,7 +60,7 @@
           reclaimBytes: 0), .unknown)
       XCTAssertTrue(
         PlainLanguage.removalCompletedWithoutReply(freeSpace: false).hasPrefix(
-          "Aurora and its data are removed."))
+          "\(PlainLanguage.systemName) and its data are removed."))
       XCTAssertTrue(PlainLanguage.removalNotStarted.contains("The disk wasn’t changed."))
     }
 

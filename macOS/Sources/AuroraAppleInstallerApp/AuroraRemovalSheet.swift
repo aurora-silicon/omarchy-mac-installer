@@ -21,7 +21,7 @@ struct AuroraRemovalSheet: View {
   @State private var busy = false
   @State private var submitted = false
   @State private var completed = false
-  @State private var message = "Looking for Aurora on this Mac…"
+  @State private var message = "Looking for \(PlainLanguage.systemName) on this Mac…"
   @State private var actionError: String?
   @State private var client: AuthenticatedEngineXPCSubmitter?
   /// No helper is installed yet: the account is asked for first, to set it
@@ -384,7 +384,8 @@ struct AuroraRemovalSheet: View {
     completed = false
     message =
       eraseTarget == nil
-      ? "Checking for an existing Aurora installation…" : "Checking the partitions to erase…"
+      ? "Checking for an existing \(PlainLanguage.systemName) installation…"
+      : "Checking the partitions to erase…"
     #if DEBUG || AURORA_PLAYGROUND
       if isSimulation {
         try? await Task.sleep(for: .milliseconds(350))
@@ -506,8 +507,8 @@ struct AuroraRemovalSheet: View {
     } else {
       message =
         ticket.startupDisk == nil
-        ? "Erasing Aurora, then giving its space back to macOS…"
-        : "Setting macOS as the startup disk, erasing Aurora, then giving its space back to macOS…"
+        ? "Erasing \(PlainLanguage.systemName), then giving its space back to macOS…"
+        : "Setting macOS as the startup disk, erasing \(PlainLanguage.systemName), then giving its space back to macOS…"
     }
     defer { busy = false }
     #if DEBUG || AURORA_PLAYGROUND

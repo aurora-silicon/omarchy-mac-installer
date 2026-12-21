@@ -591,7 +591,7 @@ struct OnePageInstallerView: View {
           .padding(.vertical, Space.m)
         }
       } else if selection.distribution.supportsDesktop {
-        CautionCallout(text: "The Aurora disk won’t be encrypted.")
+        CautionCallout(text: "The \(PlainLanguage.systemName) disk won’t be encrypted.")
       }
       if !helper.isReady {
         helperNote
@@ -875,7 +875,7 @@ struct OnePageInstallerView: View {
         .padding(.vertical, Space.m)
       }
     } else if selection.distribution.supportsDesktop {
-      CautionCallout(text: "The Aurora disk won’t be encrypted.")
+      CautionCallout(text: "The \(PlainLanguage.systemName) disk won’t be encrypted.")
     }
     if let notice = session.allocationNotice {
       CautionCallout(text: notice)

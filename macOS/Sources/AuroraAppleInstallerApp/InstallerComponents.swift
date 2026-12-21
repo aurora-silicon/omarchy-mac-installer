@@ -148,7 +148,7 @@ struct DiskBar: View {
               foreground: InstallerTheme.secondaryText)
           }
           segment(
-            name: "Aurora", bytes: auroraBytes, width: auroraWidth,
+            name: PlainLanguage.systemName, bytes: auroraBytes, width: auroraWidth,
             background: InstallerTheme.accent, foreground: InstallerTheme.accentText)
         }
         .clipShape(RoundedRectangle(cornerRadius: InstallerTheme.cardRadius))
@@ -189,7 +189,7 @@ struct DiskBar: View {
     .accessibilityElement(children: .combine)
     .accessibilityLabel("Disk space")
     .accessibilityValue(
-      "macOS \(PlainLanguage.bytes(macOSBytes)), Aurora \(PlainLanguage.bytes(auroraBytes)), free \(PlainLanguage.bytes(unallocatedBytes))"
+      "macOS \(PlainLanguage.bytes(macOSBytes)), \(PlainLanguage.systemName) \(PlainLanguage.bytes(auroraBytes)), free \(PlainLanguage.bytes(unallocatedBytes))"
         + (otherAllocatedBytes > 0
           ? ", other storage \(PlainLanguage.bytes(otherAllocatedBytes))" : "")
         + (macOSSpaceCaution.map { ". " + $0 } ?? "")

@@ -32,7 +32,8 @@
       guard case .failed(let failure) = session.phase else {
         return XCTFail("Expected a refusal")
       }
-      XCTAssertEqual(failure.headline, "Free up at least 43 GB to install Aurora")
+      XCTAssertEqual(
+        failure.headline, "Free up at least 43 GB to install \(PlainLanguage.systemName)")
       XCTAssertFalse(session.hasExecutionStarted)
     }
 
@@ -54,7 +55,7 @@
     func testGenericAndQuantifiedPlanningFailuresRemainDistinct() async {
       for (scenario, headline) in [
         (InstallerSimulationScenario.planFailure, "There isn’t enough usable disk space"),
-        (.insufficientSpace, "Free up at least 6 GB to install Aurora"),
+        (.insufficientSpace, "Free up at least 6 GB to install \(PlainLanguage.systemName)"),
       ] {
         let session = InstallerSession(
           environment: InstallerSimulationEnvironment(scenario: scenario, delay: .zero))
@@ -418,7 +419,7 @@
           XCTAssertFalse(environment.hasApprovedPlan)
           XCTAssertEqual(
             session.allocationNotice,
-            "Space for Aurora changed from 137 GB to 133 GB. Check the new size before you install."
+            "Space for \(PlainLanguage.systemName) changed from 137 GB to 133 GB. Check the new size before you install."
           )
           session.setAcknowledged(true)
           session.approve()
