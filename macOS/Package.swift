@@ -12,7 +12,8 @@ let localPayloadTestSettings: [SwiftSetting] =
 /// Which front end the app builds as. This repository builds the Omarchy Mac
 /// Installer; `AURORA_FLAVOUR=aurora` builds the Aurora Installer instead. See
 /// docs/making-a-flavour.md.
-let omarchyFlavour = ProcessInfo.processInfo.environment["AURORA_FLAVOUR", default: "omarchy"] == "omarchy"
+let omarchyFlavour =
+  ProcessInfo.processInfo.environment["AURORA_FLAVOUR", default: "omarchy"] == "omarchy"
 
 /// Omarchy is enabled by default; pass `AURORA_ENABLE_OMARCHY=0` (with a
 /// non-Omarchy flavour) to opt out explicitly.

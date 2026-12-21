@@ -805,8 +805,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       keyEquivalent: "")
     application.addItem(.separator())
     application.addItem(
-      withTitle: "Quit \(RecoveryBranding.productName)", action: #selector(NSApplication.terminate(_:)),
-      keyEquivalent: "q")
+      withTitle: "Quit \(RecoveryBranding.productName)",
+      action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
     let edit = submenu("Edit")
     edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
