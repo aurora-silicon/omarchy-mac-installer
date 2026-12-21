@@ -73,7 +73,7 @@ The certificate must belong to team `T2C384FJBD`, which `identity.conf` already 
 
 - **Name:** the app is "Omarchy Installer", but its window says "Omarchy Mac Installer". Which one?
 - **Recovery:** the Recovery app is still called "Aurora Installer", because published images and existing installs look for that name. Renaming it needs matching images.
-- **Credit:** the finish screen says "Powered by Aurora". Keep it?
+- **Credit:** every screen has a "Powered by Aurora" mark. Keep it?
 - **Version:** 2.5.0 is a placeholder.
 - **Downloads:** the Homebrew tap and omarchy.org need to point at the new DMG once there is one.
 - **Upkeep:** should this repository import updates from aurora-installer, or go its own way after the merge?
