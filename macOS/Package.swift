@@ -120,7 +120,7 @@ let package = Package(
       name: "AuroraAppleInstallerTrustCore",
       dependencies: ["AuroraInstallerSystem", "RecoveryAccountCore", "AuroraFirmware"],
       path: "Sources/AuroraAppleInstaller",
-      swiftSettings: localPayloadTestSettings + omarchySettings,
+      swiftSettings: localPayloadTestSettings + omarchySettings + flavourSettings,
       plugins: ["AuroraInstallerIdentityPlugin"]
     ),
     .target(
@@ -157,7 +157,7 @@ let package = Package(
       ],
       path: "Tests/AuroraAppleInstallerTrustCoreTests",
       resources: [.copy("Fixtures")],
-      swiftSettings: localPayloadTestSettings
+      swiftSettings: localPayloadTestSettings + flavourSettings
     ),
     .testTarget(
       name: "AuroraInstallerLifecycleTests",

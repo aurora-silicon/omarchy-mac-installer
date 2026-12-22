@@ -66,6 +66,19 @@
       XCTAssertEqual(NativeKnownInstallations.espLabel(for: "Aurora NixOS"), "EFI - AUROR")
     }
 
+    /// The payload is named "Omarchy Aurora", so its EFI partition reads
+    /// "EFI - OMARC" whichever startup name the installer gave the volume.
+    func testOmarchyIsRecognizedByBothStartupNamesBesideItsPayloadsEFILabel() throws {
+      for title in ["Omarchy", "Aurora Omarchy"] {
+        let disk = try fixture(title, espLabel: "EFI - OMARC")
+        XCTAssertEqual(try NativeKnownInstallations.recognize(disk).count, 1, title)
+      }
+      XCTAssertEqual(
+        NativeKnownInstallations.espLabels(for: "Aurora Omarchy"), ["EFI - AUROR", "EFI - OMARC"])
+      XCTAssertEqual(NativeKnownInstallations.espLabels(for: "Omarchy"), ["EFI - OMARC"])
+      XCTAssertEqual(NativeKnownInstallations.espLabels(for: "Aurora NixOS"), ["EFI - AUROR"])
+    }
+
     func testNormalMacOSUnrelatedLinuxAndIncompleteLayoutsDoNotMatch() throws {
       for disk in [
         try fixture("Macintosh HD"), try fixture("Fedora Aurora Remix", stub: false),

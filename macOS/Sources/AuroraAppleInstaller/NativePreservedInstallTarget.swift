@@ -70,7 +70,7 @@
         system.stub,
         NativeKnownInstallations.recognizedTitles.contains(system.label),
         title.map({ $0 == system.label }) ?? true,
-        parts[1].name == NativeKnownInstallations.espLabel(for: system.label),
+        NativeKnownInstallations.espLabels(for: system.label).contains(parts[1].name),
         UUID(uuidString: system.group) != nil,
         matchingContainers[0].volumes.filter({
           $0.roles == ["System"] && $0.group == system.group && $0.name == system.label

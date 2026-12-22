@@ -57,7 +57,7 @@
         let members = rows[index...index + 3].compactMap(\.partition)
         guard members.count == 4, members[1].type == "EFI",
           members[2].type == "Linux Filesystem", members[3].type == "Linux Filesystem",
-          systems.contains(where: { members[1].name == espLabel(for: $0.label) })
+          systems.contains(where: { espLabels(for: $0.label).contains(members[1].name) })
         else {
           if let partial = partial(rows, at: index, disk: disk) { result.append(partial) }
           continue
@@ -90,6 +90,16 @@
       return NativeKnownInstallation(
         sourceIdentifier: stub.identifier, offsetBytes: stub.offset, lengthBytes: stub.size,
         partial: true)
+    }
+
+    /// The EFI partition's label comes from the payload's own name, which is
+    /// the entry's full title, and the startup volume's from its startup
+    /// name. "Aurora Omarchy" beside "EFI - OMARC" is one installation.
+    static func espLabels(for title: String) -> Set<String> {
+      let entries = DistributionRegistry.all.filter {
+        $0.startupName == title || $0.legacyTitles.contains(title)
+      }
+      return Set(([title] + entries.map(\.title)).map(espLabel(for:)))
     }
 
     // These source-defined titles are ASCII. Match the existing FAT formatter's

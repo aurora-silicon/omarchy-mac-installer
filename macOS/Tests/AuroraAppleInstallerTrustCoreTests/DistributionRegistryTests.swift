@@ -70,7 +70,7 @@
         notice:
           "Omarchy Aurora combines Omarchy with Aurora's Arch Linux ARM hardware stack and is "
           + "not provided or endorsed by the Arch Linux or Arch Linux ARM projects.",
-        legacyTitles: ["Omarchy"], layouts: ["alarm-btrfs-v1": "btrfs"],
+        legacyTitles: [omarchyNames.other], layouts: ["alarm-btrfs-v1": "btrfs"],
         availability: omarchyAvailability),
     ]
 
@@ -162,12 +162,20 @@
       XCTAssertEqual(AuroraInstallationSelection().summary, "Aurora Fedora Remix · GNOME")
     }
 
+    /// The Omarchy flavour names its startup disk "Omarchy"; the Aurora
+    /// Installer says "Aurora Omarchy".
+    #if AURORA_FLAVOUR_OMARCHY
+      private static let omarchyNames = (startup: "Omarchy", other: "Aurora Omarchy")
+    #else
+      private static let omarchyNames = (startup: "Aurora Omarchy", other: "Omarchy")
+    #endif
+
     func testStartupVolumesAreNamedAuroraAndTheDistribution() {
       XCTAssertEqual(
         DistributionRegistry.all.map(\.startupName),
         [
           "Aurora Fedora Remix", "Aurora Arch Linux ARM", "Aurora NixOS",
-          "Aurora Debian Testing", "Aurora Ubuntu 26.04", "Aurora Omarchy",
+          "Aurora Debian Testing", "Aurora Ubuntu 26.04", Self.omarchyNames.startup,
         ])
       for entry in DistributionRegistry.all {
         // A payload that names the entry by its full name gets the startup name.

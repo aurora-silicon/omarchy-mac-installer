@@ -161,9 +161,15 @@
       XCTAssertEqual(AuroraDistribution.nixos.title, "Aurora NixOS")
       XCTAssertEqual(AuroraDistribution.debian.title, "Aurora, based on Debian testing")
       XCTAssertEqual(AuroraDistribution.ubuntu.title, "Aurora, based on Ubuntu 26.04")
+      #if AURORA_FLAVOUR_OMARCHY
+        let omarchy = (startup: "Omarchy", other: "Aurora Omarchy")
+      #else
+        let omarchy = (startup: "Aurora Omarchy", other: "Omarchy")
+      #endif
       XCTAssertEqual(
         DistributionRegistry.all.flatMap(\.legacyTitles),
-        ["Fedora Aurora Remix", "Aurora ALARM", "Omarchy"])
+        ["Fedora Aurora Remix", "Aurora ALARM", omarchy.other])
+      XCTAssertEqual(AuroraDistribution.omarchy.descriptor?.startupName, omarchy.startup)
       // The startup disk names the distribution it holds: Ryan's decision of
       // 2026-12-20, with Arch Linux ARM's permission for its name.
       XCTAssertEqual(AuroraDistribution.arch.descriptor?.startupName, "Aurora Arch Linux ARM")

@@ -5,9 +5,9 @@
   @testable import AuroraAppleInstallerTrustCore
 
   final class NativePreservedInstallTargetTests: XCTestCase {
-    private func fixture(title: String = AuroraDistribution.nixos.title) throws
-      -> NativeCollectedDisk
-    {
+    private func fixture(
+      title: String = AuroraDistribution.nixos.title, espLabel: String? = nil
+    ) throws -> NativeCollectedDisk {
       let directory = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures", withExtension: nil))
       let document = try XCTUnwrap(
         JSONSerialization.jsonObject(
@@ -27,7 +27,7 @@
         return RemovalPartition(
           identifier: part.identifier, uuid: part.uuid, type: part.type,
           offset: part.offset, size: part.size,
-          name: NativeKnownInstallations.espLabel(for: title))
+          name: espLabel ?? NativeKnownInstallations.espLabel(for: title))
       }
       let previous = facts[1]
       let group = previous.systems[0].group
@@ -92,6 +92,14 @@
         sourceIdentifier: "disk0s4", title: AuroraDistribution.nixos.title,
         bootImageBytes: 4096, rootImageBytes: 4096)
       XCTAssertNotEqual(target.identityDigest, changedTarget.identityDigest)
+    }
+
+    func testBothOmarchyStartupNamesAreAdmittedBesideThePayloadsEFILabel() throws {
+      for title in ["Omarchy", "Aurora Omarchy"] {
+        let target = try NativePreservedInstallTarget.recognize(
+          fixture(title: title, espLabel: "EFI - OMARC"), sourceIdentifier: "disk0s4")
+        XCTAssertEqual(target.title, title)
+      }
     }
 
     func testOmarchyLayoutOffersCrossDistributionResetButUnknownStubDoesNot() throws {

@@ -74,6 +74,11 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
   /// `<logo>-dark.png` beside it is the variant those terms ask for on dark
   /// backgrounds and replaces it in the dark appearance.
   public let logo: String?
+  /// The new startup volume's name in Startup Options. Unless an entry sets
+  /// it: Aurora, then the distribution as the chooser names it ("Aurora
+  /// Debian Testing"). No desktop, so every flavour of one distribution
+  /// reads the same.
+  public let startupName: String
 
   /// `defaultDesktop` nil takes the first desktop. `desktops` must not be
   /// empty; the registry tests check every entry.
@@ -84,7 +89,7 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     legacyTitles: [String] = [], payloadLayouts: [PayloadLayout] = [],
     capabilities: Capabilities = [.desktopChoice], availability: Availability,
     summary: String? = nil, pitch: String? = nil, encryptsByDefault: Bool = false,
-    logo: String? = nil
+    logo: String? = nil, startupName: String? = nil
   ) {
     self.distribution = distribution
     self.title = title
@@ -100,13 +105,10 @@ public struct DistributionDescriptor: Identifiable, Hashable, Sendable {
     self.pitch = pitch
     self.encryptsByDefault = encryptsByDefault
     self.logo = logo
+    self.startupName = startupName ?? "Aurora " + shortTitle
   }
 
   public var id: String { distribution.rawValue }
-  /// The new startup volume's name in Startup Options: Aurora, then the
-  /// distribution as the chooser names it ("Aurora Debian Testing"). No
-  /// desktop, so every flavour of one distribution reads the same.
-  public var startupName: String { "Aurora " + shortTitle }
   public var supportsDesktop: Bool { capabilities.contains(.desktopChoice) }
   /// The tile's lettermark, drawn when `logo` is nil.
   public var monogram: String { String(shortTitle.prefix(1)) }
