@@ -243,7 +243,7 @@ class AppMirrorTests(unittest.TestCase):
         self.run_app()
 
     def run_main(self, endpoint):
-        environment = {"GH_TOKEN": "token", "R2_ENDPOINT": "https://a.r2.cloudflarestorage.com",
+        environment = {"GH_TOKEN": "token", "GITHUB_REPOSITORY": REPO, "R2_ENDPOINT": "https://a.r2.cloudflarestorage.com",
                        "R2_ACCESS_KEY_ID": "id", "R2_SECRET_ACCESS_KEY": "secret"}
         with unittest.mock.patch.dict("os.environ", environment), \
                 unittest.mock.patch.object(mirror.r2_s3.Endpoint, "parse", return_value=endpoint), \
