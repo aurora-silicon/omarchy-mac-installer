@@ -69,8 +69,7 @@ The certificate must belong to team `T2C384FJBD`, which `identity.conf` already 
 ## Tested
 
 - [The ad hoc DMG builds](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/51066090053) from `0371cc6b`, and the app in it opens on the Omarchy welcome screen. That was a virtual Mac on a hosted macOS 26 runner. Commits after it change only tests, CI and this file.
-- [The portable checks and the source checks of your image pipeline pass](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/51071107406). The pipeline itself has not been run from this branch.
-- **Pending:** the Swift tests for this update are waiting for a macOS runner in the same run. The version before it, built on an older aurora-installer, [passed them](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/50803385721).
+- [All checks pass](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/51071107406) at `233750f8`: 2,025 debug and 2,003 release Swift tests, 15 and 13 of them skipped, plus the Recovery builds, formatting, portable checks and the source checks of your image pipeline. The run also has screenshots of the simulated flow. The pipeline itself has not been run from this branch.
 
 ## Not tested
 
