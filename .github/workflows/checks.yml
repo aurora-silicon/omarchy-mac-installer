@@ -60,6 +60,7 @@ jobs:
           PYTHONPATH: Engine/overlay/src
         run: |
           set -euo pipefail
+          export TMPDIR=$RUNNER_TEMP
           python3 -m unittest discover -s Engine/tests -p 'test_*.py'
           python3 -m unittest discover -s Engine/overlay/tests -p 'test_*.py'
           python3 -m unittest discover -s scripts/tests -p 'test_*.py'
