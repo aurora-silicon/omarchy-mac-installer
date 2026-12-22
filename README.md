@@ -39,6 +39,10 @@ open "/absolute/output/Omarchy Installer.app" --args --simulate
 
 [Release builds](macOS/docs/mac-app-release.md) covers the DMG, signing and notarization. [macOS development](macOS/README.md) covers the tests and the source layout.
 
+## Images
+
+The app installs the Omarchy images Aurora Silicon publishes. This repository's own image and catalog pipeline is still here, switched off. [Image and catalog pipeline](docs/image-pipeline.md) says how to switch it back on, and how to point the app at Omacom's images with one setting.
+
 ## Credits
 
 This app is built from [Aurora Installer](https://github.com/aurora-silicon/aurora-installer), which itself grew out of the Omarchy macOS installer and work from the Asahi Linux contributors. Attribution and import history are in [provenance](macOS/docs/extraction.md) and the [firmware library notes](macOS/Sources/AuroraFirmware/PROVENANCE.md).

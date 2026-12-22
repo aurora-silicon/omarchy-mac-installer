@@ -35,6 +35,39 @@ jobs:
       - name: Run portable suite
         run: bash ./test/all
 
+  # The switched-off image and catalog pipeline (docs/image-pipeline.md): its
+  # own source checks, so that it still works when it is switched back on.
+  image-pipeline:
+    name: Image pipeline source checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install source-test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools jq gnupg zstd xz-utils
+      - name: Check the engine and the release scripts
+        env:
+          PYTHONPATH: Engine/overlay/src
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s Engine/tests -p 'test_*.py'
+          python3 -m unittest discover -s Engine/overlay/tests -p 'test_*.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+          bash scripts/tests/preclean-m1-test.sh
+      - name: Check the image builder
+        if: ${{ !cancelled() }}
+        run: TMPDIR="$RUNNER_TEMP" bash image-builder/test/all
+
   macos:
     name: macOS checks
     runs-on: macos-26
@@ -59,6 +92,14 @@ jobs:
           set -euo pipefail
           bash Recovery/build-recovery.sh "$RUNNER_TEMP/recovery-template" 2>&1 |
             tee "$RUNNER_TEMP/installer-ci/recovery.log"
+      # What recovery-app.yml builds for the switched-off image pipeline.
+      - name: Build the image pipeline's Recovery app
+        if: ${{ !cancelled() }}
+        working-directory: .
+        run: |
+          set -euo pipefail
+          bash Recovery/build-recovery.sh "$RUNNER_TEMP/image-recovery" 2>&1 |
+            tee "$RUNNER_TEMP/installer-ci/image-recovery.log"
       # The product: Omarchy's front end, which is Package.swift's default.
       - name: Run debug Swift tests
         run: |

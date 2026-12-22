@@ -1,0 +1,362 @@
+diff --git a/build.sh b/build.sh
+index 21031fd..76c0935 100755
+--- a/build.sh
++++ b/build.sh
+@@ -99,7 +99,7 @@ fi
+ echo "Copying files..."
+ 
+ cp -r "$SRC"/* "$PACKAGE/"
+-rm "$PACKAGE/asahi_firmware"
++rm -rf "$PACKAGE/asahi_firmware"
+ cp -r "$AFW" "$PACKAGE/"
+ if [ -r "$LOGO" ]; then
+     cp "$LOGO" "$PACKAGE/logo.icns"
+@@ -125,10 +125,10 @@ mkdir -p "$PACKAGE/Frameworks/Python.framework"
+ # libarchive 3.7.2 (Ubuntu 24.04) is broken while 3.8.5 (Ubuntu 26.04) works
+ if $(bsdtar -tf "$DL/$PYTHON_PKG" Python_Framework.pkg/Payload > /dev/null); then
+     bsdtar -xOf "$DL/$PYTHON_PKG" Python_Framework.pkg/Payload | zcat | \
+-        cpio -i -D "$PACKAGE/Frameworks/Python.framework"
++        (cd "$PACKAGE/Frameworks/Python.framework" && cpio -i)
+ else
+     7z x -so "$DL/$PYTHON_PKG" Python_Framework.pkg/Payload | zcat | \
+-        cpio -i -D "$PACKAGE/Frameworks/Python.framework"
++        (cd "$PACKAGE/Frameworks/Python.framework" && cpio -i)
+ fi
+ 
+ cd "$PACKAGE/Frameworks/Python.framework/Versions/Current"
+@@ -151,7 +151,8 @@ rm -f _test* _tkinter*
+ 
+ echo "Copying certificates..."
+ 
+-certs="$(python3 -c 'import certifi; print(certifi.where())')"
++certs="$DL/certifi-cacert-2026.07.22.pem"
++[ -r "$certs" ]
+ cp "$certs" "$PACKAGE/Frameworks/Python.framework/Versions/Current/etc/openssl/cert.pem"
+ 
+ echo "Packaging installer..."
+diff --git a/src/main.py b/src/main.py
+index 88dd2ab..47aad7c 100644
+--- a/src/main.py
++++ b/src/main.py
+@@ -4,11 +4,16 @@ import os, os.path, shlex, subprocess, sys, time, termios, json, getpass, report
+ from dataclasses import dataclass
+ 
+ import system, osenum, stub, diskutil, osinstall, asahi_firmware, m1n1, bugs
++import omarchy_firmware
++import omarchy_runtime
+ from util import *
+ 
+ PART_ALIGN = psize("1MiB")
+ 
+ STUB_SIZE = align_down(psize("2.5GB"), PART_ALIGN)
++# A stub on macOS 26 firmware holds its decrypted recoveryOS and two sets of
++# personalized boot objects, which do not fit in 2.5GB.
++STUB_SIZE_MACOS26 = align_down(psize("6GB"), PART_ALIGN)
+ 
+ # Minimum free space to leave when resizing, to allow for OS upgrades
+ MIN_FREE_OS = psize("38GB")
+@@ -49,9 +54,30 @@ CHIP_MIN_VER = {
+     0x6030: "14.8.3",   # T6030, M3 Pro
+     0x6031: "14.8.3",   # T6031, M3 Max (16-core)
+     0x6034: "14.8.3",   # T6034, M3 Max (14-core)
++    0x6040: "26.6",     # T6040, M4 Pro
++    0x6041: "26.6",     # T6041, M4 Max
++    0x6050: "27.2",     # T6050, M5 Pro
++    0x8132: "26.6",     # T8132, M4
++    0x8142: "26.5.1",   # T8142, M5
++    0x8140: "26.6",     # T8140, A18 Pro
+ }
+ 
+ DEVICES = {
++    "j700ap":   Device("26.6", False),  # MacBook Neo (A18 Pro, 2026)
++    "j604ap":   Device("26.6.2", False),  # MacBook Pro (14-inch, M4, 2024)
++    "j623ap":   Device("26.6.2", False),  # iMac (24-inch, M4, two ports, 2024)
++    "j624ap":   Device("26.6.2", False),  # iMac (24-inch, M4, four ports, 2024)
++    "j713ap":   Device("26.6.2", False),  # MacBook Air (13-inch, M4, 2025)
++    "j715ap":   Device("26.6.2", False),  # MacBook Air (15-inch, M4, 2025)
++    "j773gap":  Device("26.6.2", False),  # Mac mini (M4, 2024)
++    "j614sap":  Device("26.6.2", False),  # MacBook Pro (14-inch, M4 Pro, 2024)
++    "j614cap":  Device("26.6.2", False),  # MacBook Pro (14-inch, M4 Max, 2024)
++    "j616sap":  Device("26.6.2", False),  # MacBook Pro (16-inch, M4 Pro, 2024)
++    "j616cap":  Device("26.6.2", False),  # MacBook Pro (16-inch, M4 Max, 2024)
++    "j773sap":  Device("26.6.2", False),  # Mac mini (M4 Pro, 2024)
++    "j575cap":  Device("26.6.2", False),  # Mac Studio (M4 Max, 2025)
++    "j714sap":  Device("27.2", False),  # MacBook Pro (14-inch, M5 Pro, 2026)
++    "j815ap":   Device("26.5.1", False),  # MacBook Air (15-inch, M5, 2026)
+     "j274ap":   Device("11.0", False),  # Mac mini (M1, 2020)
+     "j293ap":   Device("11.0", False),  # MacBook Pro (13-inch, M1, 2020)
+     "j313ap":   Device("11.0", False),  # MacBook Air (M1, 2020)
+@@ -95,6 +121,46 @@ if os.environ.get("ALLOW_VM", None):
+     DEVICES["vma2macosap"] = Device("12.0", False)
+ 
+ IPSW_VERSIONS = [
++    IPSW("26.6",
++         "26.0",
++         "mBoot-18000.161.9",
++         "25.7.72.0.0,0",
++         False,
++         ["j700ap"],
++         "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-65618/10445B26-DE2C-43EC-9149-0A831602E74B/UniversalMac_26.6_25G72_Restore.ipsw"),
++    # The J815 (M5 Air) on 26.5.1 system firmware, which cannot boot a newer stub.
++    # Listed before 26.6.2, so a J815 whose firmware allows 26.6.2 takes that.
++    IPSW("26.5.1",
++         "26.0",
++         "mBoot-18000.120.36",
++         "25.6.80.0.0,0",
++         False,
++         ["j815ap"],
++         "https://updates.cdn-apple.com/2026SpringFCS/fullrestores/122-88870/E47EBB85-45F2-4E3C-B9E7-6FF7868C2FBA/UniversalMac_26.5.1_25F80_Restore.ipsw"),
++    # Optional for the M3 Airs and Neo: it is chosen only when
++    # the payload's supported_fw names no other version they can use.
++    # The M4 family installs only this one (each board's own minimum).
++    IPSW("26.6.2",
++         "26.0",
++         "mBoot-18000.161.10",
++         "25.7.83.0.0,0",
++         False,
++         ["j613ap", "j615ap", "j700ap",
++          "j604ap", "j623ap", "j624ap", "j713ap", "j715ap", "j773gap",
++          "j614sap", "j614cap", "j616sap", "j616cap", "j773sap", "j575cap",
++          "j815ap"],
++         "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw"),
++    # The J714s (MacBook Pro 14-inch, M5 Pro, T6050) installs on macOS 27.2 (26B123).
++    # Source: aurora-silicon/aurora-installer asahi_firmware/restore-images.json (03d8c976be17)
++    # and macOS/scripts/restore-image-firmware.json (12fa96a48b21): build 26B123, 25,595,669,503
++    # bytes, BuildManifest.plist sha256 0fbfae04175cde81ef36d273aa280d39ffe5a54eacba8494b45a59daca462510.
++    IPSW("27.2",
++         "27.2",
++         "mBoot-20457.41.3",
++         "26.2.123.0.0,0",
++         False,
++         ["j714sap"],
++         "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw"),
+     IPSW("12.3.1",
+          "12.1",
+          "iBoot-7459.101.3",
+@@ -128,7 +194,10 @@ IPSW_VERSIONS = [
+ class InstallerMain:
+     def __init__(self, version):
+         self.version = version
++        self.engine_runtime = omarchy_runtime.EngineRuntime.from_environment()
+         self.data = json.load(open("installer_data.json"))
++        if self.engine_runtime:
++            self.data = self.engine_runtime.metadata(self.data)
+         self.credentials_validated = False
+         self.expert = False
+         self.ipsw = None
+@@ -585,20 +654,11 @@ class InstallerMain:
+         self.step2(report=True)
+ 
+     def choose_ipsw(self, supported_fw=None):
+-        sys_iboot = split_ver(self.sysinfo.sys_firmware)
+-        sys_macos = split_ver(self.sysinfo.macos_ver)
+-        sys_sfr = split_ver(self.sysinfo.sfr_full_ver)
+-        chip_min = split_ver(CHIP_MIN_VER.get(self.sysinfo.chip_id, "0"))
+-        device_min = split_ver(self.device.min_ver)
+-        minver = [ipsw for ipsw in IPSW_VERSIONS
+-                 if split_ver(ipsw.version) >= max(chip_min, device_min)
+-                 and (supported_fw is None or ipsw.version in supported_fw)
+-                 and (ipsw.devices is None or self.sysinfo.device_class in ipsw.devices)]
+-        avail = [ipsw for ipsw in minver
+-                 if split_ver(ipsw.min_iboot) <= sys_iboot
+-                 and split_ver(ipsw.min_macos) <= sys_macos
+-                 and split_ver(ipsw.min_sfr) <= sys_sfr
+-                 and (not ipsw.expert_only or self.expert)]
++        minver, avail = omarchy_firmware.available_ipsws(
++            IPSW_VERSIONS, CHIP_MIN_VER, self.sysinfo, self.device,
++            supported_fw, self.expert, split_ver)
++        if self.engine_runtime:
++            omarchy_firmware.require_available(minver, avail, split_ver)
+ 
+         minver.sort(key=lambda ipsw: split_ver(ipsw.version))
+ 
+@@ -812,18 +872,15 @@ class InstallerMain:
+         else:
+             target = resizable[0]
+ 
+-        limits = self.dutil.get_resize_limits(target.name)
+-
+-        total = target.container["CapacityCeiling"]
+-        free = target.container["CapacityFree"]
+-        min_free = self.get_min_free_space(target)
+-        # Minimum size, ignoring APFS snapshots & co, but with a conservative buffer
+-        min_size_raw = align_up(total - free + min_free, PART_ALIGN)
+-        # Minimum size reported by diskutil, considering APFS snapshots & co but with a less conservative buffer
+-        min_size_safe = limits["MinimumSizePreferred"]
+-        min_size = max(min_size_raw, min_size_safe)
+-        overhead = min_size - min_size_raw
+-        avail = total - min_size
++        bounds = self.get_resize_bounds(target)
++        total = bounds["total_bytes"]
++        free = bounds["free_bytes"]
++        min_free = bounds["reserved_free_bytes"]
++        min_size_raw = bounds["calculated_minimum_bytes"]
++        min_size_safe = bounds["diskutil_minimum_bytes"]
++        min_size = bounds["minimum_size_bytes"]
++        overhead = bounds["overhead_bytes"]
++        avail = bounds["available_bytes"]
+ 
+         min_perc = 100 * min_size / total
+ 
+@@ -922,6 +979,25 @@ class InstallerMain:
+ 
+         return True
+ 
++    def get_resize_bounds(self, target):
++        limits = self.dutil.get_resize_limits(target.name)
++        total = target.container["CapacityCeiling"]
++        free = target.container["CapacityFree"]
++        min_free = self.get_min_free_space(target)
++        min_size_raw = align_up(total - free + min_free, PART_ALIGN)
++        min_size_safe = limits["MinimumSizePreferred"]
++        min_size = max(min_size_raw, min_size_safe)
++        return {
++            "total_bytes": total,
++            "free_bytes": free,
++            "reserved_free_bytes": min_free,
++            "calculated_minimum_bytes": min_size_raw,
++            "diskutil_minimum_bytes": min_size_safe,
++            "minimum_size_bytes": min_size,
++            "overhead_bytes": min_size - min_size_raw,
++            "available_bytes": total - min_size,
++        }
++
+     def action_select_disk(self):
+         choices = {"1": "Internal storage"}
+ 
+@@ -939,21 +1015,22 @@ class InstallerMain:
+         return True
+ 
+     def main(self):
+-        print()
+-        p_message(f"Welcome to the {DISTRO} installer!")
+-        print()
+-        p_message("This installer will guide you through the process of setting up")
+-        p_message(f"{DISTRO} on your Mac.")
+-        print()
+-        p_message("Please make sure you are familiar with our documentation at:")
+-        p_plain( f"  {col(BLUE, BRIGHT)}{DISTRO_DOCS}{col()}")
+-        print()
+-        p_question("Press enter to continue.")
+-        self.input()
+-        print()
++        if not self.engine_runtime:
++            print()
++            p_message(f"Welcome to the {DISTRO} installer!")
++            print()
++            p_message("This installer will guide you through the process of setting up")
++            p_message(f"{DISTRO} on your Mac.")
++            print()
++            p_message("Please make sure you are familiar with our documentation at:")
++            p_plain( f"  {col(BLUE, BRIGHT)}{DISTRO_DOCS}{col()}")
++            print()
++            p_question("Press enter to continue.")
++            self.input()
++            print()
+ 
+         self.expert = False
+-        if os.environ.get("EXPERT", None):
++        if os.environ.get("EXPERT", None) and not self.engine_runtime:
+             p_message("By default, this installer will hide certain advanced options that")
+             p_message("are only useful for Asahi Linux developers. You can enable expert mode")
+             p_message("to show them. Do not enable this unless you know what you are doing.")
+@@ -970,7 +1047,19 @@ class InstallerMain:
+ 
+         self.chip_min_ver = CHIP_MIN_VER.get(self.sysinfo.chip_id, None)
+         self.device = DEVICES.get(self.sysinfo.device_class, None)
+-        if not self.chip_min_ver or not self.device or (self.device.expert_only and not self.expert):
++        supported = bool(
++            self.chip_min_ver
++            and self.device
++            and (not self.device.expert_only or self.expert)
++        )
++        if self.engine_runtime:
++            self.engine_runtime.inspect(
++                self.sysinfo.device_class,
++                supported,
++            )
++            if not supported:
++                return
++        if not supported:
+             p_error("This device is not supported yet!")
+             p_error("Please check out the Asahi Linux Blog for updates on device support:")
+             print()
+@@ -1126,6 +1215,19 @@ class InstallerMain:
+ 
+         if self.cur_os is None and self.sysinfo.boot_mode != "macOS":
+             self.cur_os = default_os
++        if self.engine_runtime:
++            self.engine_runtime.run_layout(
++                installer=self,
++                free_parts=parts_free if is_gpt else [],
++                resizable_parts=parts_resizable if is_gpt else [],
++                stub_size=omarchy_firmware.stub_size(
++                    IPSW_VERSIONS, CHIP_MIN_VER, self.sysinfo, self.device,
++                    self.data, split_ver,
++                    default_size=STUB_SIZE,
++                    macos26_size=STUB_SIZE_MACOS26),
++                part_align=PART_ALIGN,
++            )
++            return False
+         self.check_cur_os()
+ 
+         actions = {}
+@@ -1226,7 +1328,11 @@ if __name__ == "__main__":
+         logging.exception("Process execution failed")
+         p_warning("If you need to file a bug report, please attach the log file:")
+         p_warning(f"  {os.getcwd()}/installer.log")
++        if os.environ.get("OMARCHY_ENGINE_MODE"):
++            raise
+     except Exception:
+         logging.exception("Exception caught")
+         p_warning("If you need to file a bug report, please attach the log file:")
+         p_warning(f"  {os.getcwd()}/installer.log")
++        if os.environ.get("OMARCHY_ENGINE_MODE"):
++            raise
+diff --git a/src/osenum.py b/src/osenum.py
+index d99a1e1..76f9a94 100644
+--- a/src/osenum.py
++++ b/src/osenum.py
+@@ -226,6 +226,11 @@ class OSEnum:
+             except FileNotFoundError:
+                 logging.info(f"    Not Found")
+                 continue
++            except PermissionError:
++                # A stub created under a private umask is readable only by
++                # root; an unprivileged enumeration still has to list it.
++                logging.warning(f"    Not readable, version unknown")
++                break
+         try:
+             osi.sys_vol_bootable = fsctl_is_bootable(mounts["System"])
+         except Exception as e:
+diff --git a/src/osinstall.py b/src/osinstall.py
+--- a/src/osinstall.py
++++ b/src/osinstall.py
+@@ -127,6 +127,13 @@
+                 fd.write(data)
+             ucache.flush_progress()
+ 
++    def install_raw_image(self, image, info):
++        zinfo = self.pkg.getinfo(image)
++        if zinfo.file_size % (4 * 1024) != 0:
++            raise Exception("The size of the rootfs image file must be a multiple of 4KiB.")
++        with self.pkg.open(image) as source, open(f"/dev/r{info.name}", "r+b") as target:
++            self.fdcopy(source, target, zinfo.file_size)
++
+     def install(self, stub_ins):
+         p_progress("Installing OS...")
+         logging.info("OSInstaller.install()")
+@@ -146,12 +153,7 @@
+             if image:
+                 p_plain(f"  Extracting {image} into {info.name} partition...")
+                 logging.info(f"Extract: {image}")
+-                zinfo = self.pkg.getinfo(image)
+-                if zinfo.file_size % (4 * 1024) != 0:
+-                    raise Exception("The size of the rootfs image file must be a multiple of 4KiB.")
+-                with self.pkg.open(image) as sfd, \
+-                    open(f"/dev/r{info.name}", "r+b") as dfd:
+-                    self.fdcopy(sfd, dfd, zinfo.file_size)
++                self.install_raw_image(image, info)
+                 self.flush_progress()
+             source = part.get("source", None)
+             if source:

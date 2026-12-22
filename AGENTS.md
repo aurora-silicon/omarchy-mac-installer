@@ -57,6 +57,7 @@ decide, never a board name in the app's screens.
 
 The app lives in `macOS/`. Its source is shared with Aurora Installer; `AURORA_FLAVOUR` picks the front end and defaults to `omarchy` here (`macOS/docs/making-a-flavour.md`).
 
+- The rest of the root (`image-builder/`, `scripts/`, `Engine/`, `Recovery/`, `Release/`, `Packaging/`) is the switched-off image pipeline ([docs/image-pipeline.md](docs/image-pipeline.md)). Don't edit it to change the app.
 - Use two-space shell indentation, Bash 5 conditionals (`[[ ]]` and `(( ))`) and `#!/bin/bash` shebangs.
 - Keep Markdown lines unwrapped except at structural boundaries.
 - Run `bash macOS/test/all` for portable source and packaging-fixture checks. It must remain unprivileged and must never invoke live disk, helper registration, signing, publication or deployment operations.

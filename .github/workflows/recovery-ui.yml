@@ -19,7 +19,7 @@ jobs:
     env:
       XCODEBUILDMCP_SENTRY_DISABLED: 'true'
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Install pinned native build driver
         run: |
           set -euo pipefail
@@ -87,7 +87,7 @@ jobs:
           if [[ -d "$RUNNER_TEMP/recovery-preview/Aurora Installer.app" ]]; then
             tar -czf "$RUNNER_TEMP/evidence/recovery-preview.tar.gz" -C "$RUNNER_TEMP/recovery-preview" 'Aurora Installer.app'
           fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
           name: recovery-ui-evidence
@@ -105,7 +105,7 @@ jobs:
               assert executable.isfile() and executable.mode & 0o111 == 0o111
               assert archive.getmember('omarchy-recovery-app.json').isfile()
           PY
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: success()
         with:
           name: native-recovery-template

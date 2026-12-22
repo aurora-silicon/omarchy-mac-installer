@@ -1,0 +1,2024 @@
+#!/bin/bash
+
+# Builds an Apple Silicon image payload from a signed candidate set: the
+# Omarchy runtime, its Apple add-on and boot packages, the Aurora stack (the
+# kernel with every Mac's device tree, m1n1-aurora's Stage 2 and Stage 1 (on edge aura's Stage 2 and m1n1-aurora's Stage 1), the Aurora
+# U-Boot and the Aurora support packages) exactly as the set signed them, the rest from the package
+# databases the inputs record pins, set up by the runtime's own system setup
+# inside an isolated chroot, with a sealed @factory snapshot, first boot armed
+# and owner provisioning deferred. The layout is the full payload the installer
+# engine and Mac app take: EFI/Boot/Root, a btrfs root with @, @home, @log, @pkg
+# and @factory, the fixed UUIDs and ESP volume id, the same zip members (plus
+# empty esp/omarchy/ and /boot/omarchy/) and the same declared installer_data
+# sizes. The image is inspected before it is packaged: a missing or mismatched
+# boot component stops the build.
+#
+# On the host it verifies and freezes the candidate set, verifies the Arch
+# Linux ARM root filesystem and every pinned database, imports the root
+# filesystem and runs itself inside it as a privileged container, which writes
+# to OUT the zip, installer_data.json, INSPECTION, PROVENANCE and IMAGE.
+
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+
+# The payload contract (the engine's bundled installer_data.json; test/test_engine_contract.py
+# holds it to Engine/installer_data.json and the engine's package admission).
+ROOT_UUID=4f4d5801-524f-4f54-8000-000000000001
+BOOT_UUID=4f4d5801-424f-4f54-8000-000000000001
+ESP_VOLUME_ID=0x4f4d5801
+ESP_UUID=4F4D-5801
+ESP_SIZE=524288000
+BOOT_SIZE=2147483648
+ROOT_SIZE=34359738368
+# Every Mac's OS firmware: the engine's per-device table picks each Mac's
+# (13.5 for M1 and M2, 14.8.3 for M3, 26.6.2 for the MacBook Neo and the M4
+# family, 26.5.1 for an M5 MacBook Air J815 whose system firmware is still 26.5.1).
+SUPPORTED_FW=(13.5 14.8.3 26.5.1 26.6.2)
+ICON_SHA256=cf26ed5d2831db99c00d62ca046040e01a18e08e63363d629340d04ac6ec8c23
+KERNEL=linux-aurora
+# The hardware this image is for. It is written to the image-target manifest
+# and is the only machine identity the build chroot sees. Upstream's name is now
+# aarch64-apple (omacom/omarchy e1b0e5e9b), which still reads apple-silicon from
+# a manifest; an older runtime (5397950a2, in released images and packages)
+# refuses aarch64-apple in omarchy-hw-platform and install/helpers/image-target.sh,
+# so the manifest keeps apple-silicon until no supported runtime needs it.
+PLATFORM=apple-silicon
+PLATFORM_COMPATIBLE=apple,arm-platform
+
+OMARCHY_REPOSITORY_KEY=40DFB630FF42BCFFB047046CF0134EE680CAC571
+CANDIDATE_KEY=E11E851AF82E02AEF54C8794599A6024E3D35379
+
+# The first transaction: a bootable base and the settings package, so its
+# pacman platform guard is resident before any platform package arrives.
+BOOTSTRAP=(base sudo btrfs-progs dosfstools e2fsprogs archlinuxarm-keyring
+  networkmanager iwd curl gnupg jq gum)
+# The Apple boot chain beside the set's packages. The Mac boots Limine only:
+# GRUB is not installed, and /etc/default/grub, which the finalizer writes, is
+# just the file the Limine command line is derived from.
+PLATFORM_PACKAGES=(mkinitcpio limine limine-snapper-sync aurora-scripts aurora-fwextract)
+# The speaker stack's model profiles and DSP chain. Without alsa-ucm-conf-asahi
+# the default sink is stereo-fallback, not the model's convolver; the runtime's
+# audio leaf, deferred to first boot, may find no network to fetch them.
+APPLE_AUDIO=(alsa-ucm-conf-asahi asahi-audio)
+TOOLCHAIN=(pacman arch-install-scripts btrfs-progs e2fsprogs dosfstools libarchive util-linux systemd jq python gnupg)
+
+usage() {
+  cat <<'USAGE'
+Usage: bin/build-mac-image --inputs FILE [--candidates DIR] [--cache DIR] [--lab-access DIR] [--recovery-app DIR] [--dry-run] OUT
+
+Builds the Apple Silicon image for the candidate set in DIR from the inputs
+record FILE (bin/mac-image-inputs resolve) into the empty or missing directory
+OUT, in a privileged linux/arm64 Arch Linux ARM container. A channel record
+(mac-image-inputs resolve --channel-set) takes no --candidates: the set is
+what the pinned Omarchy channel database names, each archive verified against
+it and the Omarchy package key (builder/channel_set.py), and the image is a
+public one (the release profile, no test image pin). --cache holds the
+verified root filesystem, databases and package archives between runs, so a
+later build from the same record installs the same bytes. --dry-run checks the
+inputs and the candidate set and prints what would be built.
+
+--recovery-app DIR supplies the native Recovery build directory pinned when
+resolving the inputs. The signed app and its inventory are copied unchanged
+into the ESP payload; the image declares the native Recovery installer flow.
+
+--lab-access DIR builds a lab test image (edge lane only): DIR holds the lab
+controller's public keys (authorized_keys), optionally the lab user (user,
+default maralc) and Thunderbolt addresses per model (thunderbolt), and the image
+grants that user key-only SSH, passwordless sudo and polkit
+(builder/lab_access.py). It never carries a secret: enrollment credentials go
+over SSH after the first boot. IMAGE and PROVENANCE record profile=lab, and the
+inspection holds the image to exactly that overlay; any other image refuses it.
+A lab image is built from a candidate set only, never from a channel record.
+
+Needs docker, curl, gpg, python3, bsdtar and sha256sum on the host. As root or
+with passwordless sudo, it hides its loop devices from desktop automounters
+while it runs (a transient udev rule); otherwise it refuses to run beside one.
+USAGE
+}
+
+fail() {
+  echo "build-mac-image: $*" >&2
+  exit 1
+}
+
+usage_error() {
+  echo "build-mac-image: $*" >&2
+  usage >&2
+  exit 64
+}
+
+sha256_of() {
+  sha256sum "$1" | cut -d' ' -f1
+}
+
+# ── host ───────────────────────────────────────────────────────────────────
+host_work="" host_image="" host_docker="" loop_rule=""
+
+# On an interruption: docker stop reaches the container's own traps, which
+# unmount and detach; its loop devices also clear themselves once it is gone.
+stop_build() {
+  local cid=""
+  [[ -z $host_work || ! -s $host_work/cid ]] || cid=$(<"$host_work/cid")
+  if [[ -n $cid ]]; then
+    docker stop --time 60 "$cid" >/dev/null 2>&1 || true
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+    rm -f "$host_work/cid"
+  fi
+  [[ -z $host_docker ]] || kill "$host_docker" 2>/dev/null || true
+  host_docker=""
+}
+
+# A desktop automounter (udiskie, gvfs) mounts the filesystems the build puts
+# on loop devices, and asks for a password to do it. While the build runs, a
+# transient udev rule hides every loop device from udisks. It needs root, or
+# passwordless sudo; without either, a running automounter stops the build.
+hide_loop_devices() {
+  local as_root=() automounter
+  # -k: a cached password could expire before the rule is removed.
+  ((EUID == 0)) || as_root=(sudo -k -n)
+  if [[ -d /run/udev ]] && "${as_root[@]}" true 2>/dev/null; then
+    ((EUID == 0)) || as_root=(sudo -n)
+    # devmon and udevil mount without udisks, so no rule hides loop devices from them.
+    for automounter in devmon udevil; do
+      ! pgrep -f "(^|/)$automounter( |\$)" >/dev/null 2>&1 ||
+        fail "$automounter would mount the build's loop devices; stop it first"
+    done
+    loop_rule=/run/udev/rules.d/60-omarchy-image-build-$$.rules
+    printf 'SUBSYSTEM=="block", KERNEL=="loop*", ENV{UDISKS_IGNORE}="1"\n' |
+      "${as_root[@]}" install -D -m 0644 /dev/stdin "$loop_rule" &&
+      "${as_root[@]}" udevadm control --reload || fail "could not hide the build's loop devices from udisks"
+  else
+    for automounter in udiskie gvfs-udisks2-volume-monitor devmon udevil thunar-volman; do
+      ! pgrep -f "(^|/)$automounter( |\$)" >/dev/null 2>&1 ||
+        fail "$automounter would mount the build's loop devices; stop it, or build as root or with passwordless sudo"
+    done
+  fi
+}
+
+show_loop_devices() {
+  local as_root=()
+  [[ -n $loop_rule ]] || return 0
+  ((EUID == 0)) || as_root=(sudo -n)
+  "${as_root[@]}" rm -f "$loop_rule" && "${as_root[@]}" udevadm control --reload ||
+    echo "build-mac-image: could not remove $loop_rule; loop devices stay hidden from udisks until it goes" >&2
+  loop_rule=""
+}
+
+host_cleanup() {
+  stop_build
+  show_loop_devices
+  if [[ -n $host_work ]]; then
+    chmod -R u+w "$host_work" 2>/dev/null || true
+    rm -rf "$host_work"
+  fi
+  [[ -z $host_image ]] || docker image rm -f "$host_image" >/dev/null 2>&1 || true
+}
+
+record_field() {
+  sed -n "s/^$1=//p" "$2"
+}
+
+# The set a record names: a signed candidate set, or a channel set
+# (channel_set=, mac-image-inputs resolve --channel-set).
+record_kind() {
+  if [[ -n $(record_field channel_set "$1") ]]; then echo channel; else echo candidate; fi
+}
+
+# Verifies and freezes the set the channel record INPUTS names into
+# $host_work/candidates, from the pinned omarchy.db (already in $host_work/dbs)
+# and archives fetched now: each must be that database's, signed by the Omarchy
+# package key.
+import_channel_set() {
+  local inputs=$1 key field
+  shift
+  mkdir "$host_work/channel-packages"
+  "$BASH" "$ROOT/bin/mac-image-inputs" packages "$inputs" "$host_work/channel-packages" "$@"
+  local tag
+  tag=$(record_field release_tag "$inputs")
+  python3 "$ROOT/builder/channel_set.py" import --db "$host_work/dbs/omarchy.db" \
+    --db-sha256 "$(record_field omarchy_db_sha256 "$inputs")" --lane "$(record_field omarchy_channel "$inputs")" \
+    ${tag:+--release-tag "$tag"} --packages "$host_work/channel-packages" --output "$host_work/candidates" >"$host_work/import.txt" ||
+    fail "the channel set does not verify against the inputs record"
+  rm -rf "$host_work/channel-packages"
+  for key in set signer manifest_sha256; do
+    field=channel_$key
+    [[ $key != manifest_sha256 ]] || field=channel_manifest_sha256
+    [[ $(sed -n "s/^$key=//p" "$host_work/import.txt") == "$(record_field "$field" "$inputs")" ]] ||
+      fail "the channel set is not the one the inputs record names ($field)"
+  done
+}
+
+host_main() {
+  local inputs="" candidates="" cache="" lab_access="" recovery_app="" out commit status clean=true started=$SECONDS dry_run=false
+  local cache_mounts=() lab_mounts=() recovery_mounts=() kind recovery_digest
+  while (($#)); do
+    case $1 in
+      --inputs|--candidates|--cache|--lab-access|--recovery-app)
+        (($# > 1)) && [[ -n $2 ]] || usage_error "$1 requires a value"
+        case $1 in
+          --inputs) inputs=$2 ;;
+          --candidates) candidates=$2 ;;
+          --cache) cache=$2 ;;
+          --lab-access) lab_access=$2 ;;
+          --recovery-app) recovery_app=$2 ;;
+        esac
+        shift 2
+        ;;
+      --dry-run) dry_run=true; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) usage_error "unknown option: $1" ;;
+      *) break ;;
+    esac
+  done
+  (($# == 1)) || usage_error "expected OUT"
+  out=$1
+  [[ -n $inputs ]] || usage_error "--inputs is required"
+  for tool in docker curl gpg python3 bsdtar sha256sum; do
+    command -v "$tool" >/dev/null 2>&1 || fail "missing command: $tool"
+  done
+  "$BASH" "$ROOT/bin/mac-image-inputs" check "$inputs" >/dev/null
+  # A format 2 record pins asahi-alarm, which this builder no longer reads: the
+  # builder that resolved it (its image's builder_commit) replays it.
+  [[ $(record_field format "$inputs") == 3 ]] ||
+    fail "$inputs is a format 2 inputs record, which pins asahi-alarm: build it with the builder that resolved it (its IMAGE's builder_commit, or mac-image.yml's builder-ref), or resolve a new record"
+  inputs=$(cd -- "$(dirname -- "$inputs")" && pwd)/$(basename -- "$inputs")
+  kind=$(record_kind "$inputs")
+  if [[ $kind == channel ]]; then
+    [[ -z $candidates ]] || usage_error "a channel record takes no --candidates"
+    [[ -z $lab_access ]] || fail "a lab image is built from a candidate set only, not from a channel record"
+  else
+    [[ -n $candidates && -d $candidates ]] || usage_error "--candidates names no directory"
+  fi
+  # The installer finishes every public install with the native Recovery app,
+  # so a channel image without it would install and then fail its handoff.
+  [[ $kind != channel || -n $(record_field recovery_app_manifest_sha256 "$inputs") ]] ||
+    fail "a channel image needs the native Recovery app: resolve and build with --recovery-app"
+  if [[ -n $lab_access ]]; then
+    [[ $(record_field omarchy_channel "$inputs") == edge ]] || fail "a lab image is built for the edge lane only"
+    python3 "$ROOT/builder/lab_access.py" validate "$lab_access" >/dev/null || fail "--lab-access is not lab access"
+    lab_access=$(cd -- "$lab_access" && pwd)
+    lab_mounts=(-v "$lab_access:/lab-access:ro")
+  fi
+
+  host_work=$(mktemp -d)
+  trap host_cleanup EXIT
+  trap 'stop_build; exit 130' INT
+  trap 'stop_build; exit 143' TERM
+  trap 'stop_build; exit 129' HUP
+  recovery_digest=$(record_field recovery_app_manifest_sha256 "$inputs")
+  if [[ -n $recovery_digest ]]; then
+    [[ -n $recovery_app ]] || fail "inputs require --recovery-app"
+    python3 "$ROOT/builder/recovery_app.py" "$recovery_app" --sha256 "$recovery_digest" \
+      --output "$host_work/recovery-app" >/dev/null || fail "Recovery app does not match the inputs"
+    recovery_mounts=(-v "$host_work/recovery-app:/recovery-app:ro")
+  else
+    [[ -z $recovery_app ]] || fail "--recovery-app is not pinned in the inputs"
+  fi
+  if [[ $kind == channel ]]; then
+    # The pinned database first, then the archives it names, verified and
+    # frozen before any container.
+    mkdir "$host_work/dbs"
+    "$BASH" "$ROOT/bin/mac-image-inputs" dbs "$inputs" "$host_work/dbs" ${cache:+--cache "$cache"}
+    import_channel_set "$inputs" ${cache:+--cache "$cache"}
+  else
+    # The set is verified and frozen before any network access or container.
+    python3 "$ROOT/builder/candidate_set.py" import --input "$candidates" --output "$host_work/candidates" \
+      --receipt-sha256 "$(record_field candidate_receipt_sha256 "$inputs")" \
+      --manifest-sha256 "$(record_field candidate_manifest_sha256 "$inputs")" \
+      --source-commit "$(record_field candidate_source_commit "$inputs")" >"$host_work/import.txt" ||
+      fail "the candidate set does not verify against the inputs record"
+    [[ $(sed -n 's/^signer=//p' "$host_work/import.txt") == "$(record_field candidate_signer "$inputs")" ]] ||
+      fail "the candidate set is signed by another key than the inputs record names"
+    [[ $(sed -n 's/^set=//p' "$host_work/import.txt") == "$(record_field candidate_set "$inputs")" ]] ||
+      fail "the candidate set is not the one the inputs record names"
+  fi
+  if $dry_run; then
+    echo "Would build the Apple Silicon image of $(sed -n 's/^set=//p' "$host_work/import.txt") from $inputs into $out"
+    [[ -z $lab_access ]] || { echo "as a lab test image:"; python3 "$ROOT/builder/lab_access.py" validate "$lab_access"; }
+    cat "$host_work/import.txt"
+    return 0
+  fi
+  mkdir -p "$out"
+  [[ -z $(ls -A "$out") ]] || fail "$out is not empty"
+  out=$(cd -- "$out" && pwd)
+
+  commit=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null) || commit=${GITHUB_SHA:-}
+  [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "cannot tell which commit is building"
+  # A tree git cannot read is not known to be clean.
+  status=$(git -C "$ROOT" status --porcelain -- . 2>/dev/null) || clean=false
+  [[ -z $status ]] || clean=false
+
+  local rootfs_args=("$inputs" "$host_work/rootfs.tar.gz") db_args=("$inputs" "$host_work/dbs")
+  if [[ -n $cache ]]; then
+    mkdir -p "$cache/pkg"
+    cache=$(cd -- "$cache" && pwd)
+    rootfs_args+=(--cache "$cache")
+    db_args+=(--cache "$cache")
+    cache_mounts=(-v "$cache/pkg:/cache")
+  else
+    cache_mounts=(-v /cache)
+  fi
+  "$BASH" "$ROOT/bin/mac-image-inputs" rootfs "${rootfs_args[@]}"
+  if [[ $kind != channel ]]; then
+    mkdir "$host_work/dbs"
+    "$BASH" "$ROOT/bin/mac-image-inputs" dbs "${db_args[@]}"
+  fi
+  host_image=omarchy-mac-image-alarm:$(sha256_of "$host_work/rootfs.tar.gz" | cut -c1-16)-$$
+  docker import --platform linux/arm64 "$host_work/rootfs.tar.gz" "$host_image" >/dev/null ||
+    fail "could not import the root filesystem"
+  rm -f "$host_work/rootfs.tar.gz"
+
+  hide_loop_devices
+  # /work is an anonymous volume: loop devices need a real filesystem under
+  # them, and --rm removes it with the container. In the background, so an
+  # interruption reaches the traps above at once.
+  docker run --rm --cidfile "$host_work/cid" --privileged --platform linux/arm64 \
+    -v "$ROOT:/src:ro" -v "$inputs:/inputs:ro" -v "$host_work/candidates:/candidates:ro" \
+    -v "$host_work/dbs:/dbs:ro" -v "$out:/out" -v /work "${cache_mounts[@]}" "${lab_mounts[@]}" "${recovery_mounts[@]}" \
+    -e MAC_IMAGE_BUILDER_COMMIT="$commit" \
+    -e MAC_IMAGE_BUILDER_CLEAN="$clean" \
+    -e MAC_IMAGE_BUILDER_IMAGE="$(docker image inspect --format '{{.Id}}' "$host_image")" \
+    -e MAC_IMAGE_WORKFLOW_RUN="${GITHUB_RUN_ID:-local}" \
+    "$host_image" /bin/bash /src/bin/build-mac-image --in-container &
+  host_docker=$!
+  wait "$host_docker" || fail "the build failed (logs in $out/logs)"
+  host_docker=""
+  rm -f "$host_work/cid"
+  echo "Built the Apple Silicon image in $((SECONDS - started))s:"
+  ls -l "$out"
+}
+
+# ── container ──────────────────────────────────────────────────────────────
+work=/work
+target=$work/target
+logs=$work/logs
+repos=$work/repos
+candidates=/candidates
+body=""
+api_mounts=()
+apple_names=()
+lane=""
+test_image_pin=""
+profile=release
+lab_access_dir=/lab-access
+lab_access_sha256=""
+package_set_digest=""
+built=""
+declare -a unavailable=()
+
+field() {
+  sed -n "s/^$1=//p" /inputs
+}
+
+# candidate or channel: the kind of set the inputs record names.
+set_kind() {
+  if [[ -n $(field channel_set) ]]; then echo channel; else echo candidate; fi
+}
+
+set_name() {
+  if [[ $(set_kind) == channel ]]; then field channel_set; else field candidate_set; fi
+}
+
+# Kills every process whose root lies in DIR, like the gpg-agent a chroot leaves.
+kill_rooted_in() {
+  local process process_root
+  for process in /proc/[0-9]*; do
+    process_root=$(readlink "$process/root" 2>/dev/null) || continue
+    [[ $process_root == "$1" || $process_root == "$1"/* ]] && kill -KILL "${process##*/}" 2>/dev/null
+  done
+  return 0
+}
+
+# Finds what the build left rather than trusting a list a killed step kept:
+# every mount under the work directory, deepest first, then every loop device
+# backed by a file there. Loop devices belong to the kernel, not the container.
+# No locals: bash runs an EXIT trap reached through a signal trap's exit outside
+# any function context.
+cleanup() {
+  set +e
+  kill_rooted_in "$work"
+  findmnt -rn -o TARGET | awk -v work="$work/" 'index($0, work) == 1' | sort -r | while read -r point; do
+    umount "$point" 2>/dev/null || umount -l "$point"
+  done
+  losetup -n -O NAME,BACK-FILE --list 2>/dev/null | while read -r name file; do
+    [[ $file != "$work"/* ]] || losetup -d "$name"
+  done
+  set -e
+}
+
+# Mounts image FILE at DIR through a loop device the kernel detaches by itself
+# once nothing holds it (mount -o loop sets autoclear), so even a killed build
+# leaves none behind; sets attached to that device.
+mount_image() {
+  local options=loop${3:+,$3}
+  mount -o "$options" "$1" "$2" || fail "could not mount $1"
+  attached=$(findmnt -n -o SOURCE "$2")
+  attached=${attached%%\[*}
+}
+
+# losetup --find creates missing loop nodes on the kernel's devtmpfs, which a
+# container's /dev never shows. Provide them up front.
+make_loop_nodes() {
+  local index
+  for index in $(seq 0 31); do
+    [[ -e /dev/loop$index ]] || mknod "/dev/loop$index" b 7 "$index"
+  done
+}
+
+verify_database() {
+  local file=$1 expected=$2
+  [[ -f $file && $(sha256_of "$file") == "$expected" ]] ||
+    fail "${file##*/} is not the database the inputs pin"
+}
+
+# The pinned repositories behind the candidate set, in the order transactions
+# search them, [omarchy] first as the channel templates name them. Both kinds
+# of set take their runtime's template order instead (read_repository_order).
+repository_order=(omarchy core extra alarm aur)
+
+# Every repository a transaction reads, in repository_order behind the
+# candidate set: name, pinned sha256 (none for the set) and remote server.
+repositories() {
+  local repository
+  printf 'omarchy-candidates - -\n'
+  for repository in "${repository_order[@]}"; do
+    case $repository in
+      omarchy) printf 'omarchy %s %s\n' "$(field omarchy_db_sha256)" "$(field omarchy_server)" ;;
+      *) printf '%s %s %s\n' "$repository" "$(field "alarm_${repository}_db_sha256")" "$(field alarm_server)" ;;
+    esac
+  done
+}
+
+# Whether the set's omarchy-mac already moves Macs off [asahi-alarm] (0.2.8+):
+# if so, the channel carries the imported Apple packages and drops [asahi-alarm]
+# on boot, so a runtime template that still names [asahi-alarm] (e.g. 4.6.0-rc2)
+# builds without asahi-alarm and installs /etc/pacman.conf with [asahi-alarm]
+# stripped. Pre-import sets (4.5) lack this helper and stay refused.
+set_drops_asahi_alarm() {
+  local archive
+  archive=$(jq -r '.packages[] | select((.role // .name) == "omarchy-mac") | .filename' \
+    "$candidates/import.json" 2>/dev/null | head -n 1)
+  [[ -n $archive && -f $candidates/$archive ]] || return 1
+  [[ $(bsdtar --no-recursion -tvf "$candidates/$archive" usr/bin/omarchy-mac-drop-asahi-alarm 2>/dev/null) == -[r-][w-]x* ]]
+}
+
+# A channel image searches the repositories in the order its runtime's Apple
+# template for the channel names them (default/pacman/aarch64-apple/
+# pacman-<channel>.conf, [omarchy] first on aarch64), read from the archive
+# that fills the omarchy-settings role (omarchy-settings-dev on edge, which
+# ships the templates) before anything installs: the template becomes the image's
+# /etc/pacman.conf, so the installed Mac resolves every package from the
+# repository the image took it from, and its first update swaps nothing. The
+# template must name exactly the pinned repositories; its servers are not
+# used, and it may leave out [aur], which carries none of Omarchy's packages.
+# When the set's omarchy-mac carries omarchy-mac-drop-asahi-alarm, a retired
+# [asahi-alarm] stanza in the template is stripped here and in
+# write_installed_config.
+# A candidate set takes its order from its runtime's template too, more loosely
+# (candidate_repository_order).
+read_repository_order() {
+  if [[ $(set_kind) != channel ]]; then
+    candidate_repository_order
+    return 0
+  fi
+  local archive template text order=() named pinned without_aur
+  archive=$candidates/$(candidate_archive omarchy-settings)
+  template=usr/share/omarchy/default/pacman/aarch64-apple/pacman-$(field omarchy_channel).conf
+  [[ $(bsdtar -tvf "$archive" "$template" 2>/dev/null) == -* ]] ||
+    fail "the runtime ships no Apple pacman template for the channel ($template)"
+  text=$(bsdtar -xOf "$archive" "$template") || fail "could not read the runtime's ${template##*/}"
+  if set_drops_asahi_alarm; then
+    text=$(python3 "$ROOT/builder/test_image_pin.py" drop-repository asahi-alarm <<<"$text") ||
+      fail "could not strip [asahi-alarm] from the runtime's ${template##*/}"
+  fi
+  mapfile -t order < <(pacman_repositories <(printf '%s\n' "$text"))
+  named=$(printf '%s\n' "${order[@]}" | LC_ALL=C sort | paste -sd' ' -)
+  pinned=$(printf '%s\n' "${repository_order[@]}" | LC_ALL=C sort | paste -sd' ' -)
+  without_aur=$(printf '%s\n' "${repository_order[@]}" | grep -vx aur | LC_ALL=C sort | paste -sd' ' -)
+  [[ $named == "$pinned" || $named == "$without_aur" ]] ||
+    fail "the runtime's ${template##*/} names the repositories ${order[*]}, not the pinned ${repository_order[*]}"
+  repository_order=("${order[@]}")
+}
+
+# A candidate set builds with the order of the template its image installs as
+# /etc/pacman.conf (write_installed_config's lookup, legacy paths included), so
+# the image builds with the preference it boots with, whatever the runtime's
+# age. Pinned repositories the template leaves out keep their pinned place
+# after those it names, and names the record does not pin are ignored, but for
+# [asahi-alarm]: no record pins its database any more, which the installed
+# /etc/pacman.conf would need, so a template naming it is refused before the
+# build unless the set's omarchy-mac already ships omarchy-mac-drop-asahi-alarm.
+# A set whose archives ship no template keeps the pinned order.
+candidate_repository_order() {
+  local channel dir archive text="" repository order=() named=()
+  channel=$(field omarchy_channel)
+  for dir in usr/share/omarchy/default/pacman/aarch64-apple usr/share/omarchy-mac/pacman \
+    usr/share/omarchy/default/pacman/apple-silicon usr/share/omarchy/default/pacman/aarch64; do
+    while read -r archive; do
+      [[ $(bsdtar -tvf "$candidates/$archive" "$dir/pacman-$channel.conf" 2>/dev/null) == -* ]] || continue
+      text=$(bsdtar -xOf "$candidates/$archive" "$dir/pacman-$channel.conf") ||
+        fail "could not read $dir/pacman-$channel.conf from $archive"
+      break 2
+    done < <(jq -r '.packages[].filename' "$candidates/import.json")
+  done
+  [[ -n $text ]] || return 0
+  if set_drops_asahi_alarm; then
+    text=$(python3 "$ROOT/builder/test_image_pin.py" drop-repository asahi-alarm <<<"$text") ||
+      fail "could not strip [asahi-alarm] from $dir/pacman-$channel.conf"
+  fi
+  mapfile -t named < <(pacman_repositories <(printf '%s\n' "$text"))
+  [[ " ${named[*]} " != *" asahi-alarm "* ]] ||
+    fail "the runtime's $dir/pacman-$channel.conf names [asahi-alarm], which no inputs record pins any more"
+  for repository in "${named[@]}"; do
+    [[ " ${repository_order[*]} " == *" $repository "* && " ${order[*]} " != *" $repository "* ]] && order+=("$repository")
+  done
+  for repository in "${repository_order[@]}"; do
+    [[ " ${order[*]} " == *" $repository "* ]] || order+=("$repository")
+  done
+  repository_order=("${order[@]}")
+}
+
+prepare_toolchain() {
+  local repository sha server
+  {
+    printf '[options]\nArchitecture = aarch64\nSigLevel = Required DatabaseOptional\nLocalFileSigLevel = Optional\n'
+    printf 'ParallelDownloads = 5\nCacheDir = /cache/\nDisableSandboxFilesystem\nDisableSandboxSyscalls\n'
+    for repository in core extra alarm aur; do
+      printf '\n[%s]\nServer = %s\n' "$repository" "$(field alarm_server)"
+    done
+  } >/etc/pacman.conf
+  # No database is ever refreshed: the pinned bytes are put in place.
+  mkdir -p /var/lib/pacman/sync
+  for repository in core extra alarm aur; do
+    verify_database "/dbs/$repository.db" "$(field "alarm_${repository}_db_sha256")"
+    cp "/dbs/$repository.db" "/var/lib/pacman/sync/$repository.db"
+  done
+  pacman-key --init >>"$logs/toolchain.log" 2>&1 && pacman-key --populate archlinuxarm >>"$logs/toolchain.log" 2>&1 ||
+    fail "could not set up the build keyring (logs/toolchain.log)"
+  pacman -Su --noconfirm --needed arch-install-scripts btrfs-progs dosfstools e2fsprogs gnupg jq python \
+    >>"$logs/toolchain.log" 2>&1 || fail "could not install the build tools (logs/toolchain.log)"
+
+  # The build keyring alone trusts the candidate test key: pacman checks each
+  # candidate archive's signature again as it installs it. The image never
+  # carries this key, and a channel build never trusts it.
+  trust_key "$ROOT/builder/keys/omarchy-repository.gpg" "$OMARCHY_REPOSITORY_KEY" "the Omarchy repository key"
+  [[ $(set_kind) == channel ]] ||
+    trust_key "$ROOT/builder/candidate-trust/public.asc" "$CANDIDATE_KEY" "the candidate test key"
+}
+
+trust_key() {
+  local file=$1 fingerprint=$2 name=$3
+  [[ $(gpg --batch --show-keys --with-colons "$file" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }') == "$fingerprint" ]] ||
+    fail "${file#"$ROOT"/} is not $name"
+  pacman-key --add "$file" >>"$logs/toolchain.log" 2>&1 && pacman-key --lsign-key "$fingerprint" >>"$logs/toolchain.log" 2>&1 ||
+    fail "could not trust $name (logs/toolchain.log)"
+}
+
+# One directory per repository holding its pinned database, plus the frozen
+# candidate archives and their signatures as [omarchy-candidates]. The fork's
+# [omarchy-aarch64] is an empty repository here, so the runtime's Apple leaf
+# never adds or syncs it during the build.
+prepare_repositories() {
+  local name sha server archive archives=()
+  mkdir -p "$repos/omarchy-candidates" "$repos/omarchy-aarch64"
+  while read -r name sha server; do
+    [[ $name != omarchy-candidates ]] || continue
+    mkdir -p "$repos/$name"
+    verify_database "/dbs/$name.db" "$sha"
+    cp "/dbs/$name.db" "$repos/$name/$name.db"
+  done < <(repositories)
+  while read -r archive; do
+    cp "$candidates/$archive" "$candidates/$archive.sig" "$repos/omarchy-candidates/"
+    archives+=("./$archive")
+  done < <(installed_set '.filename')
+  (cd "$repos/omarchy-candidates" && repo-add -q omarchy-candidates.db.tar.gz "${archives[@]}") \
+    >>"$logs/repositories.log" 2>&1 || fail "could not publish the candidate set (logs/repositories.log)"
+  rm -f "$repos/omarchy-candidates/omarchy-candidates.db"
+  cp "$repos/omarchy-candidates/omarchy-candidates.db.tar.gz" "$repos/omarchy-candidates/omarchy-candidates.db"
+  bsdtar -czf "$repos/omarchy-aarch64/omarchy-aarch64.db" --files-from /dev/null
+}
+
+# The pacman configuration a transaction installs from: the candidate set
+# from the local directory served at SERVE, every other repository from its
+# remote server. Their databases are the pinned ones placed by hand and never
+# refreshed. CACHE is where archives land.
+render_config() {
+  local serve=$1 cache=$2 name sha server
+  printf '[options]\nArchitecture = aarch64\nSigLevel = Required DatabaseOptional\nLocalFileSigLevel = Optional\n'
+  printf 'ParallelDownloads = 5\nCacheDir = %s/\nDisableSandboxFilesystem\nDisableSandboxSyscalls\n' "$cache"
+  while read -r name sha server; do
+    if [[ $server == - ]]; then
+      printf '\n[%s]\nServer = file://%s/%s\n' "$name" "$serve" "$name"
+    else
+      printf '\n[%s]\nServer = %s\n' "$name" "$server"
+    fi
+  done < <(repositories)
+  printf '\n[omarchy-aarch64]\nServer = file://%s/omarchy-aarch64\n' "$serve"
+}
+
+create_images() {
+  local root_loop top=$work/build-top subvolume
+  truncate -s 20G "$work/root-build.img"
+  truncate -s "$BOOT_SIZE" "$work/boot-build.img"
+  truncate -s "$ESP_SIZE" "$work/esp-build.img"
+  make_root_fs "$work/root-build.img"
+  make_boot_fs "$work/boot-build.img"
+  mkfs.vfat -F 32 -n OMARCHYESP -i "${ESP_VOLUME_ID#0x}" "$work/esp-build.img" >/dev/null
+  mkdir -p "$top" "$target"
+  mount_image "$work/root-build.img" "$top"
+  root_loop=$attached
+  for subvolume in @ @home @log @pkg; do
+    btrfs subvolume create "$top/$subvolume" >/dev/null
+  done
+  mount -o subvol=@,compress=zstd "$root_loop" "$target"
+  mkdir -p "$target/home" "$target/var/log" "$target/var/cache/pacman/pkg" "$target/boot"
+  mount -o subvol=@home,compress=zstd "$root_loop" "$target/home"
+  mount -o subvol=@log,compress=zstd "$root_loop" "$target/var/log"
+  mount -o subvol=@pkg,compress=zstd "$root_loop" "$target/var/cache/pacman/pkg"
+  mount_image "$work/boot-build.img" "$target/boot"
+  mkdir -p "$target/boot/efi"
+  mount_image "$work/esp-build.img" "$target/boot/efi"
+  # aurora-scripts' builder marker keeps update-m1n1 on this ESP, which needs m1n1/.
+  # /boot/omarchy holds the encryption transaction state and throwaway key.
+  mkdir -p "$target/boot/efi/m1n1" "$target/boot/efi/omarchy" "$target/boot/omarchy"
+  : >"$target/boot/efi/.builder"
+}
+
+make_root_fs() {
+  mkfs.btrfs -q -f -L OMARCHY_ROOT -U "$ROOT_UUID" "$1"
+}
+
+# No lazy initialisation left for first boot.
+make_boot_fs() {
+  mkfs.ext4 -q -F -L OMARCHY_BOOT -U "$BOOT_UUID" \
+    -E lazy_itable_init=0,lazy_journal_init=0,hash_seed="$BOOT_UUID" "$1"
+}
+
+target_pacman() {
+  pacman --config "$work/build.conf" --root "$target" --dbpath "$target/var/lib/pacman" \
+    --hookdir "$target/etc/pacman.d/hooks" --gpgdir /etc/pacman.d/gnupg --noconfirm "$@"
+}
+
+# The target's sync databases are the pinned ones and the candidate set's,
+# placed by hand: nothing refreshes them, so a moved repository stops the
+# build before one of its scriptlets or hooks can run.
+place_databases() {
+  local name sha server
+  mkdir -m 0755 -p "$target/var/lib/pacman/sync" "$target/var/lib/pacman/local" "$target/etc/pacman.d/hooks"
+  while read -r name sha server; do
+    cp "$repos/$name/$name.db" "$target/var/lib/pacman/sync/$name.db"
+  done < <(repositories)
+  cp "$repos/omarchy-aarch64/omarchy-aarch64.db" "$target/var/lib/pacman/sync/omarchy-aarch64.db"
+  verify_synced_databases
+}
+
+# Every database the image's transactions read is the one the inputs pin, and
+# the candidate database is the one this build published.
+verify_synced_databases() {
+  local name sha server
+  while read -r name sha server; do
+    if [[ $name == omarchy-candidates ]]; then
+      cmp -s "$repos/$name/$name.db" "$target/var/lib/pacman/sync/$name.db" ||
+        fail "the candidate database changed during the build"
+    else
+      verify_database "$target/var/lib/pacman/sync/$name.db" "$sha"
+    fi
+  done < <(repositories)
+}
+
+# Private API filesystems for the target: a tmpfs /dev with only null, zero,
+# random, urandom, tty and this build's loop devices bound in (no host
+# devtmpfs), a tmpfs /run (not the host's), proc/sys/tmp, and a device tree
+# that names the image's platform instead of the build host's. Called from
+# mount_api and again inside isolated_chroot after unshare, so the guest's
+# /proc is the namespaced one.
+prepare_isolated_api() {
+  local root=$1 record=${2:-1} node name file
+  mkdir -m 0755 -p "$root/dev" "$root/run" "$root/sys" "$root/proc" "$root/var/cache/pacman/pkg" \
+    "$root/var/log" "$root/etc/pacman.d"
+  mkdir -m 1777 -p "$root/tmp"
+  _isolated_mount() {
+    local point=$1
+    shift
+    if ! findmnt -n "$point" >/dev/null 2>&1; then
+      mount "$@" "$point" || fail "could not mount ${point#"$root"} for the install"
+      # Not `((record)) && …`: with record=0 that list returns 1, and under
+      # set -e it ended the chroot wrapper silently before chroot ran.
+      if ((record)); then api_mounts=("$point" "${api_mounts[@]}"); fi
+    fi
+  }
+  _isolated_mount "$root/proc" -t proc -o nosuid,noexec,nodev proc
+  _isolated_mount "$root/sys" -t sysfs -o nosuid,noexec,nodev,ro sysfs
+  # The build host's own firmware never reaches the image: every platform
+  # probe in the chroot (the runtime's detector, limine-apple-gate, pacman
+  # hooks, limine-entry-tool) sees the image's target, whatever machine builds
+  # it: a Mac's device tree, and the UEFI U-Boot provides (so Limine builds a
+  # UKI), with no EFI variables to read or write.
+  if ! findmnt -n "$root/sys/firmware" >/dev/null 2>&1; then
+    _isolated_mount "$root/sys/firmware" -t tmpfs -o mode=0755,nosuid,noexec,nodev,size=1m tmpfs
+    mkdir -p "$root/sys/firmware/devicetree/base" "$root/sys/firmware/efi/efivars"
+    printf '%s\0' "$PLATFORM_COMPATIBLE" >"$root/sys/firmware/devicetree/base/compatible"
+    printf 'Omarchy image (%s)\0' "$PLATFORM" >"$root/sys/firmware/devicetree/base/model"
+    mount -o remount,ro,bind "$root/sys/firmware" 2>/dev/null || true
+  fi
+  mask_host_hardware "$root" "$record"
+  _isolated_mount "$root/dev" -t tmpfs -o mode=0755,nosuid tmpfs
+  mkdir -p "$root/dev/pts" "$root/dev/shm"
+  _isolated_mount "$root/dev/pts" -t devpts -o mode=0620,gid=5,nosuid,noexec devpts
+  _isolated_mount "$root/dev/shm" -t tmpfs -o mode=1777,nosuid,nodev tmpfs
+  for node in null zero random urandom tty; do
+    [[ -e /dev/$node ]] || continue
+    [[ -e $root/dev/$node ]] || touch "$root/dev/$node"
+    _isolated_mount "$root/dev/$node" --bind "/dev/$node"
+  done
+  # What a real /dev links: package hooks write through /dev/stdin.
+  [[ -L $root/dev/fd ]] || ln -s /proc/self/fd "$root/dev/fd"
+  [[ -L $root/dev/stdin ]] || ln -s /proc/self/fd/0 "$root/dev/stdin"
+  [[ -L $root/dev/stdout ]] || ln -s /proc/self/fd/1 "$root/dev/stdout"
+  [[ -L $root/dev/stderr ]] || ln -s /proc/self/fd/2 "$root/dev/stderr"
+  while ((${isolated_loops:-1})) && read -r name file; do
+    [[ $file == "$work"/* ]] || continue
+    node=${name##*/}
+    [[ -e $root/dev/$node ]] || touch "$root/dev/$node"
+    _isolated_mount "$root/dev/$node" --bind "$name"
+  done < <(losetup -n -O NAME,BACK-FILE --list 2>/dev/null || true)
+  _isolated_mount "$root/run" -t tmpfs -o mode=0755,nosuid,noexec tmpfs
+  # systemd-tmpfiles never runs here: the installer takes its lock under /run/lock.
+  mkdir -m 0755 -p "$root/run/lock"
+  _isolated_mount "$root/tmp" -t tmpfs -o mode=1777,strictatime,nodev,nosuid tmpfs
+  # udev never runs here either: tools that name the root by UUID find it only
+  # when /dev/disk/by-uuid has it, so the image's root loop device gets that link.
+  local root_device
+  root_device=$(findmnt -n -o SOURCE --target "$root" 2>/dev/null | sed 's/\[.*//')
+  if ((${isolated_loops:-1})) && [[ $root_device =~ ^/dev/loop[0-9]+$ && -n ${ROOT_UUID:-} ]]; then
+    mkdir -p "$root/dev/disk/by-uuid"
+    ln -sfn "$root_device" "$root/dev/disk/by-uuid/$ROOT_UUID"
+  fi
+}
+
+# Hardware setup probes PCI (lspci), USB, input devices and DMI
+# (omarchy-hw-match): the build host's devices must not decide what the image
+# installs. An Apple Silicon Mac has no DMI, and its own devices are found on
+# its first boot.
+mask_host_hardware() {
+  local root=$1 record=${2:-0} point
+  for point in "$root/sys/class/dmi" "$root/sys/devices/virtual/dmi" "$root/sys/bus/pci" "$root/sys/bus/usb" \
+    "$root/sys/class/input" "$root/proc/bus/pci" "$root/proc/bus/input"; do
+    [[ -d $point ]] || continue
+    findmnt -n "$point" >/dev/null 2>&1 && continue
+    mount -t tmpfs -o mode=0755,nosuid,noexec,nodev,size=64k tmpfs "$point" || fail "could not hide ${point#"$root"}"
+    if ((record)); then api_mounts=("$point" "${api_mounts[@]}"); fi
+    if [[ $point == */sys/bus/* ]]; then
+      mkdir -p "$point/devices" "$point/drivers"
+    fi
+    mount -o remount,ro "$point" 2>/dev/null || true
+  done
+}
+
+mount_api() {
+  mkdir -m 0755 -p "$target/var/cache/pacman/pkg" "$target/var/log" "$target/etc/pacman.d"
+  prepare_isolated_api "$target" 1
+}
+
+# Isolated chroot. unshare --mount --pid --fork --mount-proc gives the guest
+# its own mount table, PID 1 and /proc, so it cannot walk /proc/1/root onto
+# the host. /dev is a private tmpfs with only null, zero, random, urandom, tty
+# and the loop devices this build attached; /run is a private tmpfs, not the
+# host's. This is not a sandbox: the builder still runs --privileged,
+# capabilities are not dropped, /sys remains mounted, and a kernel bug or an
+# allowed loop device still reaches the host.
+isolated_chroot() {
+  local root=$1
+  shift
+  unshare --mount --pid --fork --mount-proc \
+    env OMARCHY_ISOLATED_ROOT="$root" OMARCHY_ISOLATED_WORK="$work" OMARCHY_ISOLATED_LOOPS="${isolated_loops:-1}" \
+    "$BASH" "$ROOT/bin/build-mac-image" --isolated-chroot "$@"
+}
+
+unmount_api() {
+  ((${#api_mounts[@]} == 0)) || umount "${api_mounts[@]}"
+  api_mounts=()
+}
+
+candidate_names() {
+  jq -r --arg group "$1" '.packages[] | select(.group == $group) | .name' "$candidates/import.json"
+}
+
+# FIELDS (a jq expression) of every set package the image installs: all but a
+# Stage 1 source, which the set carries for its raw Stage 1 alone.
+installed_set() {
+  jq -r ".packages[] | select(.group != \"stage1\") | $1" "$candidates/import.json"
+}
+
+# The set's boot loader (channel_set.py records the lane's): the package that
+# installs Stage 2 and the one whose raw Stage 1 the MacBook Neo enrolls. A
+# candidate set records none and takes m1n1-aurora for both.
+boot_loader() {
+  jq -r --arg part "$1" '.boot_loader[$part] // "m1n1-aurora"' "$candidates/import.json"
+}
+
+# What the image must never install: the policy's refused packages and the boot
+# loader package the set does not install, but never its own Stage 2 package
+# (candidate_set.py's refused_packages).
+refused_names() {
+  jq -r --arg stage2 "$(boot_loader stage2)" \
+    '[.refused_packages[], "m1n1-aurora", "aura"] | unique | map(select(. != $stage2)) | .[]' \
+    "$ROOT/builder/candidate-trust/policy.json"
+}
+
+# A set package's archive by its name or, for a channel set's runtime, its role
+# (omarchy-dev fills the omarchy role).
+candidate_archive() {
+  jq -r --arg name "$1" 'first(.packages[] | select(.name == $name or .role == $name) | .filename) // empty' \
+    "$candidates/import.json"
+}
+
+# The runtime's package list for LABEL (base or aarch64), read from the
+# candidate omarchy archive itself.
+runtime_list() {
+  bsdtar -xOf "$candidates/$(candidate_archive omarchy)" "usr/share/omarchy/install/omarchy-$1.packages" |
+    awk 'NF && $1 !~ /^#/ { print $1 }'
+}
+
+# The runtime's Apple list, read once before anything installs:
+# omarchy-aarch64-apple.packages, named for the platform, else an older
+# runtime's omarchy-apple-silicon.packages, else an even older one's
+# omarchy-apple.packages. A link is passed over: bsdtar reads it as empty, and
+# the list it names is a member of its own.
+read_apple_list() {
+  local archive name list="" text
+  archive=$candidates/$(candidate_archive omarchy)
+  for name in omarchy-aarch64-apple omarchy-apple-silicon omarchy-apple; do
+    if [[ $(bsdtar -tvf "$archive" "usr/share/omarchy/install/$name.packages" 2>/dev/null) == -* ]]; then
+      list=usr/share/omarchy/install/$name.packages
+      break
+    fi
+  done
+  [[ -n $list ]] ||
+    fail "the runtime ships no Apple package list (omarchy-aarch64-apple.packages, omarchy-apple-silicon.packages or omarchy-apple.packages)"
+  text=$(bsdtar -xOf "$archive" "$list") || fail "could not read the runtime's ${list##*/}"
+  mapfile -t apple_names < <(awk 'NF && $1 !~ /^#/ { print $1 }' <<<"$text")
+  ((${#apple_names[@]})) || fail "the runtime's ${list##*/} names no package"
+}
+
+# What omarchy-pkg-defaults composes before the Apple list: the base list, then
+# the aarch64 additions of a runtime that ships them.
+runtime_lists() {
+  runtime_list base
+  if bsdtar -tf "$candidates/$(candidate_archive omarchy)" usr/share/omarchy/install/omarchy-aarch64.packages \
+    >/dev/null 2>&1; then
+    runtime_list aarch64
+  fi
+}
+
+qualified() {
+  local name package replacement
+  for name in "$@"; do
+    replacement=$name
+    case $name in
+      asahi-scripts) name=aurora-scripts replacement=aurora-scripts ;;
+      asahi-fwextract) name=aurora-fwextract replacement=aurora-fwextract ;;
+      uboot-asahi) replacement=uboot-aurora ;;
+      mesa) replacement=mesa-aurora ;;
+      vulkan-asahi) replacement=vulkan-aurora ;;
+      asahi-bless) replacement=aurora-bless ;;
+      asahi-audio) replacement=aurora-audio ;;
+      alsa-ucm-conf-asahi) replacement=alsa-ucm-conf-aurora ;;
+    esac
+    package=$(jq -r --arg name "$name" --arg replacement "$replacement" 'first(.packages[] | select(.name == $replacement or .name == $name or .role == $name) | .name) // empty' \
+      "$candidates/import.json")
+    if [[ -n $package ]]; then
+      printf 'omarchy-candidates/%s\n' "$package"
+    else
+      printf '%s\n' "$name"
+    fi
+  done
+}
+
+# Names of the base and aarch64 lists the pinned repositories carry. Those
+# they lack (an x86-only application) are recorded in PROVENANCE and not
+# installed; a name they carry that does not resolve stops the build.
+available_base() {
+  local name request
+  base_names=()
+  unavailable=()
+  local output
+  while read -r name; do
+    request=$(qualified "$name")
+    if output=$(target_pacman -Sp --print-format x "$request" 2>&1); then
+      base_names+=("$request")
+    elif grep -Fq "target not found: $request" <<<"$output"; then
+      unavailable+=("$name")
+    else
+      fail "$name from the runtime's package lists does not resolve: $(tail -n 1 <<<"$output")"
+    fi
+  done < <(runtime_lists | awk '!seen[$0]++')
+  printf '%s\n' "${unavailable[@]}" >"$work/unavailable"
+}
+
+# The whole package set, resolved against the pinned databases before anything
+# installs: every candidate comes from [omarchy-candidates], no refused package
+# is pulled in, and the set resolves at all.
+precheck_transaction() {
+  local resolved refused name
+  # Every image carries the complete reviewed Aurora support stack.
+  for name in $(jq -r '.support_packages[]' "$ROOT/builder/candidate-trust/policy.json"); do
+    jq -e --arg name "$name" '.packages[] | select(.name == $name and .group == "support")' \
+      "$candidates/import.json" >/dev/null || fail "Aurora support package is missing: $name"
+  done
+  available_base
+  resolved=$(target_pacman -Sp --print-format '%r %n %v' "${BOOTSTRAP[@]}" "${PLATFORM_PACKAGES[@]}" \
+    "$(qualified omarchy)" "$(qualified omarchy-settings)" "${base_names[@]}" $(qualified "${APPLE_AUDIO[@]}") \
+    $(qualified "${apple_names[@]}" $(candidate_names boot) $(candidate_names support)) 2>>"$logs/precheck.log") ||
+    fail "the package set does not resolve against the pinned databases (logs/precheck.log)"
+  printf '%s\n' "$resolved" >"$logs/precheck.log"
+  while read -r name; do
+    grep -Eq "^omarchy-candidates $name " <<<"$resolved" || fail "$name does not resolve from the candidate set"
+  done < <(installed_set '.name')
+  for refused in $(refused_names); do
+    ! grep -Eq "^[^ ]+ $refused " <<<"$resolved" || fail "the package set pulls in the refused $refused"
+  done
+}
+
+install_settings() {
+  mount_api
+  target_pacman -S "${BOOTSTRAP[@]}" "$(qualified omarchy-settings)" >>"$logs/install.log" 2>&1 ||
+    fail "could not install the base system and omarchy-settings (logs/install.log)"
+  unmount_api
+}
+
+# The profile the image records: lab (--lab-access), test for a candidate-only
+# set (every set the importer accepts today), release otherwise.
+image_profile() {
+  local candidate_only
+  candidate_only=$(jq -r '.candidate_only' "$candidates/import.json") || return 1
+  if [[ $profile == lab ]]; then
+    echo lab
+  elif [[ $candidate_only == true ]]; then
+    echo test
+  else
+    echo release
+  fi
+}
+
+# The root-owned image-target manifest, written once the settings package's
+# guard is resident and before any platform package. Deferred hardware setup
+# (omacom/omarchy-mac#528) and the pacman platform guard (#539) both read
+# format and platform and ignore the rest: the candidate set, the builder and
+# the profile, which tie a booted Mac (target.booted after its first boot) to
+# the image it came from. write_build_identity adds the build's own identity
+# once the package set is known. The image's own digest is not here, since
+# root.img holds this file: IMAGE, PROVENANCE and the catalog carry it.
+write_image_target() {
+  local set_name source_commit image_profile set_lines
+  set_name=$(field candidate_set)
+  source_commit=$(field candidate_source_commit)
+  image_profile=$(image_profile) || fail "could not read the candidate set's kind"
+  if [[ $(set_kind) == channel ]]; then
+    # A channel image names its set and the channel database it came from.
+    set_name=$(field channel_set)
+    source_commit=$(field omarchy_db_sha256)
+    [[ $set_name =~ ^[A-Za-z0-9._-]+$ && $source_commit =~ ^[0-9a-f]{64}$ && $image_profile == release ]] ||
+      fail "the inputs name no channel set and database for the image target"
+    printf -v set_lines 'channel_set=%s\nchannel_db_sha256=%s' "$set_name" "$source_commit"
+  else
+    [[ $set_name =~ ^[A-Za-z0-9._-]+$ && $source_commit =~ ^[0-9a-f]{40}$ ]] ||
+      fail "the inputs name no candidate set and source commit for the image target"
+    printf -v set_lines 'candidate_set=%s\ncandidate_source_commit=%s' "$set_name" "$source_commit"
+  fi
+  [[ ${MAC_IMAGE_BUILDER_COMMIT:-} =~ ^[0-9a-f]{40}$ && ${MAC_IMAGE_BUILDER_CLEAN:-} =~ ^(true|false)$ ]] ||
+    fail "the build names no builder commit for the image target"
+  install -d -m 0755 "$target/var/lib/omarchy" "$target/var/lib/omarchy/image"
+  # platform=apple-silicon, not upstream's aarch64-apple: the new runtime reads
+  # either, an older one only apple-silicon (see PLATFORM above).
+  printf 'format=1\nplatform=%s\n%s\nbuilder_commit=%s\nbuilder_tree_clean=%s\nimage_profile=%s\n' \
+    "$PLATFORM" "$set_lines" "$MAC_IMAGE_BUILDER_COMMIT" "$MAC_IMAGE_BUILDER_CLEAN" "$image_profile" \
+    >"$target/var/lib/omarchy/image/target"
+  chmod 0644 "$target/var/lib/omarchy/image/target"
+  chown root:root "$target/var/lib/omarchy" "$target/var/lib/omarchy/image" "$target/var/lib/omarchy/image/target"
+}
+
+# The build's identity, appended to the image-target manifest once the package
+# set is recorded and before @factory is sealed from @, so both carry it and a
+# factory reset keeps it: package_set_sha256, the digest IMAGE and PROVENANCE
+# record, and built, when this build recorded it (UTC), which IMAGE and
+# PROVENANCE record too. It is computed here, once, and those records reuse it.
+# The pair names one build's IMAGE and PROVENANCE, and through them its
+# payload, where the package set alone would also name a rebuild from the same
+# inputs. Neither is secret, and both are checked against a strict pattern
+# before they are written.
+write_build_identity() {
+  local manifest=$target/var/lib/omarchy/image/target digest time
+  digest=$(package_set_sha256) || fail "could not digest the package set for the image target"
+  time=$(date -u +%Y-%m-%dT%H:%M:%SZ) || fail "could not read the build time"
+  [[ $digest =~ ^[0123456789abcdef]{64}$ &&
+    $time =~ ^[[:digit:]]{4}-[[:digit:]]{2}-[[:digit:]]{2}T[[:digit:]]{2}:[[:digit:]]{2}:[[:digit:]]{2}Z$ ]] ||
+    fail "the build identity is malformed: package_set_sha256=$digest built=$time"
+  [[ -f $manifest && ! -L $manifest ]] || fail "the image has no image-target manifest to record the build in"
+  ! grep -Eq '^(package_set_sha256|built)=' "$manifest" || fail "the image-target manifest already records a build"
+  printf 'package_set_sha256=%s\nbuilt=%s\n' "$digest" "$time" >>"$manifest"
+  package_set_digest=$digest
+  built=$time
+}
+
+# A release lane's install receipt: what a Mac installed from this image came
+# from, read by support and omarchy-m-test. The image, its release tag and Mac
+# revision, its lane and catalog channel, the lane's install contract
+# (channel_set.py lane, the x86 ISO's OMARCHY_* inputs) and the build identity,
+# in @ before @factory is sealed so a factory reset keeps it. An edge image
+# carries none. The payload's digest and what only an install knows (the
+# catalog sequence, the app and engine versions) are the installer's to add.
+write_install_receipt() {
+  local tag label revision release_lane contract date receipt=$target/var/lib/omarchy/install-receipt
+  tag=$(field release_tag) revision=$(field mac_revision) release_lane=$(field omarchy_channel)
+  [[ -n $tag ]] || return 0
+  require_build_identity
+  contract=$(python3 "$ROOT/builder/channel_set.py" lane --lane "$release_lane" --release-tag "$tag") ||
+    fail "the inputs name no $release_lane release for the install receipt"
+  date=$(field resolved_at | cut -c1-10 | tr - .)
+  label=$(python3 "$ROOT/builder/channel_set.py" label --lane "$release_lane" --release-tag "$tag") ||
+    fail "the inputs name no $release_lane release for the install receipt"
+  {
+    printf 'format=1\nimage=omarchy-mac-%s-r%s-%s-%s\n' "$label" "$revision" "$date" "${package_set_digest:0:12}"
+    printf 'release_tag=%s\nmac_revision=%s\nlane=%s\ncatalog_channel=%s\n' "$tag" "$revision" "$release_lane" "$release_lane"
+    awk -F= '{ printf "omarchy_%s=%s\n", tolower(substr($1, 9)), substr($0, index($0, "=") + 1) }' <<<"$contract"
+    printf 'package_set_sha256=%s\nbuilt=%s\n' "$package_set_digest" "$built"
+  } >"$receipt"
+  chmod 0644 "$receipt"
+  chown root:root "$receipt"
+}
+
+# IMAGE and PROVENANCE carry the identity the manifest recorded, or none is written.
+require_build_identity() {
+  [[ $package_set_digest =~ ^[0123456789abcdef]{64}$ && -n $built ]] ||
+    fail "the build recorded no identity in the image target"
+}
+
+install_runtime() {
+  local graphics=()
+  # The reviewed Aurora Mesa must be a target here: it then satisfies the
+  # desktop's mesa dependency, so stock mesa never installs. The Apple set
+  # cannot replace it later without answering a conflict prompt.
+  mapfile -t graphics < <(qualified mesa-aurora vulkan-aurora)
+  mount_api
+  target_pacman -S "$(qualified omarchy)" "${base_names[@]}" "${graphics[@]}" >>"$logs/install.log" 2>&1 ||
+    fail "could not install the runtime (logs/install.log)"
+  unmount_api
+}
+
+install_apple_set() {
+  local installed name version
+  mount_api
+  target_pacman -S $(qualified "${apple_names[@]}" $(candidate_names boot) $(candidate_names support)) "${PLATFORM_PACKAGES[@]}" \
+    $(qualified "${APPLE_AUDIO[@]}") >>"$logs/install.log" 2>&1 || fail "could not install the Apple set (logs/install.log)"
+  unmount_api
+  installed=$(pacman --dbpath "$target/var/lib/pacman" -Q)
+  while read -r name version; do
+    grep -Fxq "$name $version" <<<"$installed" || fail "$name $version from the candidate set is not installed"
+  done < <(installed_set '"\(.name) \(.version)"')
+  while read -r name; do
+    ! grep -Eq "^$name " <<<"$installed" || fail "$name is installed, but the set carries it only for its raw Stage 1"
+  done < <(candidate_names stage1)
+  ! grep -Eq '^linux-asahi ' <<<"$installed" || fail "linux-asahi is installed beside $KERNEL"
+}
+
+write_fstab() {
+  cat >"$target/etc/fstab" <<EOF
+# /etc/fstab — generated by the Omarchy Mac image builder
+# <device>  <mount>  <fs>  <options>  <dump>  <pass>
+UUID=$ROOT_UUID  /                      btrfs  noatime,compress=zstd,x-systemd.growfs,subvol=@       0 0
+UUID=$ROOT_UUID  /home                  btrfs  noatime,compress=zstd,subvol=@home   0 0
+UUID=$ROOT_UUID  /var/log               btrfs  noatime,compress=zstd,subvol=@log    0 0
+UUID=$ROOT_UUID  /var/cache/pacman/pkg  btrfs  noatime,compress=zstd,subvol=@pkg    0 0
+UUID=$BOOT_UUID  /boot                  ext4   defaults,noatime       0 2
+UUID=$ESP_UUID  /boot/efi                   vfat   umask=0077              0 2
+EOF
+}
+
+# The chroot's pacman configuration while the runtime sets the image up: the
+# same repositories and pinned databases as the build's own transactions.
+write_build_pacman_config() {
+  render_config /var/cache/omarchy-image-repositories /var/cache/omarchy-image-packages >"$target/etc/pacman.conf"
+  chmod 0644 "$target/etc/pacman.conf"
+  mkdir -p "$target/var/cache/omarchy-image-repositories" "$target/var/cache/omarchy-image-packages"
+  mount --bind -o ro "$repos" "$target/var/cache/omarchy-image-repositories"
+  mount --bind /cache "$target/var/cache/omarchy-image-packages"
+}
+
+release_build_pacman_config() {
+  umount "$target/var/cache/omarchy-image-repositories" "$target/var/cache/omarchy-image-packages"
+  rmdir "$target/var/cache/omarchy-image-repositories" "$target/var/cache/omarchy-image-packages"
+}
+
+# The installed configuration for an Apple Silicon Mac: the runtime's
+# aarch64-apple template for the channel the inputs name (else omarchy-mac's,
+# an older runtime's apple-silicon one, or an even older runtime's aarch64
+# one), with the mirror list beside the runtime's aarch64-apple template, else
+# its aarch64 one (per channel, or the single mirrorlist-aarch64 of a runtime
+# that keeps its own repositories). TEST IMAGES ONLY: a
+# test candidate set's runtime sorts below the channel's omarchy, so its
+# [options] gain a marked IgnorePkg for the packages built from the set's
+# source commit, which keeps a pacman -Syu from replacing them
+# (builder/test_image_pin.py).
+write_installed_config() {
+  local channel templates=$target/usr/share/omarchy/default/pacman repositories mirrorlist drop_args=()
+  channel=$(field omarchy_channel)
+  repositories=$templates/aarch64-apple
+  [[ -f $repositories/pacman-$channel.conf ]] || repositories=$target/usr/share/omarchy-mac/pacman
+  [[ -f $repositories/pacman-$channel.conf ]] || repositories=$templates/apple-silicon
+  [[ -f $repositories/pacman-$channel.conf ]] || repositories=$templates/aarch64
+  mirrorlist=$templates/aarch64-apple/mirrorlist-$channel
+  [[ -f $mirrorlist ]] || mirrorlist=$templates/aarch64/mirrorlist-$channel
+  [[ -f $mirrorlist ]] || mirrorlist=$templates/mirrorlist-aarch64
+  [[ -f $repositories/pacman-$channel.conf ]] || fail "the image ships no Apple Silicon pacman configuration for $channel"
+  [[ -f $mirrorlist ]] || fail "the runtime ships no aarch64 mirror list for $channel"
+  if set_drops_asahi_alarm &&
+    [[ -f $target/usr/bin/omarchy-mac-drop-asahi-alarm && -x $target/usr/bin/omarchy-mac-drop-asahi-alarm && ! -L $target/usr/bin/omarchy-mac-drop-asahi-alarm ]]; then
+    drop_args=(--drop-repository asahi-alarm)
+  fi
+  python3 "$ROOT/builder/test_image_pin.py" render ${drop_args[@]+"${drop_args[@]}"} \
+    "$repositories/pacman-$channel.conf" "$candidates/import.json" \
+    >"$work/pacman.conf" || fail "could not write the test image's pacman configuration"
+  install -m 0644 "$work/pacman.conf" "$target/etc/pacman.conf"
+  mkdir -p "$target/etc/pacman.d"
+  install -m 0644 "$mirrorlist" "$target/etc/pacman.d/mirrorlist"
+  test_image_pin=$(python3 "$ROOT/builder/test_image_pin.py" names "$candidates/import.json")
+}
+
+# The image keyring for the runtime's own transactions during setup; removed
+# before @factory is sealed, and made anew on each Mac's first boot.
+prepare_target_keyring() {
+  local key=$target/var/tmp/omarchy-repository.gpg keyrings=(archlinuxarm)
+  rm -rf "$target/etc/pacman.d/gnupg"
+  isolated_chroot "$target" pacman-key --init >>"$logs/keyring.log" 2>&1 ||
+    fail "could not initialise the image's pacman keyring (logs/keyring.log)"
+  [[ ! -f $target/usr/share/pacman/keyrings/omarchy.gpg ]] || keyrings+=(omarchy)
+  isolated_chroot "$target" pacman-key --populate "${keyrings[@]}" >>"$logs/keyring.log" 2>&1 ||
+    fail "could not populate the image's pacman keyring (logs/keyring.log)"
+  install -m 0644 "$ROOT/builder/keys/omarchy-repository.gpg" "$key"
+  isolated_chroot "$target" pacman-key --add /var/tmp/omarchy-repository.gpg >>"$logs/keyring.log" 2>&1 &&
+    isolated_chroot "$target" pacman-key --lsign-key "$OMARCHY_REPOSITORY_KEY" >>"$logs/keyring.log" 2>&1 ||
+    fail "could not trust the Omarchy repository key in the image (logs/keyring.log)"
+  rm -f "$key"
+}
+
+# The runtime's own system setup, as the ISO runs it for a deferred owner. A
+# runtime with deferred hardware setup queues its hardware steps for the
+# machine's first boot from the image-target manifest; an older one runs them
+# here against the image's platform, and the boot leaves decline during the
+# build (OMARCHY_MAC_IMAGE_BUILD) until the activation below.
+run_system_setup() {
+  write_build_pacman_config
+  mount_api
+  # The finalizer points /etc/resolv.conf at systemd-resolved's stub, which
+  # nothing serves inside the chroot: setup resolves hosts through this
+  # builder's resolver, and the finalizer restores the link afterwards.
+  rm -f "$target/etc/resolv.conf"
+  cp /etc/resolv.conf "$target/etc/resolv.conf" || fail "could not lend the builder's resolver to the image"
+  chmod 0644 "$target/etc/resolv.conf"
+  isolated_chroot "$target" env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root TERM=dumb \
+    LANG=C.UTF-8 OMARCHY_MAC_IMAGE_BUILD=1 OMARCHY_PATH=/usr/share/omarchy \
+    /usr/bin/omarchy-apply-system --defer-provisioning --first-install >>"$logs/system-setup.log" 2>&1 ||
+    { cp "$target/var/log/omarchy-install.log" "$logs/" 2>/dev/null || true
+      fail "the runtime's system setup stopped (logs/system-setup.log, logs/omarchy-install.log)"; }
+  cp "$target/var/log/omarchy-install.log" "$logs/" 2>/dev/null || true
+  unmount_api
+  rm -f "$target/etc/resolv.conf"
+  release_build_pacman_config
+  if [[ -x $target/usr/bin/omarchy-provision-hardware ]]; then
+    hardware_setup=deferred
+    [[ -f $target/var/lib/omarchy/image/deferred-steps &&
+      -L $target/etc/systemd/system/multi-user.target.wants/omarchy-provision-hardware.service ]] ||
+      fail "the runtime defers hardware setup but queued nothing for first boot"
+  else
+    hardware_setup=build
+  fi
+}
+
+apply_presets() {
+  local preset units=() filtered=() name
+  for preset in "$target"/usr/lib/systemd/system-preset/80-omarchy-mac*.preset \
+    "$target"/usr/lib/systemd/system-preset/80-omarchy-apple.preset; do
+    [[ -f $preset ]] || continue
+    mapfile -t -O "${#units[@]}" units < <(awk '$1 == "enable" { print $2 }' "$preset")
+  done
+  ((${#units[@]} > 0)) || fail "the image has no Apple Silicon preset"
+  for name in "${units[@]}"; do
+    [[ $name != omarchy-first-boot.service ]] || continue
+    [[ " ${filtered[*]} " == *" $name "* ]] || filtered+=("$name")
+  done
+  systemctl --root="$target" preset "${filtered[@]}" >>"$logs/presets.log" 2>&1 ||
+    fail "could not apply the image presets (logs/presets.log: $(tail -n 1 "$logs/presets.log"))"
+  systemctl --root="$target" enable omarchy-mac-first-boot.service >>"$logs/presets.log" 2>&1 ||
+    fail "could not enable omarchy-mac-first-boot (logs/presets.log)"
+}
+
+# fstab mounts /boot and /boot/efi by IDs every image shares; the generator
+# mounts them from the ESP the Mac booted, and leaves fstab in charge when it
+# can't tell (builder/omarchy-esp-generator, #219).
+install_esp_generator() {
+  install -D -m 0755 "$ROOT/builder/omarchy-esp-generator" \
+    "$target/usr/local/lib/systemd/system-generators/omarchy-esp-generator"
+}
+
+finalize_root() {
+  bash "$ROOT/builder/finalize-root" --root "$target" >>"$logs/finalize.log" 2>&1 ||
+    fail "could not finalize the image root (logs/finalize.log)"
+}
+
+# Sets node_filename, node_url, node_size and node_sha256 from the pin, or fails.
+load_node_pin() {
+  local line key value version="" url="" size="" sha256="" LC_ALL=C
+  [[ -f $node_pin_file ]] || fail "the Node.js pin $node_pin_file is missing"
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -n $line && $line != \#* ]] || continue
+    key=${line%%=*}
+    value=${line#*=}
+    [[ $line == *=* ]] || fail "the Node.js pin is malformed"
+    case $key in
+      version) [[ -z $version ]] && version=$value ;;
+      url) [[ -z $url ]] && url=$value ;;
+      size) [[ -z $size ]] && size=$value ;;
+      sha256) [[ -z $sha256 ]] && sha256=$value ;;
+      *) false ;;
+    esac || fail "the Node.js pin is malformed"
+  done <"$node_pin_file"
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $size =~ ^[1-9][0-9]*$ && $sha256 =~ ^[0-9a-f]{64}$ ]] ||
+    fail "the Node.js pin is malformed"
+  node_filename=node-v$version-linux-arm64.tar.gz
+  [[ $url == "https://nodejs.org/dist/v$version/$node_filename" ]] || fail "the Node.js pin names another download"
+  node_url=$url
+  node_size=$size
+  node_sha256=$sha256
+}
+
+# nodejs.org has reset HTTP/2 streams mid-transfer, which --retry alone does not
+# retry; a stalled transfer otherwise waits for the job timeout.
+fetch() {
+  curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 --http1.1 \
+    --connect-timeout 30 --speed-limit 10240 --speed-time 60 \
+    --retry 5 --retry-delay 5 --retry-all-errors "$@"
+}
+
+stage_node() {
+  load_node_pin
+  local tarball=$target/var/lib/omarchy/provisioning/packages/$node_filename cached=/cache/$node_filename
+  install -d -m 0755 "$target/var/lib/omarchy/provisioning/packages"
+  if [[ ! -f $cached || $(sha256_of "$cached") != "$node_sha256" ]]; then
+    fetch \
+      --output "$cached.partial" "$node_url" || fail "could not download Node.js for owner provisioning"
+    mv -f "$cached.partial" "$cached"
+  fi
+  [[ $(stat -c %s "$cached") == "$node_size" && $(sha256_of "$cached") == "$node_sha256" ]] || {
+    rm -f "$cached"
+    fail "the Node.js download does not match its pinned checksum"
+  }
+  install -m 0444 "$cached" "$tarball"
+}
+
+# What a deferred-owner image carries for owner provisioning: the Node.js the
+# runtime's user setup unpacks offline, and the unit, armed. Owner provisioning
+# exits 0 without creating anyone unless pending is armed.
+stage_owner_provisioning() {
+  local unit=$target/usr/share/omarchy/install/provisioning/omarchy-provision-owner.service
+  node_pin_file="$ROOT/builder/node.pin"
+  [[ -f $unit && -x $target/usr/bin/omarchy-provision-owner ]] ||
+    fail "the installed runtime does not ship owner provisioning"
+  install -d -m 0755 "$target/var/lib/omarchy/provisioning"
+  chmod 0755 "$target/var/lib/omarchy/provisioning"
+  stage_node
+  : >"$target/var/lib/omarchy/provisioning/pending"
+  chmod 0644 "$target/var/lib/omarchy/provisioning/pending"
+  install -d -m 0755 "$target/etc/systemd/system/multi-user.target.wants"
+  cp -p "$unit" "$target/etc/systemd/system/omarchy-provision-owner.service"
+  ln -sfn /etc/systemd/system/omarchy-provision-owner.service \
+    "$target/etc/systemd/system/multi-user.target.wants/omarchy-provision-owner.service"
+}
+
+# First boot, armed by the boot package's own command. A boot package whose
+# first boot runs the Limine leaf from the fresh-image contract gets that
+# contract's deferred-steps; it and pending together authorise the fresh
+# image's encryption on its first boot.
+arm_first_boot() {
+  local first_boot=$target/usr/lib/omarchy/mac-first-boot/omarchy-mac-first-boot
+  [[ -x $first_boot ]] || fail "omarchy-mac-boot ships no first boot"
+  bash "$first_boot" arm "$target" || fail "could not arm first boot"
+  [[ -f $target/var/lib/omarchy/mac-first-boot/pending ]] || fail "first boot did not arm"
+  if grep -Fq "'install/hardware/apple/limine-boot.sh'" "$first_boot"; then
+    printf 'install/hardware/apple/limine-boot.sh\n' >"$target/var/lib/omarchy/mac-first-boot/deferred-steps"
+    chmod 0644 "$target/var/lib/omarchy/mac-first-boot/deferred-steps"
+  fi
+}
+
+# A lab test image only (--lab-access): public keys, sudo and polkit for the lab
+# user, sshd and the lab access unit (builder/lab_access.py). Written into @
+# before @factory is sealed from it, so a factory reset keeps lab access.
+apply_lab_access() {
+  [[ $profile == lab ]] || return 0
+  lab_access_sha256=$(python3 "$ROOT/builder/lab_access.py" apply "$lab_access_dir" "$target") ||
+    fail "could not write the lab access overlay"
+  isolated_chroot "$target" visudo -cf /etc/sudoers.d/omarchy-lab >>"$logs/lab-access.log" 2>&1 ||
+    fail "the lab sudoers rule does not validate (logs/lab-access.log)"
+}
+
+sealed_body() {
+  if [[ $(set_kind) == channel ]]; then
+    printf 'format=2\nchannel_set=%s\nchannel_db_sha256=%s\n' "$(field channel_set)" "$(field omarchy_db_sha256)"
+  else
+    printf 'format=2\ncandidate_set=%s\ncandidate_source_commit=%s\n' \
+      "$(field candidate_set)" "$(field candidate_source_commit)"
+  fi
+}
+
+forget_private_pacman() {
+  rm -rf "$target/etc/pacman.d/gnupg"
+  if [[ -d $target/var/lib/omarchy/backups ]]; then
+    find "$target/var/lib/omarchy/backups" -mindepth 1 -delete
+  fi
+}
+
+# Snapshot writable, scrub, seal read-only, then rename: @factory exists only
+# once complete. It keeps the image-target manifest and the boot setup a reset
+# restores, and none of the fresh image's first-boot or owner state.
+seal_factory() {
+  local top=${1:-$work/build-top} new=${1:-$work/build-top}/@factory.new
+  [[ -d $top/@ ]] || fail "the build root has no @ subvolume to snapshot"
+  if [[ -e $top/@factory || -L $top/@factory ]]; then
+    fail "a factory snapshot already exists that this build did not seal"
+  fi
+  if [[ -e $new ]]; then
+    btrfs subvolume delete "$new" >>"$logs/factory.log" 2>&1 || fail "could not remove an unfinished factory snapshot"
+  fi
+  btrfs subvolume snapshot "$top/@" "$new" >>"$logs/factory.log" 2>&1 || fail "could not snapshot the installed system"
+  rm -rf -- "$new/var/lib/omarchy/first-boot" "$new/var/lib/omarchy/mac-first-boot" \
+    "$new/var/lib/omarchy/provisioning/pending" \
+    "$new/etc/pacman.d/gnupg" "$new/var/lib/omarchy/backups" \
+    "$new/var/cache/pacman/pkg/"* \
+    "$new/etc/NetworkManager/system-connections/"* "$new/var/lib/NetworkManager/"* "$new/var/lib/iwd"
+  install -d -m 0755 "$new/var/lib/omarchy"
+  printf '%s\n' "$(sealed_body)" >"$new/var/lib/omarchy/factory-sealed"
+  chmod 0644 "$new/var/lib/omarchy/factory-sealed"
+  btrfs property set -ts "$new" ro true >>"$logs/factory.log" 2>&1 || fail "could not seal the factory snapshot"
+  sync
+  mv -T "$new" "$top/@factory" || fail "could not name the factory snapshot"
+  sync
+}
+
+configure_image() {
+  write_fstab
+  install_esp_generator
+  finalize_root
+  # System setup expects a bootable system: a kernel in /boot (the Apple set's
+  # initcpio hook built it). It is regenerated below once every package is in
+  # place.
+  [[ -s $target/boot/vmlinuz-$KERNEL && -s $target/boot/initramfs-$KERNEL.img ]] ||
+    fail "/boot has no $KERNEL kernel and initramfs after the Apple set"
+  prepare_target_keyring
+  run_system_setup
+  verify_synced_databases
+  # System setup may rewrite files the finalizer set; the image's values win.
+  finalize_root
+  # The presets name units system setup installs (speakersafetyd), so they are
+  # applied once it has put every package in place.
+  apply_presets
+  write_installed_config
+  stage_owner_provisioning
+  forget_private_pacman
+  apply_lab_access
+
+  isolated_chroot "$target" mkinitcpio -P >"$logs/mkinitcpio.log" 2>&1 || fail "mkinitcpio failed (logs/mkinitcpio.log)"
+  [[ -s $target/boot/vmlinuz-$KERNEL && -s $target/boot/initramfs-$KERNEL.img ]] ||
+    fail "/boot has no $KERNEL kernel and initramfs"
+  # The device trees go into m1n1's stage 2 in glob order: C collation keeps
+  # that order the same on every builder.
+  isolated_chroot "$target" env LC_ALL=C update-m1n1 >"$logs/update-m1n1.log" 2>&1 ||
+    fail "update-m1n1 failed (logs/update-m1n1.log)"
+  activate_limine
+  stage_board_boot_payloads
+  stage_confined_boot_payloads
+  stage_recovery_app
+  arm_first_boot
+  # Recorded once the boot setup, which could change packages, is done.
+  record_packages
+  write_build_identity
+  write_install_receipt
+  [[ -s $target/boot/efi/m1n1/boot.bin && -s $target/boot/efi/EFI/BOOT/BOOTAA64.EFI ]] ||
+    fail "the boot chain is incomplete"
+  [[ -d $target/boot/efi/omarchy && -z $(ls -A "$target/boot/efi/omarchy") ]] ||
+    fail "/boot/efi/omarchy is missing or not empty"
+  [[ -d $target/boot/omarchy && -z $(ls -A "$target/boot/omarchy") ]] ||
+    fail "/boot/omarchy is missing or not empty"
+
+  rm -f "$target/boot/efi/.builder" "$target/boot/efi/m1n1/boot.bin.old"
+  keep_installed_databases
+  find "$target/var/cache/pacman/pkg" -mindepth 1 -delete
+  probe_first_boot
+}
+
+# Copy the frozen, signed template byte-for-byte. Installation-specific data is
+# written beside it by the installer, never into this distributed app.
+stage_recovery_app() {
+  local digest destination="$target/boot/efi/aurora/recovery"
+  digest=$(field recovery_app_manifest_sha256)
+  [[ -n $digest ]] || return 0
+  mkdir -p "$(dirname "$destination")"
+  python3 "$ROOT/builder/recovery_app.py" /recovery-app --sha256 "$digest" --output "$destination" >/dev/null ||
+    fail "could not stage the pinned Recovery app"
+}
+
+# Board payloads come from the set's authenticated boot loader packages.
+# The MacBook Neo's raw pair: esp/aurora/stage1-j700.bin and
+# esp/m1n1/boot-j700.bin, the same bundle as m1n1/boot.bin, which takes its
+# place on a Neo that boots the raw Stage 1. The engine enrolls the pair only
+# from an image without aura's Mach-O Stage 1 (PRE_MACHO_STAGE1,
+# PRE_MACHO_STAGE2), and otherwise boots the Neo through the Mach-O Stage 1
+# like an M4; every image still carries the pair for older engines, which
+# always enroll it. Every other Mac drops boot-j700.bin. The raw Stage 1 is
+# the installed boot loader's, or, when the lane names a Stage 1 source apart
+# from it (edge, rc and stable: aura installs Stage 2, m1n1-aurora supplies the
+# Neo's raw Stage 1), that source's, read from its frozen archive, since it
+# conflicts with the installed loader.
+stage_board_boot_payloads() {
+  local source path archive stage1
+  local stage2="$target/boot/efi/m1n1/boot.bin"
+  source=$(boot_loader stage1)
+  case $source in
+    m1n1-aurora) path=usr/share/m1n1-aurora/stage1/m1n1-raw.bin ;;
+    aura) path=usr/share/aura/stage1/aura-raw.bin ;;
+    *) fail "the set names an unknown Stage 1 source: $source" ;;
+  esac
+  mkdir -p "$target/boot/efi/aurora" "$target/boot/efi/m1n1"
+  if [[ $source == "$(boot_loader stage2)" ]]; then
+    stage1="$target/$path"
+  else
+    archive=$(jq -r --arg name "$source" \
+      'first(.packages[] | select(.name == $name and .group == "stage1") | .filename) // empty' "$candidates/import.json")
+    [[ -n $archive ]] || fail "the set does not carry $source for its raw Stage 1"
+    stage1="$work/stage1-j700.bin"
+    bsdtar -xOf "$candidates/$archive" "$path" >"$stage1" || fail "could not read $source's raw Stage 1"
+  fi
+  [[ -s $stage1 && ! -L $stage1 && -s $stage2 && ! -L $stage2 ]] ||
+    fail "the image lacks matched $source Stage 1 and Stage 2 payloads for the MacBook Neo"
+  install -m 0644 "$stage1" "$target/boot/efi/aurora/stage1-j700.bin"
+  install -m 0644 "$stage2" "$target/boot/efi/m1n1/boot-j700.bin"
+}
+
+# Execute-window chips (M4, A18 Pro, M5 and later; scripts/stage1-execute-window.json)
+# boot aura's Mach-O Stage 1, which loads the confined Stage 2 m1n1/boot-ctxr.bin
+# (the engine's confined_stage1). Only an image whose Stage 2 is aura carries
+# them: aura ships the Mach-O beside its raw Stage 1, and the confined Stage 2 is
+# the same assembled bundle as m1n1/boot.bin, inside the 16 MiB slot aura keeps
+# for it. Only a monitor-free aura runs the kernel in that window (it needs a
+# linux-aurora built with CONFIG_ARM64_CTXR_EXECMEM), as aurora-silicon/
+# alarm-aurora's prepare-ctxr-stage2.py requires. Any other image carries
+# neither file, and the engine refuses an M4 on it.
+CONFINED_STAGE2_MAX_BYTES=$(( 16 << 20 ))
+# aura 1.0.0b7 is the first without the EL2 monitor (aura#77).
+MONITOR_FREE_AURA=1.0.0b7
+
+# Whether the image's aura is monitor-free: Aurora's packages say so with
+# /usr/share/aura/monitor-free; omarchy-pkgs' aura (whose policy minimum is
+# 1.0.0b18.r20261203-2) by its version in the image's package database.
+monitor_free_aura() {
+  [[ -f $target/usr/share/aura/monitor-free ]] && return 0
+  command -v vercmp >/dev/null 2>&1 || return 1
+  local desc version
+  for desc in "$target"/var/lib/pacman/local/aura-[0-9]*/desc; do
+    [[ -f $desc ]] || continue
+    version=$(sed -n '/^%VERSION%$/{n;p;q;}' "$desc")
+    [[ -n $version ]] && (( $(vercmp "$version" "$MONITOR_FREE_AURA") >= 0 )) && return 0
+  done
+  return 1
+}
+# The kernel an execute-window Mac runs inside the CTXR window: linux-aurora 7.3
+# or later (CONFIG_ARM64_CTXR_EXECMEM, omacom/omarchy-pkgs#3025). Its pkgver's
+# major.minor, without epoch or pkgrel, as the edge kernel guard compares it.
+ctxr_kernel() {
+  local desc version
+  for desc in "$target"/var/lib/pacman/local/linux-aurora-[0-9]*/desc; do
+    [[ -f $desc ]] || continue
+    version=$(sed -n '/^%VERSION%$/{n;p;q;}' "$desc")
+    version=${version#*:}
+    [[ $version =~ ^([0-9]+)\.([0-9]+) ]] || return 1
+    (( BASH_REMATCH[1] > 7 || (BASH_REMATCH[1] == 7 && BASH_REMATCH[2] >= 3) ))
+    return
+  done
+  return 1
+}
+# aura's Mach-O Stage 1 is its fileset boot object, build/aura-boot.macho
+# (tools/macho_boot_object.py: build/aura.bin in __TEXT_EXEC, the segments
+# kmutil requires), which an aura package installs here. Its build/aura.macho,
+# also packaged as usr/share/aura/stage1/aura.macho, is the linker's Mach-O for
+# chainloading: no __TEXT or __TEXT_EXEC, so neither kmutil nor the engine
+# takes it as a boot object.
+stage_confined_boot_payloads() {
+  local stage1="$target/usr/share/aura/stage1/aura-boot.macho"
+  local stage2="$target/boot/efi/m1n1/boot.bin"
+  [[ -e $stage1 || -L $stage1 ]] || return 0
+  monitor_free_aura || return 0
+  ctxr_kernel ||
+    fail "the image's aura boots M4 and later Macs, but its linux-aurora is not 7.3 or later, the kernel they run inside the CTXR window"
+  [[ -s $stage1 && ! -L $stage1 && -s $stage2 && ! -L $stage2 ]] ||
+    fail "the image lacks matched aura Mach-O Stage 1 and Stage 2 payloads for M4 and later Macs"
+  (( $(wc -c <"$stage2") <= CONFINED_STAGE2_MAX_BYTES )) ||
+    fail "m1n1/boot.bin is over the 16 MiB slot aura keeps for the confined Stage 2"
+  mkdir -p "$target/boot/efi/aurora" "$target/boot/efi/m1n1"
+  install -m 0644 "$stage1" "$target/boot/efi/aurora/stage1.macho"
+  install -m 0644 "$stage2" "$target/boot/efi/m1n1/boot-ctxr.bin"
+}
+
+# Repository names in pacman configuration FILE, in its order.
+pacman_repositories() {
+  sed -n 's/^[[:space:]]*\[\([^]]*\)\][[:space:]]*$/\1/p' "$1" | grep -vx options
+}
+
+# The image keeps the pinned sync database of every repository its
+# /etc/pacman.conf names, so its first boot resolves packages without a network
+# sync. The build's own [omarchy-candidates] and [omarchy-aarch64] go.
+keep_installed_databases() {
+  local sync=$target/var/lib/pacman/sync repository sha entry keep=() pinned
+  pinned=$(repositories)
+  mapfile -t keep < <(pacman_repositories "$target/etc/pacman.conf")
+  ((${#keep[@]})) || fail "the image's pacman.conf names no repository"
+  for repository in "${keep[@]}"; do
+    sha=$(awk -v name="$repository" '$1 == name { print $2 }' <<<"$pinned")
+    [[ $sha =~ ^[0-9a-f]{64}$ ]] || fail "the image's pacman.conf names [$repository], which the inputs pin no database for"
+    [[ -f $sync/$repository.db && ! -L $sync/$repository.db ]] || fail "the image has no $repository sync database"
+    verify_database "$sync/$repository.db" "$sha"
+  done
+  for entry in "$sync"/* "$sync"/.*; do
+    [[ ${entry##*/} != . && ${entry##*/} != .. && (-e $entry || -L $entry) ]] || continue
+    [[ " ${keep[*]/%/.db} " == *" ${entry##*/} "* ]] || rm -rf -- "$entry"
+  done
+}
+
+# The probe's pacman: a sync or refresh is recorded in REQUESTS and refused,
+# anything else runs the image's own pacman at REAL.
+probe_pacman() {
+  sed -e "s|@REQUESTS@|$1|" -e "s|@REAL@|$2|" <<'WRAPPER'
+#!/bin/bash
+for arg in "$@"; do
+  case $arg in
+    --sync | --refresh) ;;
+    --* | [!-]*) continue ;;
+    *S* | *y*) ;;
+    *) continue ;;
+  esac
+  printf '%s\n' "$*" >>@REQUESTS@
+  exit 1
+done
+exec @REAL@ "$@"
+WRAPPER
+}
+
+# The first boot, rehearsed offline on a throwaway snapshot of @: each hardware
+# step the image queued runs as omarchy-provision-hardware runs it, with no
+# network, and pacman stands in for any sync transaction. A step that would
+# install or download anything (omarchy-pkg-add of a package the image lacks,
+# or a pacman -Sy) stops the build: the Mac's first boot may well be offline,
+# and nothing refreshes its databases there. Steps keep running past a failure
+# here, so a chroot-only error cannot hide a later step's packages.
+probe_first_boot() {
+  [[ $hardware_setup == deferred ]] || return 0
+  local top=$work/build-top probe=$work/build-top/@first-boot-probe requests
+  [[ -e $probe ]] && { btrfs subvolume delete "$probe" >/dev/null || fail "could not remove an old first-boot probe"; }
+  btrfs subvolume snapshot "$top/@" "$probe" >>"$logs/first-boot-probe.log" 2>&1 ||
+    fail "could not snapshot the image for the first-boot probe"
+  mv "$probe/usr/bin/pacman" "$probe/usr/bin/pacman.image"
+  probe_pacman /var/tmp/first-boot-probe.requests /usr/bin/pacman.image >"$probe/usr/bin/pacman"
+  chmod 0755 "$probe/usr/bin/pacman"
+  : >"$probe/var/tmp/first-boot-probe.requests"
+  isolated_loops=0 isolated_chroot "$probe" unshare --net env -i PATH=/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/bin \
+    HOME=/root TERM=dumb LANG=C.UTF-8 OMARCHY_PATH=/usr/share/omarchy OMARCHY_INSTALL=/usr/share/omarchy/install \
+    OMARCHY_INSTALL_USER= OMARCHY_IMAGE_DEFERRED_HARDWARE=1 OMARCHY_IMAGE_BOOT_REBUILD=/var/lib/omarchy/image/boot-rebuild \
+    /bin/bash -c '
+      while IFS= read -r step; do
+        [[ -n $step ]] || continue
+        echo "== $step"
+        [[ $step == install/hardware/*.sh && $step != *..* && ! -L $OMARCHY_PATH/$step ]] || { echo "refused"; exit 1; }
+        [[ -f $OMARCHY_PATH/$step ]] || { echo "not shipped"; continue; }
+        timeout 600 /bin/bash -c "source \"\$1\"" bash "$OMARCHY_PATH/$step" </dev/null
+        echo "== $step exit $?"
+      done </var/lib/omarchy/image/deferred-steps' >>"$logs/first-boot-probe.log" 2>&1 ||
+    fail "the first-boot probe did not run (logs/first-boot-probe.log)"
+  requests=$(<"$probe/var/tmp/first-boot-probe.requests") || fail "the first-boot probe lost its record"
+  btrfs subvolume delete "$probe" >>"$logs/first-boot-probe.log" 2>&1 || fail "could not remove the first-boot probe"
+  [[ -z $requests ]] || fail "first boot would need the network: its hardware steps ask pacman for $(paste -sd';' - <<<"$requests") (logs/first-boot-probe.log)"
+}
+
+# The Mac boots Limine from the moment the install finishes. The Mac's boot
+# setup runs its console leaf first (it adds the root-device wait to the
+# command line in /etc/default/grub, which the Limine line is derived from),
+# then the Limine gate is armed and the Limine leaf activates it: the same
+# activation an installed Mac runs, here once, in the image, with
+# OMARCHY_MAC_IMAGE_BUILD cleared. No GRUB is installed or run.
+#
+# omarchy-mac-boot owns the leaves and runs them as the lifecycle dispatcher's
+# setup-boot operation (omacom/omarchy#13362 and later). That operation runs
+# both leaves, and the Limine leaf does nothing without the gate, so it runs
+# once before the gate (the console settings) and once after (the console leaf
+# finds nothing to change; Limine is activated). A runtime whose dispatcher
+# predates setup-boot, or a boot package without it, keeps the leaves the
+# runtime carries in install/hardware/apple, sourced as before.
+boot_setup_mode() {
+  local entry=/usr/lib/omarchy/mac-boot/setup-boot dispatcher=/usr/bin/omarchy-lifecycle-dispatch leaf resolved status
+  if [[ -e $target$entry && -x $target$dispatcher ]]; then
+    status=0
+    resolved=$(isolated_chroot "$target" "$dispatcher" --resolve setup-boot 2>>"$logs/limine-boot.log") || status=$?
+    if ((status == 0)) && [[ $resolved == "$entry" ]]; then
+      echo dispatch
+      return 0
+    fi
+    # 2 is the dispatcher's usage error: it has no setup-boot operation.
+    ((status == 2)) || fail "the runtime's dispatcher does not resolve setup-boot to $entry (logs/limine-boot.log)"
+  fi
+  for leaf in grub-console.sh limine-boot.sh; do
+    [[ -f $target/usr/share/omarchy/install/hardware/apple/$leaf ]] ||
+      fail "the image has no Apple boot setup: neither omarchy-mac-boot's setup-boot operation nor the runtime's $leaf"
+  done
+  echo leaves
+}
+
+activate_limine() {
+  local root_device identity mode
+  root_device=$(findmnt -n -o SOURCE --target "$target" | sed 's/\[.*//')
+  mount_api
+  : >"$logs/limine-boot.log"
+  [[ ! -e $target/var/lib/omarchy/limine.enabled ]] || fail "the Limine gate is set before the boot setup ran"
+  mode=$(boot_setup_mode) || exit 1
+  echo "boot setup: $mode" >>"$logs/limine-boot.log"
+  isolated_chroot "$target" env -i PATH=/usr/share/omarchy/bin:/usr/local/sbin:/usr/local/bin:/usr/bin \
+    HOME=/root TERM=dumb LANG=C.UTF-8 OMARCHY_PATH=/usr/share/omarchy BOOT_PART=/boot EFI_PART=/boot/efi \
+    /bin/bash -eE -s -- "$root_device" "$ROOT_UUID" "$mode" >>"$logs/limine-boot.log" 2>&1 <<'SCRIPT' ||
+set -euo pipefail
+link=/dev/disk/by-uuid/$2
+mkdir -p /dev/disk/by-uuid
+[[ ! -e $link ]] || [[ $(readlink -f "$link") == "$(readlink -f "$1")" ]] || { echo "$link names another device" >&2; exit 1; }
+ln -sfn "$1" "$link"
+trap 'rm -f "$link"' EXIT
+if [[ $3 == dispatch ]]; then
+  /usr/bin/omarchy-lifecycle-dispatch setup-boot
+  install -Dm644 /dev/null /var/lib/omarchy/limine.enabled
+  /usr/bin/omarchy-lifecycle-dispatch setup-boot
+else
+  # The runtime's leaves reach for sudo, which clears the environment;
+  # everything here is already root, so a sudo that execs its arguments
+  # stands in.
+  sudo() { "$@"; }
+  export -f sudo
+  source "$OMARCHY_PATH/install/hardware/apple/grub-console.sh"
+  install -Dm644 /dev/null /var/lib/omarchy/limine.enabled
+  source "$OMARCHY_PATH/install/hardware/apple/limine-boot.sh"
+fi
+SCRIPT
+    fail "the Limine activation failed (logs/limine-boot.log)"
+  unmount_api
+  [[ -s $target/boot/efi/limine.conf ]] || fail "the image has no Limine menu (logs/limine-boot.log)"
+  [[ -s $target/boot/efi/EFI/Linux/omarchy_$KERNEL.efi ]] ||
+    fail "the image has no $KERNEL UKI for Limine (logs/limine-boot.log)"
+  cmp -s "$target/usr/share/limine/BOOTAA64.EFI" "$target/boot/efi/EFI/BOOT/BOOTAA64.EFI" ||
+    fail "the U-Boot slot does not carry Limine (logs/limine-boot.log)"
+  verify_uki_cmdline
+  # limine-entry-tool gives an empty /etc/machine-id a value and keys its
+  # history directory on the ESP by it. The image ships neither: the Mac
+  # takes its own identity on the first boot, and the leaf rewrites the menu
+  # for it.
+  : >"$target/etc/machine-id"
+  while read -r identity; do
+    [[ -n $identity ]] || continue
+    rm -rf "${target:?}/boot/efi/$identity"
+  done < <(grep -o 'machine-id=[0-9a-f]\{32\}' "$target/boot/efi/limine.conf" | cut -d= -f2 | sort -u)
+  sed -i '/^comment: machine-id=/d' "$target/boot/efi/limine.conf"
+  mkdir -p "$target/boot/efi/omarchy"
+}
+
+# The UKI embeds the command line limine-entry-tool composes from
+# /etc/default/limine and its drop-ins. The image's checkers read those files
+# without running image tools; here the image's own tool says what the UKI must
+# carry. Its answer stays in the builder's work directory, outside the image.
+verify_uki_cmdline() {
+  local expected=$work/limine-cmdline
+  : >"$logs/limine-cmdline.log"
+  isolated_chroot "$target" limine-entry-tool --get-cmdline "$KERNEL" --no-mutex --no-hooks 2>>"$logs/limine-cmdline.log" |
+    tail -n 1 >"$expected" ||
+    fail "limine-entry-tool cannot compose the $KERNEL command line (logs/limine-cmdline.log)"
+  python3 "$ROOT/builder/apple_limine.py" built-cmdline "$target/boot/efi/EFI/Linux/omarchy_$KERNEL.efi" "$expected" \
+    >>"$logs/limine-cmdline.log" 2>&1 ||
+    fail "the $KERNEL UKI does not carry limine-entry-tool's command line (logs/limine-cmdline.log)"
+}
+
+# Every installed package, traced to the pinned database that lists it and
+# the archive bytes that database names, from the build's package cache.
+record_packages() {
+  python3 "$ROOT/builder/package_record.py" --root "$target" --repositories "$repos" \
+    --order "$(repositories | awk '{ print $1 }' | paste -sd, -)" --cache /cache \
+    --candidates "$candidates/import.json" >"$work/packages" 2>>"$logs/packages.log" ||
+    fail "the installed packages do not trace to the pinned databases (logs/packages.log)"
+  # A channel image also holds every package it took from the channel itself,
+  # not only the set, to the pinned database and the Omarchy package key.
+  [[ $(set_kind) != channel ]] ||
+    python3 "$ROOT/builder/channel_set.py" verify-installed --db /dbs/omarchy.db --db-sha256 "$(field omarchy_db_sha256)" \
+      --records "$work/packages" --cache /cache >>"$logs/packages.log" 2>&1 ||
+    fail "a package from the Omarchy channel is not signed by the Omarchy package key (logs/packages.log)"
+}
+
+# The finished root is copied into a fresh image sized to its content, so
+# nothing deleted during the build is left in its free space; growfs fills the
+# partition on first boot.
+seal_images() {
+  local build_top=$work/build-top final=$work/final used=0 bytes subvolume size free
+  cleanup_target
+  # @factory is a snapshot of @ inside the final image, so it costs no space here.
+  for subvolume in @ @home @log @pkg; do
+    [[ -d $build_top/$subvolume ]] || fail "the build root has no $subvolume"
+    bytes=$(du -s --apparent-size -B1 "$build_top/$subvolume" | cut -f1)
+    used=$((used + bytes))
+  done
+  size=$(( (used + used / 4 + 2 * 1024 * 1024 * 1024 + 1048575) / 1048576 * 1048576 ))
+  ((size <= ROOT_SIZE)) || fail "the root needs $size bytes, more than the $ROOT_SIZE-byte partition"
+  mkdir -p "$final" "$work/final-root" "$work/final-boot"
+  truncate -s "$size" "$final/root.img"
+  make_root_fs "$final/root.img"
+  mount_image "$final/root.img" "$work/final-root" compress=zstd
+  for subvolume in @ @home @log @pkg; do
+    btrfs subvolume create "$work/final-root/$subvolume" >/dev/null
+    [[ $subvolume != @ ]] || carry_snapshots_subvolume "$build_top/@" "$work/final-root/@"
+    cp -a "$build_top/$subvolume/." "$work/final-root/$subvolume/"
+  done
+  seal_factory "$work/final-root"
+  btrfs filesystem sync "$work/final-root"
+  free=$(btrfs filesystem usage -b "$work/final-root" 2>/dev/null | awk '/Free \(estimated\)/ { print $3; exit }')
+  [[ $free =~ ^[0-9]+$ ]] && ((free >= 512 * 1024 * 1024)) || fail "the sealed root has too little free space ($free)"
+  umount "$work/final-root"
+  umount "$build_top"
+
+  truncate -s "$BOOT_SIZE" "$final/boot.img"
+  make_boot_fs "$final/boot.img"
+  mount_image "$final/boot.img" "$work/final-boot"
+  cp -a "$work/boot-tree/." "$work/final-boot/"
+  umount "$work/final-boot"
+  e2fsck -fn "$final/boot.img" >/dev/null || fail "the sealed boot image does not check clean"
+  btrfs check --readonly "$final/root.img" >/dev/null 2>&1 || fail "the sealed root image does not check clean"
+  cleanup
+}
+
+# Snapper's /.snapshots, when the runtime's setup made it here, is a subvolume
+# nested in @. A file copy would flatten it into a plain directory, and snapper
+# on the Mac would then fail, so the sealed @ gets its own subvolume before the
+# copy fills in its mode. It must be empty: the build's snapshots never ship.
+# (@factory, a snapshot of @, carries it as an empty directory, which a factory
+# reset turns back into a subvolume.)
+carry_snapshots_subvolume() {
+  local from=$1/.snapshots to=$2/.snapshots
+  [[ -e $from || -L $from ]] || return 0
+  [[ -d $from && ! -L $from ]] && btrfs subvolume show "$from" >/dev/null 2>&1 ||
+    fail "/.snapshots in the build root is not a btrfs subvolume"
+  [[ -z $(ls -A "$from") ]] || fail "/.snapshots in the build root holds snapshots"
+  btrfs subvolume create "$to" >/dev/null || fail "could not create /.snapshots in the sealed root"
+}
+
+# Keeps the boot and ESP trees, then unmounts the build root's subvolumes,
+# leaving the top level mounted for the copy.
+cleanup_target() {
+  kill_rooted_in "$target"
+  sync
+  mkdir -p "$work/boot-tree" "$work/final/esp"
+  cp -a "$target/boot/efi/." "$work/final/esp/"
+  mkdir -p "$work/final/esp/omarchy"
+  umount "$target/boot/efi"
+  cp -a "$target/boot/." "$work/boot-tree/"
+  umount -R "$target"
+}
+
+payload_name() {
+  local date lane_name=""
+  date=$(field resolved_at | cut -c1-10 | tr - .)
+  # A lab image's payload says so in its name (mac-image-check PAYLOAD_NAME).
+  [[ $profile == release ]] || lane_name=$lane-$profile
+  printf 'omarchy-%s-aarch64-apple-silicon-mac-%s-os-package.zip\n' "$date" "${lane_name:-$lane}"
+}
+
+write_installer_data() {
+  jq -S -n --arg package "$1" --argjson esp "$ESP_SIZE" --argjson boot "$BOOT_SIZE" --argjson root "$ROOT_SIZE" \
+    --arg volume_id "$ESP_VOLUME_ID" \
+    --arg recovery_app_manifest "$(field recovery_app_manifest_sha256)" \
+    --args '{os_list: [{
+      name: "Omarchy", default_os_name: "Omarchy", omarchy_target: "apple-silicon-full-os",
+      boot_object: "m1n1.bin", next_object: "m1n1/boot.bin", package: $package, icon: "omarchy-volume.icns",
+      supported_fw: $ARGS.positional,
+      partitions: [
+        {name: "EFI", type: "EFI", size: "\($esp)B", format: "fat", volume_id: $volume_id,
+          copy_firmware: true, copy_installer_data: true, source: "esp"},
+        {name: "Boot", type: "Linux", size: "\($boot)B", image: "boot.img"},
+        {name: "Root", type: "Linux", size: "\($root)B", expand: true, image: "root.img"}]}
+      + (if $recovery_app_manifest != "" then {recovery_gui: "omarchy-native-v1"} else {} end)]}' \
+    "${SUPPORTED_FW[@]}" >"$2"
+}
+
+# The key a reproduced build must match: every installed package's name,
+# version and archive sha256.
+package_set_sha256() {
+  awk -F'|' '{ print $1 "|" $2 "|" $5 }' "$work/packages" | LC_ALL=C sort | sha256sum | cut -d' ' -f1
+}
+
+# PROVENANCE, on standard output.
+write_provenance() {
+  local zip=$1 name path
+  require_build_identity
+  {
+    printf 'format=2\nkind=mac-image\nlane=%s\nkernel=%s\nplatform=%s\n' "$lane" "$KERNEL" "$PLATFORM"
+    printf 'builder_commit=%s\nbuilder_tree_clean=%s\nworkflow_run=%s\n' \
+      "$MAC_IMAGE_BUILDER_COMMIT" "$MAC_IMAGE_BUILDER_CLEAN" "$MAC_IMAGE_WORKFLOW_RUN"
+    printf 'builder_image=%s\n' "$MAC_IMAGE_BUILDER_IMAGE"
+    printf 'inputs_sha256=%s\n' "$(sha256_of /inputs)"
+    sed 's/^/input./' /inputs
+    for name in "${TOOLCHAIN[@]}"; do
+      printf 'toolchain=%s\n' "$(pacman -Q "$name" | tr ' ' '|')"
+    done
+    installed_set '"candidate=\(.name)|\(.version)|\(.filename)|\(.sha256)"'
+    jq -r '.packages[] | select(.group == "stage1") | "stage1_source=\(.name)|\(.version)|\(.filename)|\(.sha256)"' \
+      "$candidates/import.json"
+    jq -r '.packages[] | select(.group == "runtime" and .source_commit != null) | "candidate_source=\(.name)|\(.source_commit)"' \
+      "$candidates/import.json"
+    printf 'hardware_setup=%s\n' "$hardware_setup"
+    printf 'test_image_pin=%s\n' "$test_image_pin"
+    [[ $profile == release ]] || printf 'profile=%s\nlab_access_sha256=%s\n' "$profile" "$lab_access_sha256"
+    while read -r name; do
+      [[ -z $name ]] || printf 'unavailable=%s\n' "$name"
+    done <"$work/unavailable"
+    printf 'package_set_sha256=%s\n' "$package_set_digest"
+    printf 'built=%s\n' "$built"
+    printf 'package_count=%s\n' "$(wc -l <"$work/packages")"
+    awk '{ printf "package=%d|%s\n", NR, $0 }' "$work/packages"
+    for name in boot.img root.img; do
+      printf 'image=%s|%s|%s\n' "$name" "$(stat -c %s "$work/final/$name")" "$(sha256_of "$work/final/$name")"
+    done
+    (cd "$work/final" && find esp -type f | LC_ALL=C sort) | while read -r path; do
+      printf 'member=%s|%s|%s\n' "$path" "$(stat -c %s "$work/final/$path")" "$(sha256_of "$work/final/$path")"
+    done
+    printf 'member=omarchy-volume.icns|%s|%s\n' "$(stat -c %s "$ROOT/builder/omarchy-volume.icns")" "$ICON_SHA256"
+    printf 'installer_data_sha256=%s\n' "$(sha256_of /out/installer_data.json)"
+    printf 'inspection_sha256=%s\n' "$(sha256_of /out/INSPECTION)"
+    printf 'payload=%s|%s|%s\n' "${zip##*/}" "$(stat -c %s "$zip")" "$(sha256_of "$zip")"
+  }
+}
+
+# The inputs IMAGE names (mac-image-check IMAGE_INPUTS): a channel image names
+# its set and the channel database's sha256 in place of the candidate set's.
+image_inputs() {
+  if [[ $(set_kind) == channel ]]; then
+    echo channel_set channel_signer channel_manifest_sha256 omarchy_channel omarchy_db_sha256
+  else
+    echo candidate_set candidate_source_commit candidate_signer candidate_receipt_sha256 \
+      candidate_manifest_sha256 omarchy_channel
+  fi
+  if [[ -n $(field release_tag) ]]; then
+    echo release_tag mac_revision
+  fi
+  if [[ -n $(field recovery_app_manifest_sha256) ]]; then
+    echo recovery_app_manifest_sha256
+  fi
+}
+
+# IMAGE, on standard output.
+write_image() {
+  local key
+  require_build_identity
+  {
+    printf 'format=2\nlane=%s\nplatform=%s\nbuilder_commit=%s\nbuilder_tree_clean=%s\n' \
+      "$lane" "$PLATFORM" "$MAC_IMAGE_BUILDER_COMMIT" "$MAC_IMAGE_BUILDER_CLEAN"
+    for key in $(image_inputs); do
+      printf '%s=%s\n' "$key" "$(field "$key")"
+    done
+    printf 'hardware_setup=%s\n' "$hardware_setup"
+    printf 'test_image_pin=%s\n' "$test_image_pin"
+    [[ $profile == release ]] || printf 'profile=%s\nlab_access_sha256=%s\n' "$profile" "$lab_access_sha256"
+    printf 'package_set_sha256=%s\n' "$package_set_digest"
+    printf 'built=%s\n' "$built"
+    (cd "$work/final" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while read -r path; do
+      printf 'image_sha256=%s|%s\n' "$path" "$(sha256_of "$work/final/$path")"
+    done
+    printf 'input_digest=%s\n' "$(sha256_of /inputs)"
+  }
+}
+
+# Runs FUNCTION in the background under job control, so a stop (docker stop,
+# Ctrl-C) reaches these traps at once rather than after the current step: they
+# stop the whole step, then cleanup unmounts and detaches.
+run_interruptible() {
+  trap 'interrupted 130' INT
+  trap 'interrupted 143' TERM
+  trap 'interrupted 129' HUP
+  set -m
+  "$@" &
+  body=$!
+  set +m
+  wait "$body"
+}
+
+interrupted() {
+  local second
+  echo "build-mac-image: interrupted; cleaning up" >&2
+  if [[ -n $body ]]; then
+    kill -TERM -- "-$body" 2>/dev/null || true
+    for second in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 -- "-$body" 2>/dev/null || break
+      sleep 1
+    done
+    kill -KILL -- "-$body" 2>/dev/null || true
+  fi
+  exit "$1"
+}
+
+container_main() {
+  (($# == 0)) || usage_error "--in-container takes no arguments"
+  lane=$(field omarchy_channel)
+  if [[ -d $lab_access_dir ]]; then
+    [[ $lane == edge ]] || fail "a lab image is built for the edge lane only"
+    profile=lab
+  fi
+  [[ -d /out && -z $(ls -A /out) ]] || fail "/out is not an empty directory"
+  [[ $(sha256_of "$ROOT/builder/omarchy-volume.icns") == "$ICON_SHA256" ]] || fail "the volume icon changed"
+  [[ -f "$candidates/import.json" ]] || fail "the candidate set was not imported"
+  mkdir -p "$logs"
+  trap 'cleanup; cp -r "$logs" /out/' EXIT
+  make_loop_nodes
+  run_interruptible build_payload
+}
+
+build_payload() {
+  local zip started=$SECONDS
+  step() { printf '[%4ds] %s\n' "$((SECONDS - started))" "$1"; }
+  step "preparing the toolchain from Arch Linux ARM"
+  prepare_toolchain
+  # The host checked /inputs before starting the container; checking again needs
+  # the toolchain's python3 (channel_set.py lane), so it waits for it.
+  bash "$ROOT/bin/mac-image-inputs" check /inputs >/dev/null || fail "/inputs is not the checked inputs record"
+  [[ $(field format) == 3 ]] ||
+    fail "/inputs is a format 2 inputs record, which pins asahi-alarm: build it with the builder that resolved it (its IMAGE's builder_commit, or mac-image.yml's builder-ref), or resolve a new record"
+  step "publishing $(set_name) as [omarchy-candidates]"
+  read_repository_order
+  step "repository order: omarchy-candidates ${repository_order[*]}"
+  prepare_repositories
+  read_apple_list
+  render_config "$repos" /cache >"$work/build.conf"
+  step "creating the images"
+  create_images
+  place_databases
+  step "resolving the package set against the pinned databases"
+  precheck_transaction
+  step "installing the base system and omarchy-settings"
+  install_settings
+  write_image_target
+  step "installing the runtime"
+  install_runtime
+  step "installing the Apple set"
+  install_apple_set
+  step "setting up and finalizing the image"
+  configure_image
+  step "sealing root.img and boot.img"
+  seal_images
+  step "inspecting the images"
+  python3 "$ROOT/bin/mac-image-check" image "$lane" "$work/final/root.img" "$work/final/boot.img" "$work/final/esp" \
+    --candidates "$candidates" --report /out/INSPECTION --profile "$profile" ||
+    fail "the images do not pass inspection (INSPECTION)"
+  step "packaging"
+  zip=/out/$(payload_name)
+  install -m 0444 "$ROOT/builder/omarchy-volume.icns" "$work/final/omarchy-volume.icns"
+  mkdir -p "$work/final/esp/omarchy"
+  find "$work/final" -exec touch -h -d "$(field resolved_at)" {} +
+  (cd "$work/final" && bsdtar --format zip -cf "$zip" esp boot.img root.img omarchy-volume.icns)
+  write_installer_data "${zip##*/}" /out/installer_data.json
+  python3 "$ROOT/bin/mac-image-check" payload "$lane" "$zip" /out/installer_data.json --profile "$profile" ||
+    fail "the payload does not pass the layout check"
+  write_provenance "$zip" >/out/PROVENANCE
+  write_image >/out/IMAGE
+  cp /inputs /out/inputs
+  python3 "$ROOT/bin/mac-image-check" descriptor "$lane" /out || fail "IMAGE does not pass the descriptor check"
+  python3 "$ROOT/bin/mac-image-check" provenance "$lane" /out || fail "PROVENANCE does not pass the provenance check"
+  step "done: ${zip##*/} is $(stat -c %s "$zip") bytes, root.img $(stat -c %s "$work/final/root.img") bytes"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  if [[ ${1:-} == --isolated-chroot ]]; then
+    shift
+    work=${OMARCHY_ISOLATED_WORK:-/work}
+    target=${OMARCHY_ISOLATED_ROOT:?}
+    isolated_loops=${OMARCHY_ISOLATED_LOOPS:-1}
+    api_mounts=()
+    prepare_isolated_api "$target" 0
+    if findmnt -n "$target/proc" >/dev/null 2>&1; then
+      umount -R "$target/proc"
+    fi
+    mkdir -p "$target/proc"
+    mount -t proc -o nosuid,noexec,nodev proc "$target/proc" || fail "could not mount a namespaced /proc"
+    mask_host_hardware "$target"
+    exec chroot "$target" "$@"
+  elif [[ ${1:-} == --in-container ]]; then
+    shift
+    container_main "$@"
+  else
+    host_main "$@"
+  fi
+fi

@@ -14,7 +14,7 @@ jobs:
     env:
       XCODEBUILDMCP_SENTRY_DISABLED: 'true'
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - name: Install pinned native build driver
@@ -78,7 +78,7 @@ jobs:
       - name: Require clean source formatting
         if: always()
         run: test '${{ steps.format.outcome }}' = success
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
           name: native-ui-review-evidence
@@ -87,7 +87,7 @@ jobs:
       - name: Preserve the interactive preview executable modes
         run: |
           tar -czf "$RUNNER_TEMP/omarchy-ui-preview.tar.gz" -C "$RUNNER_TEMP/preview" 'Omarchy Installer.app'
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: omarchy-ui-preview
           path: ${{ runner.temp }}/omarchy-ui-preview.tar.gz
