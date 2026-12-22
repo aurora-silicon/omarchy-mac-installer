@@ -2,16 +2,17 @@
 
 > Draft notes for a future pull request to `omacom/omarchy-mac-installer`. Nothing has been proposed yet. Delete this file before opening one.
 
-This branch replaces the app, engine and release scripts in this repository with the Aurora Installer source, built with its Omarchy front end. The product is still **Omarchy Installer**, `org.omarchy.installer`, signed by the same team, and it installs only Omarchy.
+This branch replaces the app and its engine in this repository with the Aurora Installer source, built with its Omarchy front end. The product is still **Omarchy Installer**, `org.omarchy.installer`, signed by the same team, and it installs only Omarchy.
 
-The branch starts from `main` at `c30158b5` and imports [aurora-installer `399ebc75`](https://github.com/aurora-silicon/aurora-installer/commit/399ebc7594c65d71cd6023ee856e080e3714a06f). This repository's history stays underneath, and `LICENSE` keeps both MIT copyright lines.
+The branch is up to date with `main` at `04749cfe` and carries [aurora-installer 0.2.0 Beta 3](https://github.com/aurora-silicon/aurora-installer/releases/tag/v0.2.0-beta.3) (`76027306`). This repository's history stays underneath, and `LICENSE` keeps both MIT copyright lines.
 
 ## Decide first
 
-1. **Whose images and catalogs?** As built, the app installs the Omarchy image that Aurora publishes from [omarchy-aurora](https://github.com/aurora-silicon/omarchy-aurora), using catalogs signed with Aurora's key. It can't read this repository's schema-4 catalogs. Shipping your own images means publishing schema-5 catalogs, then changing the trust root and catalog URLs in `macOS/Packaging/identity.conf` and `macOS/Release/`.
-2. **What happens to the image and catalog pipeline?** This branch removes the image builder and the catalog, promotion, mirror and acceptance workflows. They remain in history. If you keep publishing images from here, they need to come back and learn schema 5.
+1. **When do you switch to your own images?** The app installs the Omarchy image that Aurora publishes from [omarchy-aurora](https://github.com/aurora-silicon/omarchy-aurora), from catalogs signed with Aurora's key. That is meant to last only until your images match ours. Then `macOS/scripts/use-image-source omacom` switches the app over. It refuses until you publish schema 5 catalogs; yours are schema 4 today. [What the app needs](docs/image-pipeline.md#switch-the-app-to-omacoms-images).
+2. **When does your image pipeline run again?** It is still here, at the same paths, but switched off. To switch it back on: `gh variable set OMARCHY_IMAGE_PIPELINE --body on`. While it is off, people on 2.4.2 get no new images. If you merge this before your 2.4.2 users have moved, switch it on straight away.
 3. **Which channel is the default?** Aurora has no Stable or Edge catalog for Omarchy today, only Beta and Nightly. The app opens on Beta. Release 2.4.2 opens on Stable.
-4. **Which Macs?** Aurora's catalog enables 65 models, and 56 of them carry a caution because they lack a qualified install. Your Stable catalog offers 35.
+4. **Which Macs?** Aurora's catalog lists 65 models and offers 64: the MacBook Neo is held back. 54 of the 65 carry a caution because they lack a qualified install. Your Stable catalog offers 35.
+5. **Do you want install statistics?** New in Beta 3: a switch on the Ready to install page, off by default, sends one anonymous report to Aurora Silicon's collector. The text names Aurora Silicon. Keep it, point it at your own collector, or remove it.
 
 ## What changes
 
@@ -19,7 +20,7 @@ The branch starts from `main` at `c30158b5` and imports [aurora-installer `399eb
 | --- | --- | --- |
 | Engine | Python, downloaded as an archive | Swift, compiled into the app and helper |
 | Catalogs | Schema 4, Omacom key, `mac.omarchy.org` | Schema 5, Aurora key, `aurorasilicon.org` |
-| Source layout | Repository root | `macOS/` |
+| Source layout | Repository root | `macOS/`; your image pipeline stays at the root |
 | Channels | Stable, RC, Edge | Stable, Beta, Nightly, Edge |
 | Encryption | Chosen for first boot | On by default; Command-E turns it off or on |
 
@@ -32,6 +33,9 @@ What the app does:
 - The macOS files needed for the boot volume start downloading when the app opens.
 - The installer log records how long each stage took.
 - A native Recovery app finishes the boot setup.
+- After a restart in the middle of an installation, the app offers to start its helper again and continues from where it stopped.
+- The release channel menu is on the first page and says when a channel has no build for this Mac.
+- The startup disk is called "Omarchy", as in 2.4.2.
 
 ## Speed
 
@@ -64,22 +68,20 @@ The certificate must belong to team `T2C384FJBD`, which `identity.conf` already 
 
 ## Tested
 
-At `d59f4a92`, on a hosted macOS 26 runner:
-
-- [All checks pass](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/50803385721): 1,999 debug and 1,977 release XCTest tests, 15 and 13 of them skipped, plus the Recovery build, formatting and portable checks. The run also has screenshots of the simulated flow.
-- [The ad hoc DMG builds](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/50803390181), and the app in it opens on the Omarchy welcome screen. That was a virtual Mac.
+- [The ad hoc DMG builds](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/51066090053) from `0371cc6b`, and the app in it opens on the Omarchy welcome screen. That was a virtual Mac on a hosted macOS 26 runner. Commits after it change only tests, CI and this file.
+- [The portable checks and the source checks of your image pipeline pass](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/51071107406). The pipeline itself has not been run from this branch.
+- **Pending:** the Swift tests for this update are waiting for a macOS runner in the same run. The version before it, built on an older aurora-installer, [passed them](https://github.com/aurora-silicon/omarchy-mac-installer/actions/runs/50803385721).
 
 ## Not tested
 
 - No install has been run with this build. The ad hoc image can't start its helper, so that needs a signed build and a spare Mac.
-- Installing over, removing or resetting an Omarchy that 2.4.2 installed. Both apps use `org.omarchy.installer` and `/var/db/org.omarchy.installer`.
+- Installing over, removing or resetting an Omarchy that 2.4.2 installed. Both name the startup disk "Omarchy", and unit tests cover recognizing it. Both apps use `org.omarchy.installer` and `/var/db/org.omarchy.installer`.
 - Updating from 2.4.2, including replacing its privileged helper.
 - Your recent fixes. The Recovery and removal fixes in 2.4.1 and 2.4.2 were not ported one by one, so check each against this code.
 
 ## Smaller questions
 
 - **Name:** the app is "Omarchy Installer", but its window says "Omarchy Mac Installer". Which one?
-- **Startup name:** new installs appear as "Aurora Omarchy" in Startup Options. Should that be "Omarchy"?
 - **Recovery:** the Recovery app is still called "Aurora Installer", because published images and existing installs look for that name. Renaming it needs matching images.
 - **Credit:** every screen has a "Powered by Aurora" mark. Keep it?
 - **Version:** 2.5.0 is a placeholder.
