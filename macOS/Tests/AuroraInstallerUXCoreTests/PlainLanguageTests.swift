@@ -382,11 +382,16 @@
     }
 
     func testChannelMenuLockReasonExplainsEveryLockedStateAndClearsWhenReady() {
+      // The Choose page has no session yet and needs none.
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil))
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
-          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil),
-        "Choose a distribution first to pick a channel")
+          isSimulation: false, channelResolved: false, sessionCanChangeChannel: nil),
+        "Checking this Mac and available channels…")
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: false, removalNeedsReview: false, showsRemoval: true,
@@ -434,6 +439,27 @@
         PlainLanguage.channelMenuLockReason(
           choosingSystem: false, removalNeedsReview: false, showsRemoval: false,
           isSimulation: false, channelResolved: true, sessionCanChangeChannel: true))
+    }
+
+    func testTheChoosePageSaysWhenAChannelHasNoBuild() {
+      func line(_ availability: ReleaseChannelAvailability?) -> String? {
+        PlainLanguage.channelHasNoBuild(
+          .edge, of: "Debian Testing", desktop: "GNOME", availability: availability)
+      }
+      XCTAssertEqual(
+        line(.notPublished),
+        "Edge has no build of Debian Testing with GNOME yet. Choose another channel from the Release channel menu."
+      )
+      XCTAssertEqual(line(.noRelease), line(.notPublished))
+      XCTAssertEqual(
+        line(.modelUnavailable(supportedDeviceIdentifiers: ["apple,j274"])),
+        "Edge has no build of Debian Testing with GNOME for this Mac yet. Choose another channel from the Release channel menu."
+      )
+      // Unknown is not "no build".
+      XCTAssertNil(line(nil))
+      XCTAssertNil(line(.available))
+      XCTAssertNil(line(.checkFailed(.network)))
+      XCTAssertNil(line(.checkFailed(.verification)))
     }
 
     func testAllFourPublicChannelsAppearInOrderAndStaySelectable() {
@@ -883,6 +909,29 @@
           technicalDetail: "detail")
         XCTAssertEqual(display.remedy, "Update the installer and choose Check again.")
       }
+      // A non-credential bless startup selection failure keeps its own explanation
+      // and stays retryable without claiming the macOS password was wrong.
+      let startupNotice = EngineFailureNotice(
+        reason: .recoveryPreparation, exitStatus: 1, diskUnchanged: false,
+        summary: "macOS couldn't set Aurora as the startup disk: BYErrorDomain Code=410")
+      let startupDisplay = PlainLanguage.failure(
+        for: EngineXPCSubmissionError.engineFailed(startupNotice),
+        retryRecoveryAvailable: true)
+      XCTAssertEqual(
+        startupDisplay.headline, "macOS couldn’t select Aurora as the startup disk")
+      XCTAssertTrue(startupDisplay.retryRecoveryAvailable)
+      XCTAssertTrue(startupDisplay.plainDetail.contains("password was accepted"))
+      XCTAssertTrue(startupDisplay.plainDetail.contains("BYErrorDomain Code=410"))
+      XCTAssertFalse(startupDisplay.remedy?.contains("password you used before") == true)
+
+      // Post-reboot stopped helper messaging stays actionable without saying "Quit and open again".
+      let stopped = PlainLanguage.savedInstallationHelperStopped(switchedOff: false)
+      XCTAssertEqual(stopped.headline, "The installer helper stopped")
+      XCTAssertTrue(stopped.remedy?.contains(PlainLanguage.startHelperToResumeAction) == true)
+      let switchedOff = PlainLanguage.savedInstallationHelperStopped(switchedOff: true)
+      XCTAssertEqual(switchedOff.headline, "The installer helper is turned off")
+      XCTAssertTrue(switchedOff.remedy?.contains(PlainLanguage.startHelperToResumeAction) == true)
+
       // A run that may have changed the disk keeps the careful remedy.
       let changed = PlainLanguage.engineFailure(
         EngineFailureNotice(

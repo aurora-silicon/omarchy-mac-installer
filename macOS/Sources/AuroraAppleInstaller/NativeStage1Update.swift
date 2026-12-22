@@ -174,7 +174,9 @@
         "bootMode", "stage2Path", "bootstrap",
       ]
       guard let config = try? JSONSerialization.jsonObject(with: configuration) as? [String: Any],
-        Set(config.keys).subtracting(["allowCustomBootArguments"]) == required,
+        Set(config.keys).subtracting(["allowCustomBootArguments", "installBootMode"]) == required,
+        config["installBootMode"].map({ ($0 as? String).flatMap(BootMode.init(rawValue:)) != nil })
+          ?? true,
         config["schema"] as? Int == 2,
         config["systemUUID"] as? String == binding.systemUUID,
         config["groupUUID"] as? String == binding.groupUUID,
@@ -598,7 +600,7 @@
             "--setBoot", "--device", "/dev/" + volumes.system.identifier,
             "--user", authorization.username, "--stdinpass",
           ], authorization.password + Data([10]), authorization.password)
-      } catch { throw NativeHandoffValidationError.authorizationFailed }
+      } catch { throw NativeRecoveryHandoffPlatform.classifyBlessFailure(error) }
       let selected = try environment.command("/usr/sbin/bless", ["--getBoot", "--plist"])
       guard
         let selection = try PropertyListSerialization.propertyList(from: selected, format: nil)

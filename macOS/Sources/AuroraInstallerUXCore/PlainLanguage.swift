@@ -212,8 +212,13 @@
       "Live progress isn’t available. The installer checks the result when it finishes."
     public static let installPreparing = "Preparing the installation…"
     public static let installMakingRoomStep = "Making room on the disk"
-    /// Shown on the Install screen when making room on the disk has been
-    /// running for over a minute.
+    /// Shown as soon as making room on the disk starts. macOS can stop
+    /// responding while it shrinks its own container: the pointer and every
+    /// app, not only this one.
+    public static let installResizePauseNote =
+      "Your Mac may stop responding for up to a minute while macOS makes room. This is normal."
+    /// Replaces that note when making room on the disk has been running for
+    /// over a minute.
     public static let installResizeSlowReassurance =
       "Shrinking a heavily used macOS container can take 30 to 60 minutes while macOS relocates data blocks. The installer is still working."
     public static let installResizeReassuranceThresholdSeconds: TimeInterval = 60
@@ -572,6 +577,25 @@
       return "\(name) (\(state))"
     }
 
+    /// The Choose page's line when the channel in use has nothing to install
+    /// for the selection on this Mac. `nil` when it does, or when that isn't
+    /// known: a failed check says nothing about the build.
+    public static func channelHasNoBuild(
+      _ channel: ReleaseChannel, of distribution: String, desktop: String?,
+      availability: ReleaseChannelAvailability?
+    ) -> String? {
+      let system = desktop.map { "\(distribution) with \($0)" } ?? distribution
+      switch availability {
+      case .none, .available, .checkFailed: return nil
+      case .noRelease, .notPublished:
+        return
+          "\(badge(for: channel)) has no build of \(system) yet. Choose another channel from the Release channel menu."
+      case .modelUnavailable:
+        return
+          "\(badge(for: channel)) has no build of \(system) for this Mac yet. Choose another channel from the Release channel menu."
+      }
+    }
+
     /// Whether the channel menu lets this item be chosen. Every channel shown
     /// in the menu stays selectable; if a channel has no payload for this Mac,
     /// selecting it explains why in plain words on screen.
@@ -604,7 +628,9 @@
         return "Finish or close Erase Linux to change channels"
       }
       if choosingSystem {
-        return "Choose a distribution first to pick a channel"
+        // No session yet, and none is needed: the choice only picks which
+        // catalog the next page reads.
+        return channelResolved ? nil : "Checking this Mac and available channels…"
       }
       if installationStarted {
         return "Channel can’t be changed after installation starts"
@@ -904,6 +930,16 @@
             : "Check your internet connection, then choose \(retry). The installer picks up where it stopped and reuses what it downloaded."
         )
       case .recoveryPreparation:
+        if !unchanged, NativeInstallerExecutor.isStartupSelectionSummary(notice.summary) {
+          return FailureDisplay(
+            headline: "macOS couldn’t select Aurora as the startup disk",
+            plainDetail:
+              "Your files are installed and your password was accepted, but macOS refused to update the startup disk policy. \(notice.summary)",
+            technicalDetail: technicalDetail,
+            remedy:
+              "Restart macOS, open \(windowTitle) again, and choose \(retry). On a freshly restored Mac, macOS may need one restart before it can create a new boot policy."
+          )
+        }
         return FailureDisplay(
           headline: "Recovery preparation didn’t finish",
           plainDetail: cause,
@@ -1008,6 +1044,27 @@
       )
     }
 
+    public static let startHelperToResumeAction = "Start helper"
+    public static let authorizeStartHelperTitle = "Start the installer helper"
+    public static let authorizeTurnOnAndStartHelper = "Turn on and continue"
+
+    /// Shown when a saved installation exists after a reboot (or after the
+    /// helper was turned off in Login Items) and this build can start the
+    /// helper itself to load the saved job.
+    public static func savedInstallationHelperStopped(switchedOff: Bool) -> FailureDisplay {
+      FailureDisplay(
+        headline: switchedOff
+          ? "The installer helper is turned off"
+          : "The installer helper stopped",
+        plainDetail: switchedOff
+          ? "Your saved installation is safe. The helper was turned off in Login Items, so it needs to be turned back on before \(windowTitle) can check your progress."
+          : "Your saved installation is safe. After a restart, macOS stops the session helper until you start it again.",
+        remedy: switchedOff
+          ? "Choose \(startHelperToResumeAction) to turn the helper back on and check your saved installation."
+          : "Choose \(startHelperToResumeAction) and enter your macOS administrator password to check your saved installation."
+      )
+    }
+
     /// Shown only by builds that cannot install the helper themselves, when
     /// the installer package has not put it in place.
     public static let helperNotInstalled =
@@ -1053,6 +1110,8 @@
         if case .engineFailed(let notice) = error as? EngineXPCSubmissionError,
           notice.reason == .networkUnavailable || notice.reason == .macOSSpaceRequired
             || notice.reason == .earlierInstallationPresent
+            || (notice.reason == .recoveryPreparation
+              && NativeInstallerExecutor.isStartupSelectionSummary(notice.summary))
         {
           let display = engineFailure(notice, technicalDetail: technical)
           return FailureDisplay(

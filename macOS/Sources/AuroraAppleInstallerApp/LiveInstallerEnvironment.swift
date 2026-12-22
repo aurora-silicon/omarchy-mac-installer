@@ -303,6 +303,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var releaseConfiguration: InstallerReleaseConfiguration?
   private let buildProfile = InstallerBuildProfile.current
   private var encryptLinuxDisk = true
+  private var installStatsChoice: Bool?
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch: PayloadPrefetchOrchestrator
   private var plannedPayload: StagedInstallerArtifact?
@@ -327,6 +328,31 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     try lock.withLock {
       guard preparationGeneration == generation else { throw CancellationError() }
     }
+  }
+
+  func installStatsFacts() -> InstallStatsFacts? {
+    let (host, release, channel) = lock.withLock {
+      (hostInspection, reusableAssets?.catalogIdentity.sequence, selectedLane)
+    }
+    guard let host, let release, let installer = InstallerVersion.current() else { return nil }
+    let system = ProcessInfo.processInfo.operatingSystemVersion
+    let macOS =
+      "\(system.majorVersion).\(system.minorVersion)"
+      + (system.patchVersion > 0 ? ".\(system.patchVersion)" : "")
+    return InstallStatsFacts(
+      installer: installer.description, channel: channel, release: release,
+      profile: selection.profileID, model: host.identity.model, chip: host.identity.chip,
+      macOS: macOS)
+  }
+
+  func handOverInstallStatsChoice(_ shares: Bool?) {
+    lock.withLock { installStatsChoice = shares }
+  }
+
+  func sendInstallStats(_ body: Data) async {
+    InstallerLog.progress("Sharing install statistics: \(String(decoding: body, as: UTF8.self))")
+    let sent = await InstallStatsSender.send(body)
+    InstallerLog.progress(sent ? "Install statistics sent" : "Install statistics weren’t sent")
   }
 
   func cancelPlanPreparation() {
@@ -537,7 +563,27 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     guard let host = lock.withLock({ hostInspection }) else {
       return ReleaseChannelReport(availability: [:])
     }
-    let deviceIdentifier = host.identity.deviceIdentifier
+    return await Self.channelReport(
+      for: selection, deviceIdentifier: host.identity.deviceIdentifier, buildProfile: buildProfile)
+  }
+
+  /// The same report before any session exists, for the Release channel menu
+  /// while the person is still choosing a distribution.
+  static func channelReport(for selection: AuroraInstallationSelection) async
+    -> ReleaseChannelReport
+  {
+    guard let identity = try? AppleSiliconHostInspector().inspectIdentity() else {
+      return ReleaseChannelReport(availability: [:])
+    }
+    return await channelReport(
+      for: selection, deviceIdentifier: identity.deviceIdentifier,
+      buildProfile: InstallerBuildProfile.current)
+  }
+
+  private static func channelReport(
+    for selection: AuroraInstallationSelection, deviceIdentifier: String,
+    buildProfile: InstallerBuildProfile
+  ) async -> ReleaseChannelReport {
     let everyChannelFailed = { (error: any Error) in
       ReleaseChannelReport(
         availability: Dictionary(
@@ -547,13 +593,15 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     let configuration: InstallerReleaseConfiguration
     do {
-      configuration = try loadConfiguration()
+      configuration = try releaseConfiguration(for: selection)
     } catch {
       return everyChannelFailed(error)
     }
     let stateDirectory: URL
     do {
-      stateDirectory = try installerWorkspace().state
+      stateDirectory = try installerWorkspace(
+        buildProfile: buildProfile, selection: selection
+      ).state
     } catch {
       return everyChannelFailed(error)
     }
@@ -1199,6 +1247,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     if snapshot.recoveryRetryAvailable {
       _ = try requireMatchingJobDevice(snapshot)
+      if let failure = snapshot.recoveryRetryFailure {
+        return .requiresRecoveryRetry(failure)
+      }
       return .requiresRecoveryAuthorization
     }
     if let failure = snapshot.initialFailureWithoutDiskChanges {
@@ -1228,13 +1279,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     else { return InstallerPendingOptions() }
     do {
       try await client.waitForHelper(attempts: 10)
+    } catch {
+      // The helper isn't running (for example after a reboot), so it hasn't
+      // answered about the saved job; never treat that as a missing job.
+      return InstallerPendingOptions()
+    }
+    do {
       let snapshot = try await client.jobStatus(hint, otherBuild: true)
       let retryAvailable =
         snapshot.recoveryRetryAvailable && (try? requireMatchingJobDevice(snapshot)) != nil
       return InstallerPendingOptions(
         retry: retryAvailable, startOver: snapshot.startOverAvailable == true)
     } catch let error as InstallerJobError where error == .unavailable {
-      // The helper keeps no record of this job: only the hint is left.
+      // The helper answered and keeps no record of this job: only the hint is left.
       return InstallerPendingOptions(startOver: true)
     } catch {
       return InstallerPendingOptions()
@@ -1334,6 +1391,20 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     preparation: @escaping @Sendable (String) -> Void,
     statusDetail: @escaping @Sendable (String?) -> Void
   ) async throws -> CompletionDisplay {
+    try await execute(
+      operation: operation, authorization: authorization, encryptLinuxDisk: encryptLinuxDisk,
+      bootMode: .dualBoot, journal: journal, preparation: preparation, statusDetail: statusDetail)
+  }
+
+  func execute(
+    operation: InstallOperationKind,
+    authorization: MachineOwnerAuthorization,
+    encryptLinuxDisk: Bool,
+    bootMode: BootMode,
+    journal: @escaping @Sendable (Data) -> Void,
+    preparation: @escaping @Sendable (String) -> Void,
+    statusDetail: @escaping @Sendable (String?) -> Void
+  ) async throws -> CompletionDisplay {
     let activity = InstallerActivityToken(reason: "Installing Aurora")
     defer { activity.end() }
     if operation == .retryRecoveryAuthorization {
@@ -1343,6 +1414,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
     if operation == .updateBootLoader {
       return try await updateBootLoader(authorization: authorization)
+    }
+    if operation == .startHelperToResume {
+      throw InstallerAppError.approvalUnavailable
     }
     guard buildProfile.allowsEncryption || !encryptLinuxDisk else {
       throw NSError(
@@ -1371,16 +1445,19 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let workspace = try installerWorkspace()
-    let lane = lock.withLock { selectedLane }
+    let (lane, sharesStats) = lock.withLock { (selectedLane, installStatsChoice) }
     let (keyboard, keymap) = await MainActor.run {
       (currentKeyboardLayout(), currentKeyboardKeymap())
     }
     let conf: InstallConf
     do {
       conf = try InstallConf(
-        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap)
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap,
+        bootMode: bootMode, sharesStats: sharesStats)
     } catch InstallConfError.documentTooLarge {
-      conf = try InstallConf(encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard)
+      conf = try InstallConf(
+        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard,
+        bootMode: bootMode, sharesStats: sharesStats)
     }
     let pendingStore = try Self.pendingJobStore()
     let jobContext = InstallerJobExecutionContext(
@@ -1432,7 +1509,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               stubRecoveryPrefetchURL: prefetchedRecovery,
               deferredPayloadStagingDirectory: deferredStagingDirectory
             )
-          case .updateBootLoader:
+          case .updateBootLoader, .startHelperToResume:
             throw InstallerAppError.approvalUnavailable
           case .retryRecoveryAuthorization:
             return try await coordinator.retryRecoveryAuthorization(

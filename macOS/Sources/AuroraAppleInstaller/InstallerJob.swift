@@ -289,6 +289,14 @@
     /// tuning) for the installer summary. Older helpers never report it.
     public var warnings: [String]? = nil
 
+    /// The typed failure recorded when a job paused at a retryable Recovery
+    /// handoff checkpoint, so reopening the app preserves non-password startup
+    /// selection failures instead of reporting them as wrong-password retries.
+    public var recoveryRetryFailure: EngineXPCSubmissionError? {
+      guard recoveryRetryAvailable, let failure else { return nil }
+      return failure.submissionError()
+    }
+
     public var initialFailureWithoutDiskChanges: EngineXPCSubmissionError? {
       guard phase == .failed, recoveryAttempt == nil, let failure, failure.diskUnchanged else {
         return nil
@@ -364,6 +372,10 @@
     let ticket: InstallerJobTicket
     let operation: String
     let installConf: Data
+
+    func configuration() throws -> InstallConf {
+      try InstallConf.parse(installConf)
+    }
   }
 
   struct InstallerJobStatusRequest: Codable, Sendable {
@@ -528,7 +540,7 @@
       guard EngineHandoffOperation(rawValue: request.operation) != nil,
         request.installConf.count <= InstallConf.maximumBytes
       else { throw InstallerJobError.invalidRequest }
-      _ = try InstallConf.parse(request.installConf)
+      _ = try request.configuration()
       return try lock.withLock {
         try load()
         if let old = records[request.ticket.identifier] {
