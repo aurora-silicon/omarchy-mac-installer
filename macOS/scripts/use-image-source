@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Choose whose Omarchy images and catalogs the app installs.
+
+  scripts/use-image-source aurora|omacom
+  scripts/use-image-source --check
+
+The choice is INSTALLER_IMAGE_SOURCE in Packaging/identity.conf. This command
+sets it and everything that follows from it, read from Release/sources/<name>/:
+the hosting values in identity.conf, the trust root, Release/release.json,
+Release/profiles-revision and the release input templates. --check fails when
+any of them doesn't match the current choice. Nothing is changed when the
+source is incomplete.
+"""
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+IDENTITY = ROOT / "Packaging/identity.conf"
+RELEASE = ROOT / "Release"
+SOURCES = RELEASE / "sources"
+SETTINGS = ("INSTALLER_CATALOG_KEY_SERVICE", "INSTALLER_PUBLIC_BASE", "INSTALLER_STREAM_PATH",
+            "INSTALLER_PROFILES_REPOSITORY", "INSTALLER_PROFILES_REVISION")
+
+
+def values(path):
+    return dict(re.findall(r'^(INSTALLER_[A-Z0-9_]+)="([^"\\$`]*)"$', path.read_text(), re.M))
+
+
+def load(name):
+    directory = SOURCES / name
+    if not re.fullmatch(r"[a-z]+", name) or not (directory / "source.conf").is_file():
+        known = ", ".join(sorted(p.name for p in SOURCES.iterdir() if p.is_dir()))
+        raise SystemExit(f"use-image-source: unknown source {name!r}; choose one of: {known}")
+    source = values(directory / "source.conf")
+    if set(source) != set(SETTINGS):
+        raise SystemExit(f"use-image-source: {directory}/source.conf must set exactly {', '.join(SETTINGS)}")
+    root = (directory / "trust-root.ed25519.pub").read_bytes()
+    if len(root) != 32:
+        raise SystemExit(f"use-image-source: {name}'s trust root is not a 32-byte public key")
+    if not re.fullmatch(r"[0-9a-f]{40}", source["INSTALLER_PROFILES_REVISION"]):
+        raise SystemExit(
+            f"use-image-source: {name} has no published schema 5 catalogs yet. Set "
+            f"INSTALLER_PROFILES_REVISION in macOS/Release/sources/{name}/source.conf to the commit that "
+            "holds its signed omarchy-hyprland profile (docs/image-pipeline.md)")
+    return source, root
+
+
+def render(name):
+    """Every file the choice decides, as {path: bytes}."""
+    source, root = load(name)
+    identity = IDENTITY.read_text()
+    old = values(IDENTITY)
+    new = {key: source[key] for key in SETTINGS if key != "INSTALLER_PROFILES_REVISION"}
+    new["INSTALLER_IMAGE_SOURCE"] = name
+    new["INSTALLER_TRUST_ROOT_FINGERPRINT"] = "sha256:" + hashlib.sha256(root).hexdigest()
+    for key, value in new.items():
+        identity, count = re.subn(rf'^{key}="[^"]*"$', lambda _: f'{key}="{value}"', identity, flags=re.M)
+        if count != 1:
+            raise SystemExit(f"use-image-source: identity.conf must set {key} once")
+    files = {IDENTITY: identity.encode(), RELEASE / "trust-root.ed25519.pub": root,
+             RELEASE / "profiles-revision": (source["INSTALLER_PROFILES_REVISION"] + "\n").encode()}
+    base = "{INSTALLER_PUBLIC_BASE}/{INSTALLER_STREAM_PATH}"
+    with tempfile.TemporaryDirectory() as temporary:
+        descriptor = Path(temporary) / "release.json"
+        channel = json.loads((RELEASE / "release.json").read_text())["default_channel"]
+        signing = ["--adhoc"] if old["INSTALLER_APP_SIGNING_IDENTITY"] == "-" else []
+        subprocess.run(["bash", str(ROOT / "scripts/make-release-descriptor"), *signing, "--public-key",
+                        str(SOURCES / name / "trust-root.ed25519.pub"), "--base-url", base.format(**new),
+                        "--default-channel", channel, "--output", str(descriptor)],
+                       check=True, stdout=subprocess.DEVNULL)
+        files[RELEASE / "release.json"] = descriptor.read_bytes()
+    for template in sorted((ROOT / "scripts").glob("release-inputs*.template.json")):
+        text = template.read_text().replace(f'"{base.format(**old)}/', f'"{base.format(**new)}/')
+        files[template] = text.encode()
+    return files
+
+
+def main(arguments):
+    if len(arguments) != 1 or arguments[0] in ("-h", "--help"):
+        raise SystemExit(__doc__)
+    check = arguments[0] == "--check"
+    name = values(IDENTITY)["INSTALLER_IMAGE_SOURCE"] if check else arguments[0]
+    changed = [path for path, content in render(name).items() if path.read_bytes() != content]
+    if check:
+        if changed:
+            raise SystemExit(f"use-image-source: {', '.join(str(p.relative_to(ROOT)) for p in changed)} "
+                             f"don't match the image source {name}; run scripts/use-image-source {name}")
+    else:
+        for path, content in render(name).items():
+            path.write_bytes(content)
+    print(f"image source: {name}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

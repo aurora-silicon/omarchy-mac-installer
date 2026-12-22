@@ -27,6 +27,8 @@ The certificate goes into a temporary keychain that is deleted when the job ends
 
 ## Catalogs in the app
 
+`macOS/scripts/use-image-source` chooses whose images the app installs ([image source](../../docs/image-pipeline.md#switch-the-app-to-omacoms-images)). Today that is Aurora's.
+
 `macOS/Release/profiles-revision` pins an [aurora-distributions](https://github.com/aurora-silicon/aurora-distributions) commit. The build takes the `omarchy-hyprland` profile from it and checks the catalog signatures against `macOS/Release/trust-root.ed25519.pub`. The app fetches the current signed catalog at install time, and the pinned commit sets the oldest catalog it accepts.
 
 ## Build locally

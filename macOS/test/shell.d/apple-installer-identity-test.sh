@@ -92,6 +92,40 @@ PY
 done
 pass "release inputs are derived from identity.conf"
 
+# One command switches whose images the app installs, and refuses a source
+# with no catalogs this app can read.
+python3 "$ROOT/scripts/use-image-source" --check >"$test_tmp/source.log" 2>&1 ||
+  fail "the release inputs match INSTALLER_IMAGE_SOURCE" "$(cat "$test_tmp/source.log")"
+mkdir -p "$test_tmp/source/Packaging" "$test_tmp/source/scripts"
+cp "$config" "$test_tmp/source/Packaging/"
+cp -R "$ROOT/Release" "$test_tmp/source/Release"
+cp "$ROOT/scripts/use-image-source" "$ROOT/scripts/make-release-descriptor" \
+  "$ROOT"/scripts/release-inputs*.template.json "$test_tmp/source/scripts/"
+use_source=$test_tmp/source/scripts/use-image-source
+omacom=$test_tmp/source/Release/sources/omacom/source.conf
+sed -i.bak 's/^INSTALLER_PROFILES_REVISION=.*/INSTALLER_PROFILES_REVISION=""/' "$omacom"
+if python3 "$use_source" omacom >"$test_tmp/source.log" 2>&1; then
+  fail "a source without published catalogs is refused"
+fi
+grep -Fq "no published schema 5 catalogs yet" "$test_tmp/source.log" ||
+  fail "the refusal says what is missing" "$(cat "$test_tmp/source.log")"
+cmp -s "$config" "$test_tmp/source/Packaging/identity.conf" || fail "a refused switch changes nothing"
+revision=$(printf 'a%.0s' {1..40})
+sed -i.bak "s/^INSTALLER_PROFILES_REVISION=.*/INSTALLER_PROFILES_REVISION=\"$revision\"/" "$omacom"
+python3 "$use_source" omacom >/dev/null
+python3 "$use_source" --check >/dev/null
+(
+  source "$test_tmp/source/Packaging/identity.conf"
+  [[ $INSTALLER_IMAGE_SOURCE == omacom && $(<"$test_tmp/source/Release/profiles-revision") == "$revision" ]]
+  cmp -s "$test_tmp/source/Release/trust-root.ed25519.pub" "$ROOT/Release/sources/omacom/trust-root.ed25519.pub"
+  grep -Fq "$INSTALLER_PUBLIC_BASE/$INSTALLER_STREAM_PATH/channels/stable/" "$test_tmp/source/Release/release.json"
+) || fail "switching the source moves the trust root, hosting and profile together"
+python3 "$use_source" "$(source "$config" && echo "$INSTALLER_IMAGE_SOURCE")" >/dev/null
+cmp -s "$config" "$test_tmp/source/Packaging/identity.conf" &&
+  cmp -s "$ROOT/Release/release.json" "$test_tmp/source/Release/release.json" ||
+  fail "switching back restores the release inputs"
+pass "one command switches the image source"
+
 # Values set here must not be repeated in code, scripts or tests. Docs,
 # recorded evidence and the derived release inputs checked above may name them.
 # Security identities must be exact quoted values: a distinct preview bundle
@@ -109,7 +143,7 @@ done
 git -C "$ROOT" ls-files -z --cached --others --exclude-standard >"$test_tmp/tracked" ||
   fail "git lists the source files"
 mapfile -d '' -t tracked <"$test_tmp/tracked"
-exempt='^(docs|evidence|Design)/|\.md$|^Packaging/identity\.conf$|^Release/release\.json$|^scripts/release-inputs.*\.template\.json$'
+exempt='^(docs|evidence|Design)/|\.md$|^Packaging/identity\.conf$|^Release/release\.json$|^Release/sources/|^scripts/release-inputs.*\.template\.json$'
 scanned=()
 for file in "${tracked[@]}"; do
   # Scan the working tree, including new names and excluding deleted files.

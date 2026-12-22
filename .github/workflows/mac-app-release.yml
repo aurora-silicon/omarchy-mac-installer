@@ -53,6 +53,7 @@ jobs:
       signing: ${{ steps.plan.outputs.signing }}
       version: ${{ steps.plan.outputs.version }}
       build-number: ${{ steps.plan.outputs.build_number }}
+      profiles-repository: ${{ steps.profiles.outputs.repository }}
       profiles-revision: ${{ steps.profiles.outputs.revision }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -70,6 +71,9 @@ jobs:
       - id: profiles
         name: Read the pinned Omarchy profile
         run: |
+          python3 scripts/use-image-source --check
+          source Packaging/identity.conf
+          echo "repository=$INSTALLER_PROFILES_REPOSITORY" | tee -a "$GITHUB_OUTPUT"
           revision=$(<Release/profiles-revision)
           [[ $revision =~ ^[0-9a-f]{40}$ ]]
           echo "revision=$revision" | tee -a "$GITHUB_OUTPUT"
@@ -98,7 +102,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          repository: aurora-silicon/aurora-distributions
+          repository: ${{ needs.plan.outputs.profiles-repository }}
           ref: ${{ needs.plan.outputs.profiles-revision }}
           path: delivery
           sparse-checkout: site/installer/Profiles/omarchy-hyprland
@@ -163,7 +167,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          repository: aurora-silicon/aurora-distributions
+          repository: ${{ needs.plan.outputs.profiles-repository }}
           ref: ${{ needs.plan.outputs.profiles-revision }}
           path: delivery
           sparse-checkout: site/installer/Profiles/omarchy-hyprland
